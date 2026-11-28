@@ -71,15 +71,15 @@ $crudResource = static function (string $uri, string $controller, string $permMo
         Route::patch("{$uri}/{id}", [$controller, 'update'])->middleware("permission:{$permModule}.update");
     }
     if (isset($has['destroy'])) {
-        Route::delete("{$uri}/{id}", [$controller, 'destroy'])->middleware("permission:{$permModule}.delete");
+        Route::delete("{$uri}/{id}", [$controller, 'destroy'])->middleware(["permission:{$permModule}.delete", 'delete_pin']);
     }
 };
 
 Route::post('login', [AuthController::class, 'login'])->middleware('throttle:15,1');
-Route::post('logout', [AuthController::class, 'logout']);
-Route::get('me', [AuthController::class, 'me']);
-Route::post('change-password', [AuthController::class, 'changePassword']);
-Route::post('update-profile', [AuthController::class, 'updateProfile']);
+Route::post('logout', [AuthController::class, 'logout'])->middleware('permission');
+Route::get('me', [AuthController::class, 'me'])->middleware('permission');
+Route::post('change-password', [AuthController::class, 'changePassword'])->middleware('permission');
+Route::post('update-profile', [AuthController::class, 'updateProfile'])->middleware('permission');
 
 // Outlets & Warehouses
 $outletReadPerms = 'dashboard.view,pos.view,cash_register.view,sales.view,sales.create,purchases.view,purchases.create,purchase_returns.view,sale_returns.view,adjustments.view,adjustments.create,transfers.view,transfers.create,quotations.view,quotations.create,expenses.view,expenses.create,products.view,products.create,products.update,users.view,users.create,users.update,reports.view,report_sales.view,report_purchases.view,report_stock.view,report_stock_alert.view,report_stock_ledger.view,report_profit_loss.view,report_cashier_audit.view,report_expense.view,report_top_selling.view,report_dead_stock.view,report_cash_flow.view,report_register.view,report_z_report.view,report_ar_aging.view,report_ap_aging.view,report_product_margins.view,report_sales_return.view,report_purchase_return.view,report_commercial_tax.view,report_customer.view,report_supplier.view';
@@ -135,28 +135,28 @@ Route::post('adjustments', [AdjustmentController::class, 'store'])->middleware('
 Route::get('adjustments/{id}', [AdjustmentController::class, 'show'])->middleware('permission:adjustments.view');
 Route::put('adjustments/{id}', [AdjustmentController::class, 'update'])->middleware('permission:adjustments.update,adjustments.approve');
 Route::patch('adjustments/{id}', [AdjustmentController::class, 'update'])->middleware('permission:adjustments.update,adjustments.approve');
-Route::delete('adjustments/{id}', [AdjustmentController::class, 'destroy'])->middleware('permission:adjustments.delete');
+Route::delete('adjustments/{id}', [AdjustmentController::class, 'destroy'])->middleware(['permission:adjustments.delete', 'delete_pin']);
 
 Route::get('transfers/export', [TransferController::class, 'export'])->middleware('permission:transfers.export');
 Route::get('transfers/generate-code', [TransferController::class, 'generateCode'])->middleware('permission:transfers.create');
 Route::post('transfers/{id}/receive', [TransferController::class, 'receiveTransfer'])->middleware('permission:transfers.receive');
 Route::get('transfers/{id}/payments', [TransferController::class, 'getPayments'])->middleware('permission:transfers.view,transfers.pay');
 Route::post('transfers/{id}/payments', [TransferController::class, 'addPayment'])->middleware('permission:transfers.pay');
-Route::delete('transfers/{id}/payments/{paymentId}', [TransferController::class, 'deletePayment'])->middleware('permission:transfers.delete');
+Route::delete('transfers/{id}/payments/{paymentId}', [TransferController::class, 'deletePayment'])->middleware(['permission:transfers.delete', 'delete_pin']);
 $crudResource('transfers', TransferController::class, 'transfers');
 
 // Purchases & Purchase Returns
 Route::get('purchases/export', [PurchaseController::class, 'export'])->middleware('permission:purchases.export');
 Route::get('purchases/generate-code', [PurchaseController::class, 'generateCode'])->middleware('permission:purchases.create');
 Route::post('purchases/{id}/payments', [PurchaseController::class, 'addPayment'])->middleware('permission:purchases.pay');
-Route::delete('purchases/{id}/payments/{paymentId}', [PurchaseController::class, 'deletePayment'])->middleware('permission:purchases.delete');
-Route::delete('purchases/payments/{paymentId}', [PurchaseController::class, 'deletePayment'])->middleware('permission:purchases.delete');
+Route::delete('purchases/{id}/payments/{paymentId}', [PurchaseController::class, 'deletePayment'])->middleware(['permission:purchases.delete', 'delete_pin']);
+Route::delete('purchases/payments/{paymentId}', [PurchaseController::class, 'deletePayment'])->middleware(['permission:purchases.delete', 'delete_pin']);
 $crudResource('purchases', PurchaseController::class, 'purchases', 'purchase_returns.create,purchase_returns.update');
 Route::get('purchase-returns/generate-code', [PurchaseReturnController::class, 'generateCode'])->middleware('permission:purchase_returns.create');
 Route::get('purchase-returns/export', [PurchaseReturnController::class, 'export'])->middleware('permission:purchase_returns.export');
 Route::post('purchase-returns/{id}/payments', [PurchaseReturnController::class, 'addPayment'])->middleware('permission:purchase_returns.pay');
-Route::delete('purchase-returns/{returnId}/payments/{paymentId}', [PurchaseReturnController::class, 'deletePayment'])->middleware('permission:purchase_returns.delete');
-Route::delete('purchase-returns/payments/{paymentId}', [PurchaseReturnController::class, 'deletePayment'])->middleware('permission:purchase_returns.delete');
+Route::delete('purchase-returns/{returnId}/payments/{paymentId}', [PurchaseReturnController::class, 'deletePayment'])->middleware(['permission:purchase_returns.delete', 'delete_pin']);
+Route::delete('purchase-returns/payments/{paymentId}', [PurchaseReturnController::class, 'deletePayment'])->middleware(['permission:purchase_returns.delete', 'delete_pin']);
 $crudResource('purchase-returns', PurchaseReturnController::class, 'purchase_returns');
 
 // Sales, POS Checkout & Sales Returns
@@ -164,16 +164,16 @@ Route::get('sales/export', [SaleController::class, 'export'])->middleware('permi
 Route::get('sales/generate-code', [SaleController::class, 'generateCode'])->middleware('permission:sales.create,pos.create,pos.checkout');
 Route::post('sales/bulk-sync', [SaleController::class, 'bulkSync'])->middleware('permission:sales.create,pos.create,pos.checkout');
 Route::post('sales/{id}/payments', [SaleController::class, 'addPayment'])->middleware('permission:sales.pay');
-Route::delete('sales/{saleId}/payments/{paymentId}', [SaleController::class, 'deletePayment'])->middleware('permission:sales.delete');
-Route::delete('sales/payments/{paymentId}', [SaleController::class, 'deletePayment'])->middleware('permission:sales.delete');
+Route::delete('sales/{saleId}/payments/{paymentId}', [SaleController::class, 'deletePayment'])->middleware(['permission:sales.delete', 'delete_pin']);
+Route::delete('sales/payments/{paymentId}', [SaleController::class, 'deletePayment'])->middleware(['permission:sales.delete', 'delete_pin']);
 Route::post('sales/{id}/void', [SaleController::class, 'voidSale'])->middleware('permission:sales.void');
 $crudResource('sales', SaleController::class, 'sales', 'sale_returns.create,sale_returns.update', ['index', 'show', 'update', 'destroy']);
 Route::post('sales', [SaleController::class, 'store'])->middleware('permission:sales.create,pos.create,pos.checkout,quotations.convert_sale');
 
 Route::get('sale-returns/export', [SaleReturnController::class, 'export'])->middleware('permission:sale_returns.export');
 Route::post('sale-returns/{id}/payments', [SaleReturnController::class, 'addPayment'])->middleware('permission:sale_returns.pay,sales.refund');
-Route::delete('sale-returns/{returnId}/payments/{paymentId}', [SaleReturnController::class, 'deletePayment'])->middleware('permission:sale_returns.delete');
-Route::delete('sale-returns/payments/{paymentId}', [SaleReturnController::class, 'deletePayment'])->middleware('permission:sale_returns.delete');
+Route::delete('sale-returns/{returnId}/payments/{paymentId}', [SaleReturnController::class, 'deletePayment'])->middleware(['permission:sale_returns.delete', 'delete_pin']);
+Route::delete('sale-returns/payments/{paymentId}', [SaleReturnController::class, 'deletePayment'])->middleware(['permission:sale_returns.delete', 'delete_pin']);
 Route::get('sale-returns/generate-code', [SaleReturnController::class, 'generateCode'])->middleware('permission:sale_returns.create');
 $crudResource('sale-returns', SaleReturnController::class, 'sale_returns');
 
@@ -188,8 +188,8 @@ $crudResource('expense-categories', ExpenseCategoryController::class, 'expense_c
 Route::get('expenses/export', [ExpenseController::class, 'export'])->middleware('permission:expenses.export');
 Route::get('expenses/generate-code', [ExpenseController::class, 'generateCode'])->middleware('permission:expenses.create');
 Route::post('expenses/{id}/payments', [ExpenseController::class, 'addPayment'])->middleware('permission:expenses.pay');
-Route::delete('expenses/{expenseId}/payments/{paymentId}', [ExpenseController::class, 'deletePayment'])->middleware('permission:expenses.delete');
-Route::delete('expenses/payments/{paymentId}', [ExpenseController::class, 'deletePayment'])->middleware('permission:expenses.delete');
+Route::delete('expenses/{expenseId}/payments/{paymentId}', [ExpenseController::class, 'deletePayment'])->middleware(['permission:expenses.delete', 'delete_pin']);
+Route::delete('expenses/payments/{paymentId}', [ExpenseController::class, 'deletePayment'])->middleware(['permission:expenses.delete', 'delete_pin']);
 $crudResource('expenses', ExpenseController::class, 'expenses');
 
 // Payment Methods (InfyPOS /app/payment-methods)
@@ -219,7 +219,7 @@ Route::post('suppliers/bulk-import', [SupplierController::class, 'bulkImport'])-
 Route::patch('suppliers/{id}/toggle-status', [SupplierController::class, 'toggleStatus'])->middleware('permission:suppliers.update');
 Route::get('suppliers/{id}/opening-payments', [SupplierController::class, 'openingPayments'])->middleware('permission:suppliers.view,purchases.view,report_supplier.view,report_ap_aging.view');
 Route::post('suppliers/{id}/opening-payments', [SupplierController::class, 'addOpeningPayment'])->middleware('permission:purchases.pay');
-Route::delete('suppliers/{id}/opening-payments/{paymentId}', [SupplierController::class, 'deleteOpeningPayment'])->middleware('permission:purchases.delete');
+Route::delete('suppliers/{id}/opening-payments/{paymentId}', [SupplierController::class, 'deleteOpeningPayment'])->middleware(['permission:purchases.delete', 'delete_pin']);
 $crudResource('suppliers', SupplierController::class, 'suppliers', $supplierReadPerms);
 Route::patch('supplier-categories/{id}/toggle-status', [SupplierCategoryController::class, 'toggleStatus'])->middleware('permission:supplier_categories.update');
 $crudResource('supplier-categories', SupplierCategoryController::class, 'supplier_categories', 'suppliers.view,suppliers.create,suppliers.update');
@@ -232,7 +232,7 @@ Route::post('users', [UserController::class, 'store'])->middleware('permission:u
 Route::get('users/{id}', [UserController::class, 'show'])->middleware('permission:users.view');
 Route::put('users/{id}', [UserController::class, 'update'])->middleware('permission:users.update');
 Route::patch('users/{id}', [UserController::class, 'update'])->middleware('permission:users.update');
-Route::delete('users/{id}', [UserController::class, 'destroy'])->middleware('permission:users.delete');
+Route::delete('users/{id}', [UserController::class, 'destroy'])->middleware(['permission:users.delete', 'delete_pin']);
 
 Route::get('roles/permissions', [RoleController::class, 'getAvailablePermissions'])->middleware('permission:roles.view,roles.create,roles.update');
 Route::get('permissions', [RoleController::class, 'getAvailablePermissions'])->middleware('permission:roles.view,roles.create,roles.update');
@@ -241,7 +241,7 @@ Route::post('roles', [RoleController::class, 'store'])->middleware('permission:r
 Route::get('roles/{id}', [RoleController::class, 'show'])->middleware('permission:roles.view');
 Route::put('roles/{id}', [RoleController::class, 'update'])->middleware('permission:roles.update');
 Route::patch('roles/{id}', [RoleController::class, 'update'])->middleware('permission:roles.update');
-Route::delete('roles/{id}', [RoleController::class, 'destroy'])->middleware('permission:roles.delete');
+Route::delete('roles/{id}', [RoleController::class, 'destroy'])->middleware(['permission:roles.delete', 'delete_pin']);
 
 // Reports & Executive Analytics (InfyPOS Reports Suite)
 Route::get('reports/profit-loss', [ReportController::class, 'profitLoss'])->middleware('permission:report_profit_loss.view,reports.profit_loss');

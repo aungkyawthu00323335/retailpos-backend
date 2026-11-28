@@ -193,8 +193,9 @@ class SupplierCategoryController extends Controller
     /**
      * Toggle the active status of a supplier category.
      */
-    public function toggleStatus($id)
+    public function toggleStatus(Request $request, $id)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $category = SupplierCategory::find($id);
 
         if (!$category) {
@@ -212,10 +213,16 @@ class SupplierCategoryController extends Controller
             ->selectRaw('count(*) as count, coalesce(sum(balance_due), 0) as total_due')
             ->first();
         $category->suppliers_count = (int)($supplierStat->count ?? 0);
-        $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        if ($canViewCost) {
+            $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        } else {
+            $category->total_due = null;
+            $category->cost_masked = true;
+        }
 
         return response()->json([
             'status' => 'success',
+            'cost_masked' => !$canViewCost,
             'message' => "Supplier category marked as {$newStatus}",
             'data' => $category,
         ]);
@@ -225,8 +232,9 @@ class SupplierCategoryController extends Controller
      * Remove the specified supplier category.
      * Senior Accountant Safeguard: Protects against orphaned vendor classifications and AP ledger corruption.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $category = SupplierCategory::find($id);
 
         if (!$category) {
@@ -241,9 +249,12 @@ class SupplierCategoryController extends Controller
 
         if ($supplierCount > 0 || $totalDue > 0) {
             $dueStr = number_format($totalDue, 2);
+            $msg = $canViewCost
+                ? "Cannot delete supplier category '{$category->name}'. It is currently assigned to {$supplierCount} supplier(s) with an outstanding Accounts Payable liability of \${$dueStr}. Please reassign suppliers or settle outstanding liabilities before deletion."
+                : "Cannot delete supplier category '{$category->name}'. It is currently assigned to {$supplierCount} supplier(s) or has linked Accounts Payable liabilities. Please reassign suppliers before deletion.";
             return response()->json([
                 'status' => 'error',
-                'message' => "Cannot delete supplier category '{$category->name}'. It is currently assigned to {$supplierCount} supplier(s) with an outstanding Accounts Payable liability of \${$dueStr}. Please reassign suppliers or settle outstanding liabilities before deletion.",
+                'message' => $msg,
             ], 422);
         }
 

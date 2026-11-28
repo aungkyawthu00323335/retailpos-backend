@@ -261,16 +261,18 @@ class PurchaseReturnController extends Controller
         if (isset($sortColumnMap[$sortColumn])) {
             $sortColumn = $sortColumnMap[$sortColumn];
         }
+        $accounting = $this->accounting();
+        $canViewCostForSort = $accounting->canViewCost($request);
         $allowedSorts = [
             'id', 'date', 'reference_no', 'purchase_reference_no', 'supplier_name',
-            'warehouse_name', 'status', 'grand_total', 'paid_amount', 'due_amount',
-            'payment_status', 'payment_type', 'created_by', 'user_name'
+            'warehouse_name', 'status', 'payment_status', 'payment_type', 'created_by', 'user_name',
         ];
+        if ($canViewCostForSort) {
+            $allowedSorts = array_merge($allowedSorts, ['grand_total', 'paid_amount', 'due_amount']);
+        }
         if (!in_array($sortColumn, $allowedSorts, true)) {
             $sortColumn = 'id';
         }
-
-        $accounting = $this->accounting();
         $allowedOutlets = $accounting->extractAllowedOutletIds($request);
         $warehouseNameFilter = $request->input('warehouse') ?? $request->input('warehouse_name');
         $supplierFilter = $request->input('supplier') ?? $request->input('supplier_name');
@@ -1895,10 +1897,27 @@ class PurchaseReturnController extends Controller
                     $financialValidated['shipping'] = $linkedPurchaseMeta['shipping'];
                 }
             }
-            if (!$canPay) {
-                $financialValidated['paid_amount'] = 0.0;
-                $financialValidated['payments'] = [];
+        }
+
+        if (!$canPay) {
+            $requestedNonCreditSum = 0.0;
+            if (!empty($validated['payments']) && is_array($validated['payments'])) {
+                foreach ($validated['payments'] as $pLeg) {
+                    if (is_array($pLeg) && !$this->isCreditNoteType((string)($pLeg['payment_type'] ?? ''))) {
+                        $requestedNonCreditSum += (float)($pLeg['amount'] ?? 0);
+                    }
+                }
+            } else {
+                $requestedNonCreditSum = (float)($validated['paid_amount'] ?? 0);
             }
+            if ($requestedNonCreditSum > 0.001) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Unauthorized. Recording a purchase return refund payment requires purchase_returns.pay permission.',
+                ], 403);
+            }
+            $financialValidated['paid_amount'] = 0.0;
+            $financialValidated['payments'] = [];
         }
 
         // Compute authoritative financial totals (tax-exclusive tax base, Pending/Credit Note default 0 paid)
@@ -2759,9 +2778,13 @@ class PurchaseReturnController extends Controller
             // Prevent overpayment (strictly clamp any <= 0.01 rounding tolerance so paid_amount <= grand_total always holds)
             if ($totalIncomingPayment > $priorDue + 0.01) {
                 DB::rollBack();
+                $canViewCostErr = $accounting->canViewCost($request);
+                $overpayMsg = $canViewCostErr
+                    ? "Payment amount ({$totalIncomingPayment}) cannot exceed due balance ({$priorDue})."
+                    : 'Payment amount cannot exceed remaining due balance.';
                 return response()->json([
                     'status' => 'error',
-                    'message' => "Payment amount ({$totalIncomingPayment}) cannot exceed due balance ({$priorDue}).",
+                    'message' => $overpayMsg,
                 ], 422);
             }
             if ($totalIncomingPayment > $priorDue && !empty($updatedPayments)) {

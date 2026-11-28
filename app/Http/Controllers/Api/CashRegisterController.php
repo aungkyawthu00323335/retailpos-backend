@@ -919,9 +919,10 @@ class CashRegisterController extends Controller
                 ->get(['id', 'sale_reference_no', 'sale_grand_total', 'cash_amount', 'non_cash_amount', 'sale_date', 'synced_at', 'reason', 'status'])
             : collect();
 
-        // ACC-04: True Blind Cash Reconciliation — never leak expected_cash via closing_cash or raw cash flow scalars on open shifts
+        // ACC-04 & BUG-014: True Blind Cash Reconciliation — mask expected_cash & cash-flow scalars
+        // on BOTH open and closed shifts whenever caller lacks cash_register.view_expected.
         $canViewExpected = $forInternalCalculation || ($user ? $user->hasPermission('cash_register.view_expected') : false);
-        $hideExpected = (!$isClosedReg && !$canViewExpected);
+        $hideExpected = !$canViewExpected;
 
         $paymentBreakdown = [];
         // Cash is always listed first (masked during blind open shift)
@@ -976,7 +977,7 @@ class CashRegisterController extends Controller
             'cash_expenses' => $hideExpected ? null : round($cashExpenses, 2),
             'digital_expenses' => round($digitalExpenses, 2),
             'expected_cash' => $hideExpected ? null : round($expectedCash, 2),
-            'closing_cash' => $hideExpected ? null : round($closingCash, 2),
+            'closing_cash' => ($hideExpected && !$isClosedReg) ? null : round($closingCash, 2),
             'difference' => $hideExpected ? null : round($difference, 2),
             'blind_count_masked' => $hideExpected,
             'status' => ucfirst($register->status),

@@ -88,10 +88,14 @@ class SupplierController extends Controller
             $query->where('status', $request->input('status'));
         }
 
+        $canViewCost = $accounting->canViewCost($request);
         $sortBy = $request->input('sort_by', 'id');
         $sortOrder = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $allowedSorts = ['id', 'name', 'contact_person', 'phone', 'email', 'category', 'balance_due', 'payment_terms', 'status'];
-        if (in_array($sortBy, $allowedSorts)) {
+        $allowedSorts = ['id', 'name', 'contact_person', 'phone', 'email', 'category', 'payment_terms', 'status'];
+        if ($canViewCost) {
+            $allowedSorts[] = 'balance_due';
+        }
+        if (in_array($sortBy, $allowedSorts, true)) {
             $query->orderBy($sortBy, $sortOrder);
         } else {
             $query->orderBy('id', 'desc');
@@ -101,7 +105,6 @@ class SupplierController extends Controller
         if ($perPage <= 0) $perPage = 25;
         if ($perPage > 100) $perPage = 100;
 
-        $canViewCost = $accounting->canViewCost($request);
         $paginated = $query->paginate($perPage);
 
         $rows = collect($paginated->items())->map(function ($sup) use ($canViewCost) {
@@ -287,8 +290,9 @@ class SupplierController extends Controller
     /**
      * Toggle active/inactive status of the supplier.
      */
-    public function toggleStatus($id)
+    public function toggleStatus(Request $request, $id)
     {
+        $canViewCost = $this->accounting()->canViewCost($request);
         $supplier = Supplier::find($id);
 
         if (!$supplier) {
@@ -301,8 +305,14 @@ class SupplierController extends Controller
         $supplier->status = ($supplier->status === 'Active') ? 'Inactive' : 'Active';
         $supplier->save();
 
+        if (!$canViewCost) {
+            $supplier->setAttribute('balance_due', null);
+            $supplier->setAttribute('cost_masked', true);
+        }
+
         return response()->json([
             'status' => 'success',
+            'cost_masked' => !$canViewCost,
             'message' => 'Supplier status updated to ' . $supplier->status,
             'data' => $supplier,
         ]);
@@ -311,9 +321,10 @@ class SupplierController extends Controller
     /**
      * Remove the specified supplier with Senior Accountant safeguards.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
         $accounting = $this->accounting();
+        $canViewCost = $accounting->canViewCost($request);
         $supplier = Supplier::withCount([
             'purchases' => fn($q) => $accounting->excludeOpeningStockPurchases($q),
             'purchaseReturns',
@@ -331,12 +342,16 @@ class SupplierController extends Controller
         $balanceDue = (float)($supplier->balance_due ?? 0.0);
 
         if ($purchasesCount > 0 || $returnsCount > 0 || abs($balanceDue) > 0.01) {
+            $errMsg = $canViewCost
+                ? 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), or outstanding Accounts Payable balance ($' . number_format($balanceDue, 2) . '). This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.'
+                : 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), or an outstanding Accounts Payable balance. This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.';
             return response()->json([
                 'status' => 'error',
-                'message' => 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), or outstanding Accounts Payable balance ($' . number_format($balanceDue, 2) . '). This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.',
+                'message' => $errMsg,
                 'purchases_count' => $purchasesCount,
                 'purchase_returns_count' => $returnsCount,
-                'balance_due' => $balanceDue,
+                'balance_due' => $canViewCost ? $balanceDue : null,
+                'cost_masked' => !$canViewCost,
             ], 422);
         }
 
@@ -817,13 +832,13 @@ class SupplierController extends Controller
             }
             if ($amount > $openingDue + 0.01) {
                 DB::rollBack();
+                $canViewCostErr = $accounting->canViewCost($request);
+                $overpayMsg = $canViewCostErr
+                    ? sprintf('Payment amount (%.2f) exceeds remaining supplier opening balance due (%.2f).', $amount, $openingDue)
+                    : 'Payment amount exceeds remaining supplier opening balance due.';
                 return response()->json([
                     'status' => 'error',
-                    'message' => sprintf(
-                        'Payment amount (%.2f) exceeds remaining supplier opening balance due (%.2f).',
-                        $amount,
-                        $openingDue
-                    ),
+                    'message' => $overpayMsg,
                 ], 422);
             }
 
@@ -907,17 +922,23 @@ class SupplierController extends Controller
             DB::commit();
             $accounting->invalidateAllCaches();
 
+            $canViewCost = $accounting->canViewCost($request);
             $freshSupplier = $supplier->fresh();
+            if (!$canViewCost && $freshSupplier) {
+                $freshSupplier->setAttribute('balance_due', null);
+                $freshSupplier->setAttribute('cost_masked', true);
+            }
             $afterMap = $accounting->computeSupplierOpeningBalanceAdjustments([(int)$supplier->id], null);
             $afterOpeningDue = round(max(0.0, (float)($afterMap[(int)$supplier->id]['opening_adjustment'] ?? 0.0)), 2);
 
             return response()->json([
                 'status' => 'success',
+                'cost_masked' => !$canViewCost,
                 'message' => 'Supplier opening balance payment recorded successfully.',
                 'data' => [
                     'payment' => $payment,
                     'supplier' => $freshSupplier,
-                    'remaining_opening_balance_due' => $afterOpeningDue,
+                    'remaining_opening_balance_due' => $canViewCost ? $afterOpeningDue : null,
                 ],
             ], 201);
         } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
@@ -986,11 +1007,19 @@ class SupplierController extends Controller
             DB::commit();
             $accounting->invalidateAllCaches();
 
+            $canViewCost = $accounting->canViewCost($request);
+            $freshSupplier = $supplier->fresh();
+            if (!$canViewCost && $freshSupplier) {
+                $freshSupplier->setAttribute('balance_due', null);
+                $freshSupplier->setAttribute('cost_masked', true);
+            }
+
             return response()->json([
                 'status' => 'success',
+                'cost_masked' => !$canViewCost,
                 'message' => 'Supplier opening balance payment deleted and balance restored.',
                 'data' => [
-                    'supplier' => $supplier->fresh(),
+                    'supplier' => $freshSupplier,
                 ],
             ]);
         } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {

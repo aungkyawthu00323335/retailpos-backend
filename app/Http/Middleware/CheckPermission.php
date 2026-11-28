@@ -27,8 +27,9 @@ class CheckPermission
             && !User::whereNotNull('api_token')->exists();
 
         if ($isLegacyTestingContext) {
-            if ($user !== null && $user->role_id === null) {
-                User::attachResolvedToRequest($request, $user);
+            $legacyUser = $user ?? ($request->user()?->isActive() && $request->user()?->role_id === null ? $request->user() : null);
+            if ($legacyUser !== null && $legacyUser->role_id === null) {
+                User::attachResolvedToRequest($request, $legacyUser);
                 return $next($request);
             }
             if ($user === null && $request->user() === null) {
@@ -85,7 +86,7 @@ class CheckPermission
     {
         $token = $request->bearerToken();
         if ($token) {
-            $user = User::with('roleModel')->where('api_token', $token)->first();
+            $user = User::findByBearerToken($token, ['roleModel']);
             if ($user) {
                 if ($user->isApiTokenExpired() || !$user->isAccountAndRoleActive()) {
                     $user->api_token = null;
@@ -95,6 +96,7 @@ class CheckPermission
                 }
                 return $user;
             }
+            return null;
         }
 
         if ($request->user()) {

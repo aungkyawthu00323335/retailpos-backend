@@ -213,14 +213,21 @@ class ProductController extends Controller
             $query->where('has_variants', $request->boolean('has_variants'));
         }
 
+        $canViewCost = app(\App\Services\PurchaseAccountingService::class)->canViewCost($request);
+        $request->attributes->set('_can_view_cost', $canViewCost);
+
         $sortBy = $request->input('sort_by', 'id');
         $sortOrder = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
         $allowedSorts = [
             'id', 'name', 'code', 'sku', 'category_name', 'brand_name',
-            'has_variants', 'retail_price', 'selling_price', 'purchase_price',
-            'cost_price', 'stock_quantity', 'alert_quantity', 'low_qty',
+            'has_variants', 'retail_price', 'selling_price',
+            'stock_quantity', 'alert_quantity', 'low_qty',
             'added_by',
         ];
+        if ($canViewCost) {
+            $allowedSorts[] = 'purchase_price';
+            $allowedSorts[] = 'cost_price';
+        }
         if (!in_array($sortBy, $allowedSorts, true)) {
             $sortBy = 'id';
             $sortOrder = 'desc';
@@ -235,9 +242,6 @@ class ProductController extends Controller
 
         $page = max(1, (int)$request->input('page', 1));
         $search = trim((string)$request->input('search', ''));
-
-        $canViewCost = app(\App\Services\PurchaseAccountingService::class)->canViewCost($request);
-        $request->attributes->set('_can_view_cost', $canViewCost);
 
         $inStockFirst = $isPos && $warehouseId !== null && $request->boolean('in_stock_first');
         $cursorData = $inStockFirst ? null : ListCursorHelper::decode(

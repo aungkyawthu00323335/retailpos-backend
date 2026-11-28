@@ -44,8 +44,44 @@ class UserController extends Controller
      */
     public function index(Request $request)
     {
+        $caller = User::resolveFromRequest($request);
+        if (!$caller) {
+            return response()->json([
+                'status' => 'error',
+                'code' => 'UNAUTHENTICATED',
+                'message' => 'Unauthenticated session. Please provide a valid Bearer token.',
+            ], 401);
+        }
+
+        $canViewUsers = $caller->isSuperAdmin() || $caller->hasPermission('users.view');
+
         if ($request->boolean('compact')) {
-            $users = User::query()
+            $compactAllowedPerms = [
+                'users.view', 'roles.view',
+                'sales.view', 'sale_returns.view', 'purchases.view', 'purchase_returns.view',
+                'adjustments.view', 'transfers.view', 'quotations.view', 'expenses.view',
+                'cash_register.view',
+                'reports.view', 'report_sales.view', 'report_purchases.view', 'report_register.view',
+                'report_z_report.view', 'report_cash_flow.view', 'report_cashier_audit.view',
+                'report_expense.view', 'report_sales_return.view', 'report_purchase_return.view',
+            ];
+            $canReadCompact = $canViewUsers;
+            if (!$canReadCompact) {
+                foreach ($compactAllowedPerms as $perm) {
+                    if ($caller->hasPermission($perm)) {
+                        $canReadCompact = true;
+                        break;
+                    }
+                }
+            }
+            if (!$canReadCompact) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Access Denied: You do not have permission to list staff users.',
+                ], 403);
+            }
+
+            $usersQuery = User::query()
                 ->with('roleModel:id,slug')
                 ->select(['id', 'user_id', 'name', 'role_id', 'role', 'branch', 'status'])
                 ->when($request->filled('search'), function ($q) use ($request) {
@@ -57,19 +93,44 @@ class UserController extends Controller
                     });
                 })
                 ->when($request->filled('role'), fn ($q) => $q->where('role', $request->input('role')))
-                ->when($request->filled('branch'), fn ($q) => $q->where('branch', $request->input('branch')))
+                ->when($request->filled('branch'), fn ($q) => $q->where('branch', $request->input('branch')));
+
+            if (!$canViewUsers) {
+                $allowedOutletIds = $caller->getAllowedOutlets()->pluck('id')->all();
+                if (!empty($allowedOutletIds)) {
+                    $usersQuery->where(function ($q) use ($allowedOutletIds, $caller) {
+                        $q->where('id', $caller->id)
+                          ->orWhereHas('outlets', fn ($oq) => $oq->whereIn('outlets.id', $allowedOutletIds));
+                    });
+                } else {
+                    $usersQuery->where('id', $caller->id);
+                }
+            }
+
+            $users = $usersQuery
                 ->orderBy('id', 'asc')
                 ->get()
-                ->map(fn (User $u) => [
-                    'id' => $u->id,
-                    'user_id' => $u->user_id,
-                    'name' => $u->name,
-                    'role' => $u->role,
-                    'role_id' => $u->role_id,
-                    'branch' => $u->branch,
-                    'status' => $u->status,
-                    'is_super_admin' => (bool) $u->isSuperAdmin(),
-                ]);
+                ->map(function (User $u) use ($canViewUsers) {
+                    if ($canViewUsers) {
+                        return [
+                            'id' => $u->id,
+                            'user_id' => $u->user_id,
+                            'name' => $u->name,
+                            'role' => $u->role,
+                            'role_id' => $u->role_id,
+                            'branch' => $u->branch,
+                            'status' => $u->status,
+                            'is_super_admin' => (bool) $u->isSuperAdmin(),
+                        ];
+                    }
+                    return [
+                        'id' => $u->id,
+                        'name' => $u->name,
+                        'role' => $u->role,
+                        'branch' => $u->branch,
+                        'status' => $u->status,
+                    ];
+                });
 
             return response()->json([
                 'status' => 'success',
@@ -77,15 +138,7 @@ class UserController extends Controller
             ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         }
 
-        $caller = User::resolveFromRequest($request);
-        if (!$caller) {
-            return response()->json([
-                'status' => 'error',
-                'code' => 'UNAUTHENTICATED',
-                'message' => 'Unauthenticated session. Please provide a valid Bearer token.',
-            ], 401);
-        }
-        if (!$caller->isSuperAdmin() && !$caller->hasPermission('users.view')) {
+        if (!$canViewUsers) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Access Denied: You do not have permission (users.view) to access this resource.',
@@ -149,7 +202,7 @@ class UserController extends Controller
             'name' => 'required|string|max:255',
             'email' => 'required|email|max:255|unique:users,email',
             'phone' => 'nullable|string|max:50',
-            'password' => 'nullable|string|min:6',
+            'password' => 'required|string|min:6',
             'role_id' => 'nullable|exists:roles,id',
             'role' => 'nullable|string|max:100',
             'branch' => 'nullable|string|max:255',
@@ -245,7 +298,7 @@ class UserController extends Controller
             'name' => $validated['name'],
             'email' => $validated['email'],
             'phone' => $validated['phone'] ?? null,
-            'password' => Hash::make($validated['password'] ?? 'password123'),
+            'password' => Hash::make($validated['password']),
             'role_id' => $roleId,
             'role' => $roleName,
             'branch' => $branchName,

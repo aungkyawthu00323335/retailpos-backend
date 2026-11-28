@@ -842,7 +842,16 @@ class Phase1AuthRbacSecurityTest extends TestCase
             ->assertStatus(200)
             ->assertJsonPath('user.is_super_admin', false);
 
-        $compactRes = $this->withToken($freshToken)->getJson('/api/users?compact=1');
+        // Non-users.view staff calling compact=1 gets minimal list without privilege flags (BUG-014)
+        $floorCompactRes = $this->withToken($freshToken)->getJson('/api/users?compact=1');
+        $floorCompactRes->assertStatus(200);
+        foreach ($floorCompactRes->json('data') as $row) {
+            $this->assertArrayNotHasKey('is_super_admin', $row);
+            $this->assertArrayNotHasKey('role_id', $row);
+        }
+
+        // Users with users.view (Super Admin) see accurate is_super_admin flags (Floor Supervisor is NEVER super admin)
+        $compactRes = $this->withToken($this->superAdmin->api_token)->getJson('/api/users?compact=1');
         $compactRes->assertStatus(200);
         $compactById = collect($compactRes->json('data'))->keyBy('id');
         $this->assertFalse($compactById[$floorUser->id]['is_super_admin']);
@@ -960,8 +969,8 @@ class Phase1AuthRbacSecurityTest extends TestCase
         $this->assertArrayHasKey('id', $firstCompact);
         $this->assertArrayHasKey('name', $firstCompact);
         $this->assertArrayHasKey('role', $firstCompact);
-        $this->assertArrayHasKey('role_id', $firstCompact);
-        $this->assertArrayHasKey('is_super_admin', $firstCompact);
+        $this->assertArrayNotHasKey('role_id', $firstCompact);
+        $this->assertArrayNotHasKey('is_super_admin', $firstCompact);
         $this->assertArrayNotHasKey('email', $firstCompact);
         $this->assertArrayNotHasKey('phone', $firstCompact);
         $this->assertArrayNotHasKey('api_token', $firstCompact);

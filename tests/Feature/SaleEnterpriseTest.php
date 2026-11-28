@@ -342,23 +342,27 @@ class SaleEnterpriseTest extends TestCase
         // Verify stock is 18
         $this->assertEquals(18.0, (float)StockBalance::where('product_id', $this->product->id)->value('quantity'));
 
-        // Update to Pending
+        // BUG-005 (C-02): Reverting Completed -> Pending via PUT /api/sales/{id} is strictly forbidden (422)
         $updatePayload = $payload;
         $updatePayload['status'] = 'Pending';
 
         $updateRes = $this->actingAs($this->user)->putJson("/api/sales/{$saleId}", $updatePayload);
-        $updateRes->assertStatus(200);
+        $updateRes->assertStatus(422);
 
-        // Stock and FIFO batch must be restored back to 20
+        // Sale stays Completed and stock remains 18 until properly Voided
+        $this->assertEquals(18.0, (float)StockBalance::where('product_id', $this->product->id)->value('quantity'));
+        $this->assertEquals('Completed', Sale::findOrFail($saleId)->status);
+
+        // Reversing via audited Void endpoint restores stock, FIFO batch, and customer spend cleanly
+        $voidRes = $this->actingAs($this->user)->postJson("/api/sales/{$saleId}/void", [
+            'reason' => 'Audited cancellation',
+        ]);
+        $voidRes->assertStatus(200);
+
         $this->assertEquals(20.0, (float)StockBalance::where('product_id', $this->product->id)->value('quantity'));
         $this->assertEquals(20.0, (float)InventoryBatch::where('product_id', $this->product->id)->value('remaining_quantity'));
+        $this->assertEquals('Voided', Sale::findOrFail($saleId)->status);
 
-        // Sale total_cogs must be 0
-        $sale = Sale::findOrFail($saleId);
-        $this->assertEquals('Pending', $sale->status);
-        $this->assertEquals(0.0, (float)$sale->total_cogs);
-
-        // Customer spend and visits must be deducted
         $this->customerA->refresh();
         $this->assertEquals(0.0, (float)$this->customerA->total_spent);
         $this->assertEquals(0, $this->customerA->total_visits);
@@ -1815,12 +1819,14 @@ class SaleEnterpriseTest extends TestCase
     }
 
     /**
-     * 32. Offline Sync: Stock overdraft is permitted without 422 RuntimeException and notes are appended.
+     * 32. Offline Sync: Stock overdraft is permitted via /api/sales/bulk-sync (with idempotency_key)
+     * while direct online /api/sales rejects is_offline_sync spoofing (BUG-006).
      */
     public function test_offline_sync_overdraft_sale_is_accepted_without_422(): void
     {
-        // Product currently has 100 stock. Request 200 units with is_offline_sync: true
+        // Product currently has 100 stock. Request 200 units
         $payload = [
+            'idempotency_key' => 'offline-overdraft-test-32',
             'customer_name' => 'Offline Customer',
             'warehouse_name' => $this->warehouse->name,
             'date' => now()->toDateTimeString(),
@@ -1843,19 +1849,26 @@ class SaleEnterpriseTest extends TestCase
             'payments' => [['payment_type' => 'Cash', 'amount' => 3000000.0]],
         ];
 
-        $response = $this->actingAs($this->user)->postJson('/api/sales', $payload);
-        $response->assertStatus(201);
-        $this->assertStringContainsString('Offline Sync Overdraft', $response->json('data.notes'));
+        // Direct online POST /api/sales rejects is_offline_sync flag (422)
+        $this->actingAs($this->user)->postJson('/api/sales', $payload)->assertStatus(422);
+
+        // Legitimate offline queue sync via /api/sales/bulk-sync accepts overdraft with audit note
+        $response = $this->actingAs($this->user)->postJson('/api/sales/bulk-sync', [
+            'sales' => [$payload],
+        ]);
+        $response->assertStatus(200)->assertJsonPath('synced_count', 1);
+        $this->assertStringContainsString('Offline Sync Overdraft', (string)$response->json('synced.0.sale.notes'));
     }
 
     /**
-     * 33. Offline Sync: Below cost sale does not throw 422 and appends audit note.
+     * 33. Offline Sync: Below-cost selling is strictly blocked for Cashiers even during offline sync (BUG-006 / C-03 / C-11).
      */
-    public function test_offline_sync_below_cost_sale_is_accepted_without_422(): void
+    public function test_offline_sync_below_cost_sale_is_blocked_for_cashier(): void
     {
-        // Cost is 10,000 Ks. Cashier offline sold at 5,000 Ks (below cost)
+        // Cost is 10,000 Ks. Cashier attempts to sell at 5,000 Ks (below cost)
         $cashier = \App\Models\User::factory()->create(['role' => 'Cashier']);
         $payload = [
+            'idempotency_key' => 'offline-below-cost-test-33',
             'customer_name' => 'Offline Customer Below Cost',
             'warehouse_name' => $this->warehouse->name,
             'date' => now()->toDateTimeString(),
@@ -1879,9 +1892,16 @@ class SaleEnterpriseTest extends TestCase
             'payments' => [['payment_type' => 'Cash', 'amount' => 10000.0]],
         ];
 
-        $response = $this->actingAs($cashier)->postJson('/api/sales', $payload);
-        $response->assertStatus(201);
-        $this->assertStringContainsString('Offline Sync Below Cost', (string)$response->json('data.notes'));
+        // Rejected on direct /api/sales
+        $this->actingAs($cashier)->postJson('/api/sales', $payload)->assertStatus(422);
+
+        // Also rejected inside /api/sales/bulk-sync (zero below-cost loophole for non-managers)
+        $bulkRes = $this->actingAs($cashier)->postJson('/api/sales/bulk-sync', [
+            'sales' => [$payload],
+        ]);
+        $bulkRes->assertStatus(200)
+            ->assertJsonPath('synced_count', 0)
+            ->assertJsonPath('failed_count', 1);
     }
 
     /**

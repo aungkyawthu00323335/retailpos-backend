@@ -32,7 +32,7 @@ class AuthController extends Controller
             ], 422);
         }
 
-        // Extract digits for flexible phone number normalization
+        // Extract digits for exact full-number phone normalization (never match partial suffixes)
         $digitsOnly = preg_replace('/\D+/', '', $identifier);
 
         $user = User::with(['roleModel', 'outlets'])
@@ -42,8 +42,7 @@ class AuthController extends Controller
                   ->orWhere('phone', $identifier);
 
                 if (!empty($digitsOnly) && strlen($digitsOnly) >= 7) {
-                    $last7 = substr($digitsOnly, -7);
-                    $q->orWhereRaw("REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?", ["%{$last7}"]);
+                    $q->orWhereRaw("REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') = ?", [$digitsOnly]);
                 }
             })
             ->first();
@@ -82,9 +81,9 @@ class AuthController extends Controller
             ], 403);
         }
 
-        // Generate stateless secure token with 24-hour expiration timestamp
+        // Generate stateless secure token (stored as SHA-256 digest at rest; plaintext returned once to client)
         $token = Str::random(60);
-        $user->api_token = $token;
+        $user->api_token = User::hashApiToken($token);
         $user->api_token_created_at = now();
         $user->save();
 
@@ -122,14 +121,15 @@ class AuthController extends Controller
     public function logout(Request $request)
     {
         $token = $request->bearerToken();
+        $user = $token ? User::findByBearerToken($token) : null;
+        if (!$user && $request->user()) {
+            $user = $request->user();
+        }
 
-        if ($token) {
-            $user = User::where('api_token', $token)->first();
-            if ($user) {
-                $user->api_token = null;
-                $user->api_token_created_at = null;
-                $user->save();
-            }
+        if ($user) {
+            $user->api_token = null;
+            $user->api_token_created_at = null;
+            $user->save();
         }
 
         return response()->json([
@@ -147,7 +147,7 @@ class AuthController extends Controller
 
         $user = null;
         if ($token) {
-            $user = User::with(['roleModel', 'outlets'])->where('api_token', $token)->first();
+            $user = User::findByBearerToken($token, ['roleModel', 'outlets']);
             if ($user && ($user->isApiTokenExpired() || !$user->isAccountAndRoleActive())) {
                 $user->api_token = null;
                 $user->api_token_created_at = null;
@@ -242,7 +242,7 @@ class AuthController extends Controller
 
         $newToken = Str::random(60);
         $user->password = $validated['new_password'];
-        $user->api_token = $newToken;
+        $user->api_token = User::hashApiToken($newToken);
         $user->api_token_created_at = now();
         $user->save();
 

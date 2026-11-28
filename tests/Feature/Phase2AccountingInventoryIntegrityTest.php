@@ -523,28 +523,31 @@ class Phase2AccountingInventoryIntegrityTest extends TestCase
         ]);
         StockBalance::create(['warehouse_id' => $this->wh1->id, 'product_id' => $product->id, 'quantity' => 0.0]);
 
-        // 1. Offline POS sale creates -5 negative stock overdraft
-        $this->withToken($this->admin->api_token)->postJson('/api/sales', [
-            'customer_id' => $this->customer->id,
-            'customer_name' => $this->customer->name,
-            'warehouse_id' => $this->wh1->id,
-            'warehouse_name' => $this->wh1->name,
-            'date' => '2026-11-12 09:00:00',
-            'status' => 'Completed',
-            'payment_type' => 'Cash',
-            'subtotal' => 750.0,
-            'grand_total' => 750.0,
-            'paid_amount' => 750.0,
-            'is_offline_sync' => true,
-            'items' => [[
-                'product_id' => $product->id,
-                'product_code' => $product->code,
-                'product_name' => $product->name,
-                'quantity' => 5,
-                'unit_price' => 150.0,
+        // 1. Offline POS sale via bulk-sync creates -5 negative stock overdraft
+        $this->withToken($this->admin->api_token)->postJson('/api/sales/bulk-sync', [
+            'sales' => [[
+                'idempotency_key' => 'p2-ovd-sync-01',
+                'customer_id' => $this->customer->id,
+                'customer_name' => $this->customer->name,
+                'warehouse_id' => $this->wh1->id,
+                'warehouse_name' => $this->wh1->name,
+                'date' => '2026-11-12 09:00:00',
+                'status' => 'Completed',
+                'payment_type' => 'Cash',
                 'subtotal' => 750.0,
+                'grand_total' => 750.0,
+                'paid_amount' => 750.0,
+                'is_offline_sync' => true,
+                'items' => [[
+                    'product_id' => $product->id,
+                    'product_code' => $product->code,
+                    'product_name' => $product->name,
+                    'quantity' => 5,
+                    'unit_price' => 150.0,
+                    'subtotal' => 750.0,
+                ]],
             ]],
-        ])->assertStatus(201);
+        ])->assertStatus(200)->assertJsonPath('synced_count', 1);
 
         $this->assertEqualsWithDelta(
             -5.0,

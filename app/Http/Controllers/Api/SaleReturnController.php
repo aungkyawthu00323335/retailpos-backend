@@ -1474,10 +1474,18 @@ class SaleReturnController extends Controller
                     'message' => 'Unauthorized. Issuing a sale return refund requires sale_returns.pay or sales.refund permission.',
                 ], 403);
             }
-            $userId = $validated['user_id'] ?? $authUser?->id;
-            $userName = !empty($validated['user_name']) ? $validated['user_name'] : ($authUser?->name ?? 'Super Admin');
-            $userRole = !empty($validated['user_role']) ? $validated['user_role'] : ($authUser?->role ?? 'Super Admin');
-            $createdBy = !empty($validated['created_by']) ? $validated['created_by'] : ($userName . ' (' . $userRole . ')');
+            if ($authUser !== null) {
+                // BUG-004: Strictly derive actor identity from authenticated Bearer user
+                $userId = $authUser->id;
+                $userName = $authUser->name ?: 'Cashier';
+                $userRole = $authUser->roleModel?->name ?? ($authUser->role ?: 'Cashier');
+                $createdBy = "{$userName} ({$userRole})";
+            } else {
+                $userId = $validated['user_id'] ?? null;
+                $userName = !empty($validated['user_name']) ? $validated['user_name'] : 'Super Admin';
+                $userRole = !empty($validated['user_role']) ? $validated['user_role'] : 'Super Admin';
+                $createdBy = !empty($validated['created_by']) ? $validated['created_by'] : ($userName . ' (' . $userRole . ')');
+            }
 
             $refundTender = $validated['refund_tender'] ?? $validated['payment_type'] ?? 'Cash';
             $cashRegisterId = $this->resolveActiveCashRegisterId(
@@ -2105,8 +2113,12 @@ class SaleReturnController extends Controller
             $existingPayments = $return->payments;
             $updatedPayments = array_values($existingPayments);
             $authUser = User::resolveFromRequest($request) ?? $request->user();
-            $globalUserName = $validated['user_name'] ?? ($authUser?->name ?? ($return->user_name ?: 'Super Admin'));
-            $globalUserRole = $validated['user_role'] ?? ($authUser?->role ?? ($return->user_role ?: 'Super Admin'));
+            $globalUserName = $authUser !== null
+                ? ($authUser->name ?: 'Cashier')
+                : ($validated['user_name'] ?? ($return->user_name ?: 'Super Admin'));
+            $globalUserRole = $authUser !== null
+                ? ($authUser->roleModel?->name ?? ($authUser->role ?: 'Cashier'))
+                : ($validated['user_role'] ?? ($return->user_role ?: 'Super Admin'));
 
             $defaultRegId = $this->resolveActiveCashRegisterId(
                 !empty($validated['cash_register_id']) ? (int)$validated['cash_register_id'] : null,

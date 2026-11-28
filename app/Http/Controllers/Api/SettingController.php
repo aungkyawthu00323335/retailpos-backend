@@ -6,6 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\Setting;
 use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 
 class SettingController extends Controller
 {
@@ -153,20 +156,34 @@ class SettingController extends Controller
 
         $rawDeletePin = trim((string)($merged['delete_security_pin'] ?? ''));
         $merged['has_delete_security_pin'] = $rawDeletePin !== '';
-
-        // Mask plaintext security PIN unless caller holds general_settings.update or Super Admin
-        $caller = User::resolveFromRequest($request);
-        $canReadPinSecrets = $caller !== null
-            && ($caller->isSuperAdmin() || $caller->hasPermission('general_settings.update'));
-
-        if (!$canReadPinSecrets) {
-            $merged['delete_security_pin'] = '';
-        }
+        // Never expose stored Delete Security PIN (plaintext or hash) in API responses
+        $merged['delete_security_pin'] = '';
 
         return response()->json([
             'status' => 'success',
             'data' => $merged,
         ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    }
+
+    public static function deletePinGrantCacheKey(int $userId, string $token): string
+    {
+        return 'delete_pin_grant:' . $userId . ':' . hash('sha256', $token);
+    }
+
+    public static function verifyDeletePinValue(string $enteredPin): bool
+    {
+        $stored = trim((string) Setting::get('delete_security_pin', ''));
+        if ($stored === '') {
+            return true;
+        }
+        $entered = trim($enteredPin);
+        if ($entered === '') {
+            return false;
+        }
+        if (str_starts_with($stored, '$2y$') || str_starts_with($stored, '$2b$') || str_starts_with($stored, '$argon2')) {
+            return Hash::check($entered, $stored);
+        }
+        return hash_equals($stored, $entered);
     }
 
     /**
@@ -186,7 +203,8 @@ class SettingController extends Controller
     }
 
     /**
-     * Server-side verification of Super Level Delete Security PIN (never requires exposing plaintext PIN to non-admins).
+     * Server-side verification of Super Level Delete Security PIN (never requires exposing plaintext PIN).
+     * Issues a short-lived per-user verification grant token accepted by RequireDeleteSecurityPin middleware.
      */
     public function verifyDeletePin(Request $request)
     {
@@ -195,18 +213,32 @@ class SettingController extends Controller
         ]);
 
         $expected = trim((string) Setting::get('delete_security_pin', ''));
+        $caller = User::resolveFromRequest($request) ?? $request->user();
+        $issueGrant = function () use ($caller): ?string {
+            if (!$caller || !$caller->id) {
+                return null;
+            }
+            $grantToken = Str::random(48);
+            Cache::put(self::deletePinGrantCacheKey((int) $caller->id, $grantToken), true, now()->addMinutes(5));
+            return $grantToken;
+        };
+
         if ($expected === '') {
+            $grant = $issueGrant();
             return response()->json([
                 'status' => 'success',
                 'verified' => true,
+                'delete_pin_token' => $grant,
             ]);
         }
 
         $entered = trim((string) ($validated['pin'] ?? ''));
-        if ($entered !== '' && hash_equals($expected, $entered)) {
+        if ($entered !== '' && self::verifyDeletePinValue($entered)) {
+            $grant = $issueGrant();
             return response()->json([
                 'status' => 'success',
                 'verified' => true,
+                'delete_pin_token' => $grant,
             ]);
         }
 
@@ -333,6 +365,9 @@ class SettingController extends Controller
                 $strVal = in_array(strtolower($strVal), ['my', 'en'], true) ? strtolower($strVal) : 'my';
             } elseif ($key === 'delete_security_pin') {
                 $strVal = trim($strVal);
+                if ($strVal !== '') {
+                    $strVal = Hash::make($strVal);
+                }
             } elseif ($key === 'timezone') {
                 $strVal = trim($strVal);
             }

@@ -208,6 +208,7 @@ class RetailPosTest extends TestCase
         $batch = [
             'sales' => [
                 [
+                    'idempotency_key' => 'offline-sync-test-001',
                     'reference_no' => 'OFFLINE-SYNC-TEST-001',
                     'customer_name' => 'Walk-in Customer',
                     'warehouse_name' => 'Main Warehouse Branch',
@@ -230,6 +231,7 @@ class RetailPosTest extends TestCase
                     ],
                 ],
                 [
+                    'idempotency_key' => 'offline-sync-test-002',
                     'reference_no' => 'OFFLINE-SYNC-TEST-002',
                     'customer_name' => 'Walk-in Customer',
                     'warehouse_name' => 'Main Warehouse Branch',

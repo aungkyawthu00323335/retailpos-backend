@@ -17,6 +17,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->append(\App\Http\Middleware\CompressJsonResponse::class);
         $middleware->alias([
             'permission' => \App\Http\Middleware\CheckPermission::class,
+            'delete_pin' => \App\Http\Middleware\RequireDeleteSecurityPin::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

@@ -14492,7 +14492,8 @@ class ReportController extends Controller
             $pmLower,
             $userLower,
             $searchLower,
-            $payloadNeedMetaFilter
+            $payloadNeedMetaFilter,
+            $canViewCost
         ): void {
             if (!$includeInPeriod && ($fastPageOnly || $priorStartDateTime === null)) {
                 return;
@@ -14554,6 +14555,7 @@ class ReportController extends Controller
                 $userLower,
                 $searchLower,
                 $srcPartyCol,
+                $canViewCost,
                 &$openingBalance,
                 &$purchCashPaid,
                 &$supplierRefundsReceived,
@@ -14615,8 +14617,10 @@ class ReportController extends Controller
                         $supplierRefundsReceived += $amt;
                         if (!$skipSummary) {
                             $dailySupplierRefundsArr[$dayKey] = ($dailySupplierRefundsArr[$dayKey] ?? 0.0) + $amt;
-                            $tenderTotalsMap[$pmEff] = ($tenderTotalsMap[$pmEff] ?? 0.0) + $amt;
-                            $tenderCountsMap[$pmEff] = ($tenderCountsMap[$pmEff] ?? 0) + 1;
+                            if ($canViewCost) {
+                                $tenderTotalsMap[$pmEff] = ($tenderTotalsMap[$pmEff] ?? 0.0) + $amt;
+                                $tenderCountsMap[$pmEff] = ($tenderCountsMap[$pmEff] ?? 0) + 1;
+                            }
                         }
                     } else {
                         $refundsPaid += $amt;
@@ -17501,7 +17505,8 @@ class ReportController extends Controller
             }
         }
 
-        // Filter by margin_health if requested & accumulate filtered accounting totals
+        // Filter by margin_health if requested (ignored when cost-masked to prevent margin-bracket side-channel leaks)
+        $effectiveMarginHealth = $canViewCost ? $marginHealth : 'All';
         $totalRevenue = 0.0;
         $totalCogs = 0.0;
         $totalProfit = 0.0;
@@ -17527,13 +17532,13 @@ class ReportController extends Controller
             $markupPct = abs($cg) > 0.0001 ? round(($gp / $cg) * 100, 2) : 0.0;
             $isLoss = $rev < -0.0001 ? ($marginPct < -0.005) : ($gp < -0.005);
 
-            if ($marginHealth === 'high' && ($isLoss || $marginPct < 30.0)) {
+            if ($effectiveMarginHealth === 'high' && ($isLoss || $marginPct < 30.0)) {
                 continue;
-            } elseif ($marginHealth === 'moderate' && ($isLoss || $marginPct < 15.0 || $marginPct >= 30.0)) {
+            } elseif ($effectiveMarginHealth === 'moderate' && ($isLoss || $marginPct < 15.0 || $marginPct >= 30.0)) {
                 continue;
-            } elseif ($marginHealth === 'low' && ($isLoss || $marginPct >= 15.0)) {
+            } elseif ($effectiveMarginHealth === 'low' && ($isLoss || $marginPct >= 15.0)) {
                 continue;
-            } elseif ($marginHealth === 'negative' && !$isLoss) {
+            } elseif ($effectiveMarginHealth === 'negative' && !$isLoss) {
                 continue;
             }
 
@@ -17628,7 +17633,7 @@ class ReportController extends Controller
                 'end_date' => $endDate ?? '',
                 'warehouse' => $warehouse,
                 'category' => $category,
-                'margin_health' => $marginHealth,
+                'margin_health' => $effectiveMarginHealth,
             ],
             'data' => $pagedItems,
             'pagination' => [

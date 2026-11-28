@@ -1119,16 +1119,13 @@ class SaleController extends Controller
             }
         }
         $requestedOffline = $request->boolean('is_offline_sync', false) || $request->boolean('allow_offline_sync', false);
-        $isExplicitBackOffice = $request->has('pos_flag') && !$request->boolean('pos_flag');
-        if ($requestedOffline && $isExplicitBackOffice) {
+        if ($requestedOffline) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Offline sync bypass flags are only permitted for POS terminal sync.',
+                'message' => 'Offline sync bypass flags are not permitted on online checkout (/api/sales). Submit queued offline POS transactions via /api/sales/bulk-sync with a valid idempotency_key.',
             ], 422);
         }
-        $isOffline = $requestedOffline && ($isLegacyTestingBypass || $authUser === null || $authUser->isSuperAdmin()
-            || $authUser->hasPermission('pos.checkout') || $authUser->hasPermission('pos.create') || $authUser->hasPermission('sales.create')
-            || strtolower(trim((string)($authUser->roleModel?->name ?? ($authUser->role ?? '')))) === 'cashier');
+        $isOffline = false;
 
         try {
             $sale = $this->createSaleFromValidated($validated, $authUser, $isOffline, true);
@@ -1347,34 +1344,40 @@ class SaleController extends Controller
             $rawDateHasTime = str_contains($rawDateInput, ':') || str_contains($rawDateInput, 'T');
             $txDate = $accounting->normalizeTransactionDate($rawDateInput);
 
-            if (!$authUser && !empty($validated['user_id'])) {
-                $authUser = \App\Models\User::find($validated['user_id']);
-            }
-
-            $userName = !empty($validated['user_name'])
-                ? $validated['user_name']
-                : ($authUser?->name ?? null);
-            $userRole = $authUser
-                ? ($authUser->roleModel?->name ?? ($authUser->role ?? null))
-                : (!empty($validated['user_role']) ? $validated['user_role'] : null);
-
-            if (empty($userName) && !empty($validated['created_by'])) {
-                if (preg_match('/^(.*?)\s*\((.*?)\)$/', $validated['created_by'], $m)) {
-                    $userName = trim($m[1]);
-                    $userRole = $userRole ?: trim($m[2]);
-                } else {
-                    $userName = trim($validated['created_by']);
+            if ($authUser !== null) {
+                // BUG-004: Strictly derive actor identity from authenticated Bearer user (never trust client-supplied actor spoofing)
+                $userName = $authUser->name ?: 'Cashier';
+                $userRole = $authUser->roleModel?->name ?? ($authUser->role ?: 'Cashier');
+                $createdBy = "{$userName} ({$userRole})";
+            } else {
+                if (!empty($validated['user_id'])) {
+                    $authUser = \App\Models\User::find($validated['user_id']);
                 }
+                $userName = !empty($validated['user_name'])
+                    ? $validated['user_name']
+                    : ($authUser?->name ?? null);
+                $userRole = $authUser
+                    ? ($authUser->roleModel?->name ?? ($authUser->role ?? null))
+                    : (!empty($validated['user_role']) ? $validated['user_role'] : null);
+
+                if (empty($userName) && !empty($validated['created_by'])) {
+                    if (preg_match('/^(.*?)\s*\((.*?)\)$/', $validated['created_by'], $m)) {
+                        $userName = trim($m[1]);
+                        $userRole = $userRole ?: trim($m[2]);
+                    } else {
+                        $userName = trim($validated['created_by']);
+                    }
+                }
+                if (empty($userName)) {
+                    $userName = $authUser?->name ?: 'Cashier';
+                }
+                if (empty($userRole)) {
+                    $userRole = $authUser?->role ?: ((!empty($userName) && str_contains(strtolower($userName), 'admin')) ? 'Super Admin' : 'Cashier');
+                }
+                $createdBy = !empty($validated['created_by'])
+                    ? $validated['created_by']
+                    : "$userName ($userRole)";
             }
-            if (empty($userName)) {
-                $userName = $authUser?->name ?: 'Cashier';
-            }
-            if (empty($userRole)) {
-                $userRole = $authUser?->role ?: ((!empty($userName) && str_contains(strtolower($userName), 'admin')) ? 'Super Admin' : 'Cashier');
-            }
-            $createdBy = !empty($validated['created_by'])
-                ? $validated['created_by']
-                : "$userName ($userRole)";
 
             $warehouseId = $unitService->warehouseId($validated['warehouse_id'] ?? null, $validated['warehouse_name'] ?? null);
             if ($warehouseId === null && \App\Models\Outlet::query()->exists()) {
@@ -1451,7 +1454,7 @@ class SaleController extends Controller
                         ->orderByDesc('id')
                         ->value('id');
                 } else {
-                    $uId = $validated['user_id'] ?? $authUser?->id;
+                    $uId = $authUser?->id ?? ($validated['user_id'] ?? null);
                     $isManagerActor = in_array(strtolower((string)$userRole), ['super admin', 'admin', 'manager'], true)
                         || ($authUser?->isSuperAdmin() ?? false);
                     if (!$isManagerActor && $explicitReg->user_id && $uId && (int)$explicitReg->user_id !== (int)$uId) {
@@ -1473,7 +1476,7 @@ class SaleController extends Controller
                 $activeReg = \App\Models\CashRegister::whereIn('status', $openRegStatuses)
                     ->when($warehouseId, fn($q) => $q->where('warehouse_id', $warehouseId), fn($q) => $q->where('warehouse_name', $validated['warehouse_name']))
                     ->where(function ($q) use ($validated, $authUser, $userName) {
-                        $uId = $validated['user_id'] ?? $authUser?->id;
+                        $uId = $authUser?->id ?? ($validated['user_id'] ?? null);
                         if ($uId) $q->where('user_id', $uId);
                         if ($userName) $q->orWhere('user_name', $userName);
                     })
@@ -1601,7 +1604,7 @@ class SaleController extends Controller
                 'quotation_id'   => $validated['quotation_id'] ?? null,
                 'cash_register_id' => $cashRegisterId,
                 'created_by'     => $createdBy,
-                'user_id'        => $validated['user_id'] ?? $authUser?->id,
+                'user_id'        => $authUser?->id ?? ($validated['user_id'] ?? null),
                 'user_name'      => $userName,
                 'user_role'      => $userRole,
             ];
@@ -1711,24 +1714,17 @@ class SaleController extends Controller
                         $costStr = number_format($costPrice, 2);
                         $priceStr = number_format($effBasePrice, 2);
                         $pName = $it['product_name'] ?? $prod->name;
-                        if ($isOffline) {
-                            \Illuminate\Support\Facades\Log::warning("POS Offline Sync: Below-cost sale accepted for '{$pName}' ({$priceStr} < {$costStr}). Audit note appended.");
-                            $sale->update([
-                                'notes' => trim(($sale->notes ?? '') . " [Offline Sync Below Cost: {$pName} sold at {$priceStr}, cost was {$costStr}]"),
-                            ]);
-                        } else {
-                            $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
-                            $val = \Illuminate\Support\Facades\Validator::make([], []);
-                            $val->errors()->add('items', $msg);
-                            throw new \Illuminate\Validation\ValidationException(
-                                validator: $val,
-                                response: response()->json([
-                                    'status' => 'error',
-                                    'message' => $msg,
-                                    'errors' => ['items' => [$msg], 'below_cost' => [$msg]],
-                                ], 422)
-                            );
-                        }
+                        $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                        $val = \Illuminate\Support\Facades\Validator::make([], []);
+                        $val->errors()->add('items', $msg);
+                        throw new \Illuminate\Validation\ValidationException(
+                            validator: $val,
+                            response: response()->json([
+                                'status' => 'error',
+                                'message' => $msg,
+                                'errors' => ['items' => [$msg], 'below_cost' => [$msg]],
+                            ], 422)
+                        );
                     }
                 }
 
@@ -1737,24 +1733,17 @@ class SaleController extends Controller
                 if ($totalEstimatedBaseCost > 0 && $orderNetRevenue < ($totalEstimatedBaseCost - 0.01)) {
                     $costStr = number_format($totalEstimatedBaseCost, 2);
                     $revStr = number_format($orderNetRevenue, 2);
-                    if ($isOffline) {
-                        \Illuminate\Support\Facades\Log::warning("POS Offline Sync: Order discount below-cost accepted ({$revStr} < {$costStr}). Audit note appended.");
-                        $sale->update([
-                            'notes' => trim(($sale->notes ?? '') . " [Offline Sync Order Below Cost: net revenue was {$revStr}, cost was {$costStr}]"),
-                        ]);
-                    } else {
-                        $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
-                        $val = \Illuminate\Support\Facades\Validator::make([], []);
-                        $val->errors()->add('discount', $msg);
-                        throw new \Illuminate\Validation\ValidationException(
-                            validator: $val,
-                            response: response()->json([
-                                'status' => 'error',
-                                'message' => $msg,
-                                'errors' => ['discount' => [$msg], 'below_cost' => [$msg]],
-                            ], 422)
-                        );
-                    }
+                    $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                    $val = \Illuminate\Support\Facades\Validator::make([], []);
+                    $val->errors()->add('discount', $msg);
+                    throw new \Illuminate\Validation\ValidationException(
+                        validator: $val,
+                        response: response()->json([
+                            'status' => 'error',
+                            'message' => $msg,
+                            'errors' => ['discount' => [$msg], 'below_cost' => [$msg]],
+                        ], 422)
+                    );
                 }
             }
 
@@ -2211,6 +2200,35 @@ class SaleController extends Controller
                 }
                 $validated = $validator->validated();
 
+                if (empty(trim((string) ($validated['idempotency_key'] ?? $idempotencyKey ?? '')))) {
+                    $failed[] = [
+                        'idempotency_key' => $idempotencyKey,
+                        'original_reference_no' => $ref,
+                        'reference_no' => $ref,
+                        'error' => 'Offline bulk sync requires a unique idempotency_key.',
+                    ];
+                    continue;
+                }
+
+                $isLegacyTestingBulk = app()->environment('testing')
+                    && !$request->bearerToken()
+                    && !User::whereNotNull('api_token')->exists()
+                    && ($authUser === null || $authUser->role_id === null);
+                if (!empty($validated['quotation_id'])
+                    && !$isLegacyTestingBulk
+                    && $authUser !== null
+                    && !$authUser->isSuperAdmin()
+                    && !$authUser->hasPermission('quotations.convert_sale')
+                ) {
+                    $failed[] = [
+                        'idempotency_key' => $idempotencyKey,
+                        'original_reference_no' => $ref,
+                        'reference_no' => $ref,
+                        'error' => 'Unauthorized. Converting a quotation requires quotations.convert_sale permission.',
+                    ];
+                    continue;
+                }
+
                 $sale = $this->createSaleFromValidated($validated, $authUser, true, true);
                 $sale->loadMissing(['items', 'payments']);
                 $this->maskSaleCostFields($sale, $canViewCost);
@@ -2374,14 +2392,21 @@ class SaleController extends Controller
             }
 
             $user = \App\Models\User::resolveFromRequest($request) ?? $request->user();
-            $userName = !empty($validated['user_name'])
-                ? trim($validated['user_name'])
-                : ($user?->name ?? (!empty($validated['created_by']) ? trim($validated['created_by']) : ($sale->user_name ?: ($sale->created_by ?: 'Super Admin'))));
-            $userRole = !empty($validated['user_role'])
-                ? trim($validated['user_role'])
-                : ($user?->role ?? ($user?->roleModel?->name ?? ($sale->user_role ?: 'Cashier')));
-            $userId = $validated['user_id'] ?? $user?->id ?? $sale->user_id;
-            $createdBy = !empty($validated['created_by']) ? trim($validated['created_by']) : "$userName ($userRole)";
+            if ($user !== null) {
+                $userName = $user->name ?: 'Cashier';
+                $userRole = $user->roleModel?->name ?? ($user->role ?: 'Cashier');
+                $userId = $user->id;
+                $createdBy = "$userName ($userRole)";
+            } else {
+                $userName = !empty($validated['user_name'])
+                    ? trim($validated['user_name'])
+                    : (!empty($validated['created_by']) ? trim($validated['created_by']) : ($sale->user_name ?: ($sale->created_by ?: 'Super Admin')));
+                $userRole = !empty($validated['user_role'])
+                    ? trim($validated['user_role'])
+                    : ($sale->user_role ?: 'Cashier');
+                $userId = $validated['user_id'] ?? $sale->user_id;
+                $createdBy = !empty($validated['created_by']) ? trim($validated['created_by']) : "$userName ($userRole)";
+            }
 
             $remainingDue = max(0.0, round((float)$sale->grand_total - (float)$sale->paid_amount - (float)($sale->returned_credit_amount ?? 0), 2));
             if ($remainingDue <= 0.001) {
@@ -2822,6 +2847,14 @@ class SaleController extends Controller
             if ($sale->status === 'Voided') {
                 DB::rollBack();
                 return response()->json(['status' => 'error', 'message' => 'Voided sales cannot be edited.'], 422);
+            }
+            $requestedStatus = $validated['status'] ?? $sale->status;
+            if ($sale->status === 'Completed' && $requestedStatus !== 'Completed') {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Completed sales cannot be reverted to Draft, Pending, or Ordered. Use Void Sale or Sale Return to reverse a completed sale.',
+                ], 422);
             }
             $lockedReturn = $this->saleHasActiveReturns($sale);
             if ($lockedReturn) {

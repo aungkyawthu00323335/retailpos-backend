@@ -60,6 +60,18 @@ class PurchaseController extends Controller
             'user_name' => 'purchases.user_name',
         ];
 
+        $canViewCost = $this->accounting()->canViewCost($request);
+        if (!$canViewCost) {
+            unset(
+                $allowedSortCols['grand_total'],
+                $allowedSortCols['total'],
+                $allowedSortCols['paid'],
+                $allowedSortCols['paid_amount'],
+                $allowedSortCols['due'],
+                $allowedSortCols['due_amount']
+            );
+        }
+
         $sortByInput = strtolower(trim((string)$request->input('sort_by', 'id')));
         return $allowedSortCols[$sortByInput] ?? 'purchases.id';
     }
@@ -1070,6 +1082,15 @@ class PurchaseController extends Controller
         $isReceivedStatus = in_array($status, ['Received', 'Completed'], true);
 
         // Draft/Ordered POs (not yet Received) and users without pay permission must never record cash movements
+        $requestedPaidSum = (!empty($validated['payments']) && is_array($validated['payments']))
+            ? (float)collect($validated['payments'])->sum('amount')
+            : (float)($validated['paid_amount'] ?? 0);
+        if (!$canPay && $requestedPaidSum > 0.001) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Unauthorized. Recording a purchase payment requires purchases.pay permission.',
+            ], 403);
+        }
         $hasPaymentsArray = $isReceivedStatus && $canPay && !empty($validated['payments']) && is_array($validated['payments']);
         $rawPaidInput = (!$isReceivedStatus || !$canPay)
             ? 0.0
