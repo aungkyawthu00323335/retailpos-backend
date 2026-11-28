@@ -132,11 +132,12 @@ class InventoryReconciliationService
 
         $sbGrouped = DB::table('stock_balances')
             ->select([
+                'warehouse_id',
                 'product_id',
                 DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
                 DB::raw('SUM(quantity) as book_qty'),
             ])
-            ->groupBy('product_id', 'product_variant_id');
+            ->groupBy('warehouse_id', 'product_id', 'product_variant_id');
         if ($warehouseId !== null) {
             $sbGrouped->where('warehouse_id', $warehouseId);
         } elseif (!empty($allowedWarehouseIds)) {
@@ -152,11 +153,13 @@ class InventoryReconciliationService
             ->where('status', 'active')
             ->where('remaining_quantity', '>', 0.0001)
             ->select([
+                'warehouse_id',
                 'product_id',
                 DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
                 DB::raw('SUM(remaining_quantity) as fifo_qty'),
+                DB::raw('SUM(remaining_quantity * unit_cost) as fifo_value'),
             ])
-            ->groupBy('product_id', 'product_variant_id');
+            ->groupBy('warehouse_id', 'product_id', 'product_variant_id');
         if ($warehouseId !== null) {
             $fifoSkuSub->where('warehouse_id', $warehouseId);
         } elseif (!empty($allowedWarehouseIds)) {
@@ -185,12 +188,15 @@ class InventoryReconciliationService
             $bookCol = 'sb.quantity';
             if ($totalFifoQty > 0.0001) {
                 $balJoin->leftJoinSub($fifoSkuSub, 'fb', function ($join) {
-                    $join->on('fb.product_id', '=', 'sb.product_id')
+                    $join->on('fb.warehouse_id', '=', 'sb.warehouse_id')
+                        ->on('fb.product_id', '=', 'sb.product_id')
                         ->whereRaw('fb.variant_key = COALESCE(sb.product_variant_id, 0)');
                 });
                 $unbatchedExpr = "CASE WHEN ({$bookCol} - COALESCE(fb.fifo_qty, 0)) > 0.0001 THEN ({$bookCol} - COALESCE(fb.fifo_qty, 0)) ELSE 0 END";
+                $cappedFifoValExpr = "CASE WHEN {$bookCol} <= 0.0001 THEN 0 WHEN COALESCE(fb.fifo_qty, 0) > ({$bookCol} + 0.0001) THEN ((COALESCE(fb.fifo_value, 0) * 1.0 * {$bookCol}) / fb.fifo_qty) ELSE COALESCE(fb.fifo_value, 0) END";
             } else {
                 $unbatchedExpr = "CASE WHEN {$bookCol} > 0.0001 THEN {$bookCol} ELSE 0 END";
+                $cappedFifoValExpr = '0';
             }
         } else {
             $balJoin = DB::query()
@@ -200,12 +206,15 @@ class InventoryReconciliationService
             $bookCol = 'sb.book_qty';
             if ($totalFifoQty > 0.0001) {
                 $balJoin->leftJoinSub($fifoSkuSub, 'fb', function ($join) {
-                    $join->on('fb.product_id', '=', 'sb.product_id')
+                    $join->on('fb.warehouse_id', '=', 'sb.warehouse_id')
+                        ->on('fb.product_id', '=', 'sb.product_id')
                         ->on('fb.variant_key', '=', 'sb.variant_key');
                 });
                 $unbatchedExpr = "CASE WHEN ({$bookCol} - COALESCE(fb.fifo_qty, 0)) > 0.0001 THEN ({$bookCol} - COALESCE(fb.fifo_qty, 0)) ELSE 0 END";
+                $cappedFifoValExpr = "CASE WHEN {$bookCol} <= 0.0001 THEN 0 WHEN COALESCE(fb.fifo_qty, 0) > ({$bookCol} + 0.0001) THEN ((COALESCE(fb.fifo_value, 0) * 1.0 * {$bookCol}) / fb.fifo_qty) ELSE COALESCE(fb.fifo_value, 0) END";
             } else {
                 $unbatchedExpr = "CASE WHEN {$bookCol} > 0.0001 THEN {$bookCol} ELSE 0 END";
+                $cappedFifoValExpr = '0';
             }
         }
 
@@ -230,6 +239,7 @@ class InventoryReconciliationService
             COALESCE(SUM({$bookCol}), 0) as total_book_qty,
             COALESCE(SUM({$unbatchedExpr}), 0) as total_unbatched_qty,
             COALESCE(SUM({$bookCol} * ({$costExpr})), 0) as master_valuation,
+            COALESCE(SUM({$cappedFifoValExpr}), 0) as capped_fifo_valuation,
             COALESCE(SUM(({$unbatchedExpr}) * ({$costExpr})), 0) as unbatched_valuation,
             COALESCE(SUM({$bookCol} * ({$retailExpr})), 0) as retail_valuation
         ")->first();
@@ -238,9 +248,10 @@ class InventoryReconciliationService
         $totalBookQty = (float)($sbTotals->total_book_qty ?? 0.0);
         $totalUnbatchedQty = (float)($sbTotals->total_unbatched_qty ?? 0.0);
         $masterValuation = (float)($sbTotals->master_valuation ?? 0.0);
+        $cappedFifoValuation = (float)($sbTotals->capped_fifo_valuation ?? 0.0);
         $unbatchedValuation = (float)($sbTotals->unbatched_valuation ?? 0.0);
         $retailValuation = (float)($sbTotals->retail_valuation ?? 0.0);
-        $effectiveValuation = $fifoBatchValuation + $unbatchedValuation;
+        $effectiveValuation = $cappedFifoValuation + $unbatchedValuation;
 
         // Legacy fallback ONLY for products with zero stock_balances rows anywhere
         $expectedProdCount = $productIds !== null ? count($productIds) : $knownActiveProductCount;
@@ -265,8 +276,8 @@ class InventoryReconciliationService
                 $totalUnbatchedQty += (float)$legacyVal['total_unbatched_qty'];
                 $masterValuation += (float)$legacyVal['master_valuation'];
                 $retailValuation += (float)$legacyVal['retail_valuation'];
-                // Exclude legacy batch part already counted in $fifoBatchValuation
-                $effectiveValuation += ((float)$legacyVal['effective_valuation'] - (float)$legacyVal['fifo_batch_valuation']);
+                // Legacy products had zero stock_balances rows, so none of their valuation was counted in $cappedFifoValuation
+                $effectiveValuation += (float)$legacyVal['effective_valuation'];
             }
         }
 
@@ -403,16 +414,17 @@ class InventoryReconciliationService
             $balanceProductIdQuery->pluck('product_id')->map(fn ($id) => (int)$id)->all()
         );
 
-        // Book quantities keyed by "product_id|variant_id" (variant_id = 0 when base/non-variant)
-        $bookBySku = [];
+        // Book quantities keyed by "warehouse_id|product_id|variant_id" so cross-warehouse discrepancies NEVER cancel out in All-Warehouses mode
+        $bookByWhSku = [];
 
         $balQuery = DB::table('stock_balances')
             ->select([
+                'warehouse_id',
                 'product_id',
                 DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
                 DB::raw('SUM(quantity) as qty'),
             ])
-            ->groupBy('product_id', DB::raw('COALESCE(product_variant_id, 0)'));
+            ->groupBy('warehouse_id', 'product_id', DB::raw('COALESCE(product_variant_id, 0)'));
         if ($warehouseId !== null) {
             $balQuery->where('warehouse_id', $warehouseId);
         } elseif (!empty($allowedWarehouseIds)) {
@@ -422,9 +434,10 @@ class InventoryReconciliationService
             $balQuery->whereIn('product_id', $productIds);
         }
         foreach ($balQuery->get() as $row) {
+            $wid = (int)($row->warehouse_id ?? 0);
             $pid = (int)$row->product_id;
             $vid = (int)$row->variant_key;
-            $bookBySku["{$pid}|{$vid}"] = (float)$row->qty;
+            $bookByWhSku["{$wid}|{$pid}|{$vid}"] = (float)$row->qty;
         }
 
         // Legacy fallback when no stock_balances rows exist at all for a product
@@ -436,25 +449,26 @@ class InventoryReconciliationService
                 $prodVars = $variantsByProduct->get($pid);
                 if ($prod->has_variants && $prodVars && $prodVars->isNotEmpty()) {
                     foreach ($prodVars as $v) {
-                        $bookBySku["{$pid}|{$v->id}"] = (float)(isset($v->stock_quantity) ? $v->stock_quantity : 0.0);
+                        $bookByWhSku["0|{$pid}|{$v->id}"] = (float)(isset($v->stock_quantity) ? $v->stock_quantity : 0.0);
                     }
                 } else {
-                    $bookBySku["{$pid}|0"] = (float)($prod->stock_quantity ?? 0.0);
+                    $bookByWhSku["0|{$pid}|0"] = (float)($prod->stock_quantity ?? 0.0);
                 }
             }
         }
 
-        // FIFO batch subledger sums keyed by "product_id|variant_id"
+        // FIFO batch subledger sums keyed by "warehouse_id|product_id|variant_id"
         $batchQuery = DB::table('inventory_batches')
             ->where('status', 'active')
             ->where('remaining_quantity', '>', 0.0001)
             ->select([
+                'warehouse_id',
                 'product_id',
                 DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
                 DB::raw('SUM(remaining_quantity) as fifo_qty'),
                 DB::raw('SUM(remaining_quantity * unit_cost) as fifo_value'),
             ])
-            ->groupBy('product_id', DB::raw('COALESCE(product_variant_id, 0)'));
+            ->groupBy('warehouse_id', 'product_id', DB::raw('COALESCE(product_variant_id, 0)'));
         if ($warehouseId !== null) {
             $batchQuery->where('warehouse_id', $warehouseId);
         } elseif (!empty($allowedWarehouseIds)) {
@@ -464,17 +478,22 @@ class InventoryReconciliationService
             $batchQuery->whereIn('product_id', $productIds);
         }
 
-        $fifoBySku = [];
+        $fifoByWhSku = [];
         foreach ($batchQuery->get() as $b) {
+            $wid = (int)($b->warehouse_id ?? 0);
             $pid = (int)$b->product_id;
             $vid = (int)$b->variant_key;
-            $fifoBySku["{$pid}|{$vid}"] = [
-                'fifo_qty' => (float)$b->fifo_qty,
-                'fifo_value' => (float)$b->fifo_value,
-            ];
+            // If legacy product has zero stock_balances rows anywhere, map batches to legacy key "0|pid|vid" so book & batch align
+            $effectiveWid = isset($productsWithAnyBalance[$pid]) ? $wid : 0;
+            $k = "{$effectiveWid}|{$pid}|{$vid}";
+            if (!isset($fifoByWhSku[$k])) {
+                $fifoByWhSku[$k] = ['fifo_qty' => 0.0, 'fifo_value' => 0.0];
+            }
+            $fifoByWhSku[$k]['fifo_qty'] += (float)$b->fifo_qty;
+            $fifoByWhSku[$k]['fifo_value'] += (float)$b->fifo_value;
         }
 
-        $allKeys = array_unique(array_merge(array_keys($bookBySku), array_keys($fifoBySku)));
+        $allKeys = array_unique(array_merge(array_keys($bookByWhSku), array_keys($fifoByWhSku)));
         $totalBookQty = 0.0;
         $totalFifoQty = 0.0;
         $totalUnbatchedQty = 0.0;
@@ -487,7 +506,8 @@ class InventoryReconciliationService
         $skuDiscrepancies = [];
 
         foreach ($allKeys as $key) {
-            [$pidStr, $vidStr] = explode('|', $key);
+            [$widStr, $pidStr, $vidStr] = explode('|', $key);
+            $wid = (int)$widStr;
             $pid = (int)$pidStr;
             $vid = (int)$vidStr;
             $prod = $products->get($pid);
@@ -502,16 +522,26 @@ class InventoryReconciliationService
             $unitMasterCost = (float)($varCost ?: ($varPurchase ?: ($prod->cost_price ?: ($prod->purchase_price ?: 0.0))));
             $unitRetailPrice = (float)($varSelling ?: ($prod->retail_price ?: ($prod->selling_price ?: 0.0)));
 
-            $bookQty = (float)($bookBySku[$key] ?? 0.0);
-            $fifoQty = (float)($fifoBySku[$key]['fifo_qty'] ?? 0.0);
-            $fifoVal = (float)($fifoBySku[$key]['fifo_value'] ?? 0.0);
+            $bookQty = (float)($bookByWhSku[$key] ?? 0.0);
+            $fifoQty = (float)($fifoByWhSku[$key]['fifo_qty'] ?? 0.0);
+            $fifoVal = (float)($fifoByWhSku[$key]['fifo_value'] ?? 0.0);
 
             $qtyDiff = round($bookQty - $fifoQty, 4);
             $unbatchedQty = $qtyDiff > 0.0001 ? $qtyDiff : 0.0;
+            $overBatchedQty = ($fifoQty - max(0.0, $bookQty)) > 0.0001
+                ? round($fifoQty - max(0.0, $bookQty), 4)
+                : 0.0;
             $skuMasterVal = $bookQty * $unitMasterCost;
-            // FIFO batches already present value those exact units at their true FIFO unit_cost;
-            // positive unbatched stock falls back conservatively to master cost.
-            $skuEffectiveVal = $fifoVal + ($unbatchedQty * $unitMasterCost);
+            // IAS 2 Inventory Asset Valuation Cap: never value more units than physically on-hand book_qty
+            // (protects Balance Sheet valuation from inflated FIFO batches left by offline negative-stock overdrafts).
+            if ($bookQty <= 0.0001) {
+                $cappedFifoVal = 0.0;
+            } elseif ($fifoQty > $bookQty + 0.0001) {
+                $cappedFifoVal = $fifoVal * ($bookQty / $fifoQty);
+            } else {
+                $cappedFifoVal = $fifoVal;
+            }
+            $skuEffectiveVal = $cappedFifoVal + ($unbatchedQty * $unitMasterCost);
             $skuRetailVal = $bookQty * $unitRetailPrice;
 
             $totalBookQty += $bookQty;
@@ -540,19 +570,29 @@ class InventoryReconciliationService
             $byProduct[$pid]['effective_valuation'] += $skuEffectiveVal;
             $byProduct[$pid]['retail_valuation'] += $skuRetailVal;
 
-            $bySku[$key] = [
-                'product_id' => $pid,
-                'product_variant_id' => $vid > 0 ? $vid : null,
-                'book_qty' => round($bookQty, 4),
-                'fifo_qty' => round($fifoQty, 4),
-                'master_valuation' => round($skuMasterVal, 2),
-                'fifo_valuation' => round($fifoVal, 2),
-                'effective_valuation' => round($skuEffectiveVal, 2),
-                'retail_valuation' => round($skuRetailVal, 2),
-            ];
+            $skuKey = "{$pid}|{$vid}";
+            if (!isset($bySku[$skuKey])) {
+                $bySku[$skuKey] = [
+                    'product_id' => $pid,
+                    'product_variant_id' => $vid > 0 ? $vid : null,
+                    'book_qty' => 0.0,
+                    'fifo_qty' => 0.0,
+                    'master_valuation' => 0.0,
+                    'fifo_valuation' => 0.0,
+                    'effective_valuation' => 0.0,
+                    'retail_valuation' => 0.0,
+                ];
+            }
+            $bySku[$skuKey]['book_qty'] = round($bySku[$skuKey]['book_qty'] + $bookQty, 4);
+            $bySku[$skuKey]['fifo_qty'] = round($bySku[$skuKey]['fifo_qty'] + $fifoQty, 4);
+            $bySku[$skuKey]['master_valuation'] = round($bySku[$skuKey]['master_valuation'] + $skuMasterVal, 2);
+            $bySku[$skuKey]['fifo_valuation'] = round($bySku[$skuKey]['fifo_valuation'] + $fifoVal, 2);
+            $bySku[$skuKey]['effective_valuation'] = round($bySku[$skuKey]['effective_valuation'] + $skuEffectiveVal, 2);
+            $bySku[$skuKey]['retail_valuation'] = round($bySku[$skuKey]['retail_valuation'] + $skuRetailVal, 2);
 
-            if (abs($qtyDiff) > 0.0001 || abs($fifoVal - $skuMasterVal) > 0.01) {
+            if (abs($qtyDiff) > 0.0001 || abs($cappedFifoVal - $skuMasterVal) > 0.01) {
                 $skuDiscrepancies[] = [
+                    'warehouse_id' => $wid > 0 ? $wid : null,
                     'product_id' => $pid,
                     'product_variant_id' => $vid > 0 ? $vid : null,
                     'product_code' => (string)($var?->sku ?: ($prod->code ?? '')),
@@ -561,11 +601,12 @@ class InventoryReconciliationService
                     'book_qty' => round($bookQty, 4),
                     'fifo_qty' => round($fifoQty, 4),
                     'qty_variance' => $qtyDiff,
+                    'over_batched_qty' => $overBatchedQty,
                     'master_unit_cost' => round($unitMasterCost, 4),
                     'master_valuation' => round($skuMasterVal, 2),
                     'fifo_valuation' => round($fifoVal, 2),
                     'effective_valuation' => round($skuEffectiveVal, 2),
-                    'valuation_variance' => round($fifoVal - $skuMasterVal, 2),
+                    'valuation_variance' => round($cappedFifoVal - $skuMasterVal, 2),
                     'status' => abs($qtyDiff) > 0.0001
                         ? ($qtyDiff > 0 ? 'unbatched_stock' : 'excess_fifo_batch')
                         : 'cost_layer_variance',

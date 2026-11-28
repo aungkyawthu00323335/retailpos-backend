@@ -1117,6 +1117,26 @@ class SaleReturnController extends Controller
                 ];
                 $tenderIdx++;
             }
+            // If paid_amount increased beyond existing preserved legs (e.g. update() without payments array),
+            // record the incremental payout as a new leg on the current open register so cash drawer & Cash Flow stay reconciled.
+            if ($runningRemaining > 0.001) {
+                $deltaAmt = round($runningRemaining, 2);
+                $deltaType = trim((string)($refundTender ?: 'Cash'));
+                $uniqueTypes[$deltaType] = true;
+                $savedPayments[] = [
+                    'id'               => $tenderIdx,
+                    'reference_no'     => 'PAY-' . ($cleanRef ?: $returnId) . '-' . date('YmdHis') . '-' . Str::upper(Str::random(4)) . '-' . $tenderIdx,
+                    'payment_date'     => $txDate,
+                    'payment_type'     => $deltaType,
+                    'amount'           => $deltaAmt,
+                    'received_amount'  => $deltaAmt,
+                    'change_amount'    => 0.0,
+                    'cash_register_id' => $defaultRegisterId,
+                    'user_name'        => $userName,
+                    'user_role'        => $userRole,
+                    'notes'            => $notes ?? '',
+                ];
+            }
         } elseif ($paidAmount > 0.001) {
             $pType = $refundTender ?: 'Cash';
             $uniqueTypes[$pType] = true;
@@ -1833,11 +1853,28 @@ class SaleReturnController extends Controller
             }
 
             $cleanRef = preg_replace('/^#\s*/', '', trim((string)($validated['reference_no'] ?? $return->reference_no)));
-            if ($targetStatus === 'Completed' && array_key_exists('payments', $validated) && !empty($validated['payments'])) {
+            $hasExplicitPayments = array_key_exists('payments', $validated) && is_array($validated['payments']) && !empty($validated['payments']);
+            if ($targetStatus === 'Completed' && $hasExplicitPayments) {
                 $this->validatePaymentLegRegisters($validated['payments'], (int)$warehouseId, $warehouseName, $openActorId, $openActorName, $preservedRegIds);
+                if (array_key_exists('paid_amount', $validated)) {
+                    $explicitLegSum = round(array_sum(array_map(
+                        static fn($p) => max(0.0, (float)($p['amount'] ?? 0)),
+                        $validated['payments']
+                    )), 2);
+                    if ($explicitLegSum < round($totals['paid_amount'] - 0.01, 2)) {
+                        $this->throwValidationError(
+                            'payments',
+                            sprintf(
+                                'Payments array total (%.2f) is less than paid_amount (%.2f).',
+                                $explicitLegSum,
+                                $totals['paid_amount']
+                            )
+                        );
+                    }
+                }
             }
             $rawPayArg = $targetStatus === 'Completed'
-                ? (array_key_exists('payments', $validated) ? $validated['payments'] : $return->payments)
+                ? ($hasExplicitPayments ? $validated['payments'] : $return->payments)
                 : [];
             $paymentsMeta = $this->buildReturnPaymentsPayload(
                 $rawPayArg,

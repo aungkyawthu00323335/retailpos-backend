@@ -23,6 +23,7 @@ class SalePayment extends Model
         'user_id',
         'user_name',
         'user_role',
+        'preserved_on_void',
     ];
 
     protected $casts = [
@@ -31,6 +32,7 @@ class SalePayment extends Model
         'change_amount' => 'float',
         'cash_register_id' => 'integer',
         'user_id' => 'integer',
+        'preserved_on_void' => 'boolean',
     ];
 
     protected $appends = [];

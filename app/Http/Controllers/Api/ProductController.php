@@ -1212,6 +1212,18 @@ class ProductController extends Controller
             'is_active' => ['nullable', 'boolean'],
         ]);
 
+        $canViewCost = app(\App\Services\PurchaseAccountingService::class)->canViewCost($request);
+        if (!$canViewCost) {
+            unset($validated['cost_price'], $validated['purchase_price']);
+            if (!empty($validated['variants']) && is_array($validated['variants'])) {
+                foreach ($validated['variants'] as $vIdx => $vRow) {
+                    if (is_array($vRow)) {
+                        unset($validated['variants'][$vIdx]['cost_price'], $validated['variants'][$vIdx]['purchase_price']);
+                    }
+                }
+            }
+        }
+
         $updated = $updateService->update($product, $validated);
 
         $this->invalidateProductCaches();

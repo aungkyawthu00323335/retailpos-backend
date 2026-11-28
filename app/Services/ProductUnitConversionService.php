@@ -432,6 +432,9 @@ class ProductUnitConversionService
         }
 
         $current = (float)$balance->quantity;
+        $this->lastOverdraftAbsorbed = (strtolower($direction) === 'in' && $current < -0.0001)
+            ? round(min($baseQuantity, abs($current)), 4)
+            : 0.0;
         $next = strtolower($direction) === 'out' ? $current - $baseQuantity : $current + $baseQuantity;
         if ($next < -0.0001) {
             if (!$allowOverdraft) {
@@ -497,6 +500,18 @@ class ProductUnitConversionService
         }
 
         return $next;
+    }
+
+    private float $lastOverdraftAbsorbed = 0.0;
+
+    /**
+     * Return and reset the negative-stock overdraft quantity settled by the immediately preceding applyStock('in') call.
+     */
+    public function consumeLastOverdraftAbsorbed(): float
+    {
+        $val = $this->lastOverdraftAbsorbed;
+        $this->lastOverdraftAbsorbed = 0.0;
+        return $val;
     }
 
     public function syncAggregatesForProducts(array $productIds, array $variantIds = []): void

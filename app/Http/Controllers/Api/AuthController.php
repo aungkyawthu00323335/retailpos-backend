@@ -48,9 +48,9 @@ class AuthController extends Controller
             })
             ->first();
 
-        // Security: Prevent user enumeration and timing attacks
+        // Security: Prevent user enumeration and timing attacks (valid 60-char bcrypt hash)
         if (!$user) {
-            Hash::check($validated['password'], '$2y$10$e8w.x.e/E7gXyS0Z8pC1OecE2V5D6E7F8G9H0I1J2K3L4M5N6O7P8');
+            Hash::check($validated['password'], '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi');
             Log::warning("Failed login attempt for unknown identifier: {$identifier} from IP: {$request->ip()}");
             return response()->json([
                 'status' => 'error',
@@ -240,12 +240,16 @@ class AuthController extends Controller
             ], 422);
         }
 
+        $newToken = Str::random(60);
         $user->password = $validated['new_password'];
+        $user->api_token = $newToken;
+        $user->api_token_created_at = now();
         $user->save();
 
         return response()->json([
             'status' => 'success',
             'message' => 'Password changed successfully.',
+            'token' => $newToken,
         ]);
     }
 

@@ -694,7 +694,11 @@ class ProductCreateService
                     }
 
                     $variant ??= new ProductVariant(['product_id' => $product->id]);
-                    $variantCost = (float)($variantData['cost_price'] ?? $variantData['purchase_price'] ?? 0);
+                    $hasVariantCost = (array_key_exists('cost_price', $variantData) && $variantData['cost_price'] !== null)
+                        || (array_key_exists('purchase_price', $variantData) && $variantData['purchase_price'] !== null);
+                    $variantCost = $hasVariantCost
+                        ? (float)($variantData['cost_price'] ?? $variantData['purchase_price'] ?? 0)
+                        : ($variant->exists ? (float)$variant->cost_price : 0.0);
                     $variantSelling = (float)($variantData['selling_price'] ?? $variantData['retail_price'] ?? 0);
                     $variantRetailPrices = is_array($variantData['retail_prices'] ?? $variantData['selling_prices'] ?? null)
                         ? array_values(array_filter(

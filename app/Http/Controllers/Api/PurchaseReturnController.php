@@ -1012,37 +1012,64 @@ class PurchaseReturnController extends Controller
                     return ['items' => [], 'error' => "Please select a specific variation for '{$label}'."];
                 }
 
-                // Authoritative unit conversion rate resolution (ProductUnitLink -> base unit -> positive caller rate)
+                // Authoritative unit conversion rate resolution with strict unit_name/unit_type disambiguation
+                // so cross-table auto-increment unit_id collisions (e.g. product_units.id=1 'Piece' vs purchase_units.id=1 'Box')
+                // can never hijack base/packaging rates or accept forged conversion_rate values.
                 $unitId = (isset($it['unit_id']) && $it['unit_id'] !== '' && $it['unit_id'] !== null) ? (int)$it['unit_id'] : null;
                 $unitName = trim((string)($it['unit_name'] ?? ''));
+                $unitType = strtolower(trim((string)($it['unit_type'] ?? '')));
+                $baseUnitName = trim((string)($product->unit_name ?? ''));
 
                 $resolvedRate = null;
-                if ($unitId !== null || $unitName !== '') {
-                    $matchingLink = $product->unitLinks
-                        ->filter(function ($l) use ($variantId, $unitId, $unitName) {
-                            if (!$l->is_active || (float)$l->conversion_rate <= 0) {
-                                return false;
-                            }
-                            if ($variantId === null && $l->product_variant_id !== null) {
-                                return false;
-                            }
-                            if ($variantId !== null && $l->product_variant_id !== null && (int)$l->product_variant_id !== $variantId) {
-                                return false;
-                            }
-                            if ($unitId !== null && $l->unit_id !== null && (int)$l->unit_id === $unitId) {
-                                return true;
-                            }
-                            if ($unitName !== '' && strcasecmp(trim((string)$l->unit_name), $unitName) === 0) {
-                                return true;
-                            }
+                if ($unitType === 'base') {
+                    $resolvedRate = 1.0;
+                } elseif ($unitId !== null || $unitName !== '') {
+                    $eligibleLinks = $product->unitLinks->filter(function ($l) use ($variantId, $unitType) {
+                        if (!$l->is_active || (float)$l->conversion_rate <= 0) {
                             return false;
-                        })
-                        ->sortBy(function ($l) use ($variantId) {
-                            $variantRank = ($variantId !== null && (int)$l->product_variant_id === $variantId) ? 0 : 1;
-                            $typeRank = strtolower((string)$l->unit_type) === 'purchase' ? 0 : 1;
-                            return ($variantRank * 10) + $typeRank;
-                        })
-                        ->first();
+                        }
+                        if ($variantId === null && $l->product_variant_id !== null) {
+                            return false;
+                        }
+                        if ($variantId !== null && $l->product_variant_id !== null && (int)$l->product_variant_id !== $variantId) {
+                            return false;
+                        }
+                        if (in_array($unitType, ['purchase', 'sale'], true) && strtolower((string)$l->unit_type) !== $unitType) {
+                            return false;
+                        }
+                        return true;
+                    });
+
+                    $matchingLink = null;
+                    if ($unitName !== '') {
+                        // When unit_name is provided, require exact unit_name match so cross-table unit_id never hijacks 'Piece' -> 'Box'
+                        $matchingLink = $eligibleLinks
+                            ->filter(fn ($l) => strcasecmp(trim((string)$l->unit_name), $unitName) === 0)
+                            ->sortBy(function ($l) use ($variantId, $unitId) {
+                                $idRank = ($unitId !== null && $l->unit_id !== null && (int)$l->unit_id === $unitId) ? 0 : 1;
+                                $variantRank = ($variantId !== null && (int)$l->product_variant_id === $variantId) ? 0 : 1;
+                                $typeRank = strtolower((string)$l->unit_type) === 'purchase' ? 0 : 1;
+                                return ($idRank * 100) + ($variantRank * 10) + $typeRank;
+                            })
+                            ->first();
+                    } elseif ($unitId !== null) {
+                        // Without unit_name, check base_unit_id first unless unit_type explicitly requested purchase/sale
+                        if (!in_array($unitType, ['purchase', 'sale'], true)
+                            && $product->base_unit_id !== null
+                            && $unitId === (int)$product->base_unit_id
+                        ) {
+                            $resolvedRate = 1.0;
+                        } else {
+                            $matchingLink = $eligibleLinks
+                                ->filter(fn ($l) => $l->unit_id !== null && (int)$l->unit_id === $unitId)
+                                ->sortBy(function ($l) use ($variantId) {
+                                    $variantRank = ($variantId !== null && (int)$l->product_variant_id === $variantId) ? 0 : 1;
+                                    $typeRank = strtolower((string)$l->unit_type) === 'purchase' ? 0 : 1;
+                                    return ($variantRank * 10) + $typeRank;
+                                })
+                                ->first();
+                        }
+                    }
 
                     if ($matchingLink) {
                         $resolvedRate = (float)$matchingLink->conversion_rate;
@@ -1050,29 +1077,31 @@ class PurchaseReturnController extends Controller
                         if ($matchingLink->unit_name) {
                             $it['unit_name'] = $matchingLink->unit_name;
                         }
-                    } elseif (
-                        ($unitName !== '' && strcasecmp(trim((string)$product->unit_name), $unitName) === 0)
-                        || ($unitId !== null && $product->base_unit_id !== null && $unitId === (int)$product->base_unit_id)
-                    ) {
-                        $resolvedRate = 1.0;
+                    } elseif ($resolvedRate === null) {
+                        $singularBaseAliases = ['piece', 'pieces', 'pcs', 'pc', 'unit'];
+                        $baseLower = strtolower($baseUnitName);
+                        $reqLower = strtolower($unitName);
+                        if (
+                            ($unitName !== '' && $baseUnitName !== '' && strcasecmp($baseUnitName, $unitName) === 0)
+                            || ($unitName !== ''
+                                && in_array($reqLower, $singularBaseAliases, true)
+                                && ($baseLower === '' || in_array($baseLower, $singularBaseAliases, true)))
+                            || ($unitName === '' && $unitId !== null && $product->base_unit_id !== null && $unitId === (int)$product->base_unit_id)
+                        ) {
+                            $resolvedRate = 1.0;
+                        }
                     }
                 }
 
                 if ($resolvedRate === null) {
                     $callerRate = (float)($it['conversion_rate'] ?? 1.0);
-                    if ($unitId === null && $unitName === '' && abs($callerRate - 1.0) <= 0.0001) {
+                    if ($unitId === null && $unitName === '' && ($callerRate <= 0.0001 || abs($callerRate - 1.0) <= 0.0001)) {
                         $resolvedRate = 1.0;
                     } else {
-                        $hasLinks = $product->relationLoaded('unitLinks')
-                            ? $product->unitLinks->isNotEmpty()
-                            : $product->unitLinks()->exists();
-                        if ($hasLinks && abs($callerRate - 1.0) > 0.0001) {
-                            return [
-                                'items' => [],
-                                'error' => "Unrecognized unit for product '{$product->name}'; arbitrary conversion_rate is not allowed.",
-                            ];
-                        }
-                        $resolvedRate = $callerRate > 0.0001 ? $callerRate : 1.0;
+                        return [
+                            'items' => [],
+                            'error' => "Unrecognized unit for product '{$product->name}'; arbitrary conversion_rate is not allowed.",
+                        ];
                     }
                 }
                 $it['conversion_rate'] = $resolvedRate;

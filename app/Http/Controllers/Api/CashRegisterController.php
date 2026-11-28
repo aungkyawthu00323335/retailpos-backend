@@ -616,15 +616,22 @@ class CashRegisterController extends Controller
 
         // 2. Index-native split queries for SalePayments collected directly during this register session (zero OR index-merge, zero N+1)
         $hasSpRegCol = $accounting->schemaHasColumn('sale_payments', 'cash_register_id');
+        $hasSpPreservedCol = $accounting->schemaHasColumn('sale_payments', 'preserved_on_void');
         $payments = collect();
         $seenPaymentIds = [];
         $allPaymentSaleIdSet = [];
 
         if ($hasSpRegCol) {
             // 2a. Directly linked payments for this register (uses cash_register_id index cleanly)
+            // Include closed-shift Cash legs marked preserved_on_void=1 so historical Z-Report/shift expected_cash stays balanced after cross-shift void.
             $linkedPayments = DB::table('sale_payments')
                 ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
-                ->whereNotIn('sales.status', ['Voided', 'Cancelled', 'Draft', 'Pending', 'Ordered'])
+                ->where(function ($q) use ($hasSpPreservedCol) {
+                    $q->whereNotIn('sales.status', ['Voided', 'Cancelled', 'Draft', 'Pending', 'Ordered']);
+                    if ($hasSpPreservedCol) {
+                        $q->orWhere('sale_payments.preserved_on_void', true);
+                    }
+                })
                 ->when($hasLateOfflineCol, fn ($q) => $q->where(function ($sub) {
                     $sub->whereNull('sales.late_offline_reconciliation')->orWhere('sales.late_offline_reconciliation', false);
                 }))

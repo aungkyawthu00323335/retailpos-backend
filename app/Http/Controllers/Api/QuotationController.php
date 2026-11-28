@@ -1634,12 +1634,12 @@ class QuotationController extends Controller
 
             // 🛡️ Guard 3: Below-Cost Selling Guard
             $managerPin = $request->input('manager_pin');
-            $managerPinSetting = (string)\App\Models\Setting::get('manager_pin', '1234');
             $authRole = $authUser
                 ? ($authUser->roleModel?->name ?? ($authUser->role ?? $currentUserRole))
                 : $currentUserRole;
-            $isManagerAuthorized = in_array(strtolower((string)$authRole), ['super admin', 'admin', 'manager'])
-                || (!empty($managerPin) && (string)$managerPin === $managerPinSetting);
+            $isManagerAuthorized = ($authUser && $authUser->isSuperAdmin())
+                || in_array(strtolower(trim((string)$authRole)), ['super admin', 'admin', 'manager'], true)
+                || $purchaseAccounting->verifyManagerPin($managerPin !== null ? (string)$managerPin : null);
 
             if (!$isManagerAuthorized) {
                 $totalEstimatedBaseCost = 0.0;

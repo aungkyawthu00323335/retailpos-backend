@@ -252,15 +252,20 @@ class SaleController extends Controller
     /**
      * Reconcile per-payment-leg cash register deductions when voiding or deleting a sale.
      * - Open leg register: decrements expected_cash only (deleting sale_payments removes cash_sales cleanly, zero double-deduction).
-     * - Closed leg register: posts a `void_refund` transaction & decrements the voiding actor's (or sale owner's) active open shift.
+     * - Closed leg register: posts a `void_refund` transaction & decrements the voiding actor's (or sale owner's) active open shift,
+     *   and returns the closed-shift Cash SalePayment IDs mapped to their historical closed cash_register_id so they are preserved
+     *   with `preserved_on_void = true` (eliminating Cash Flow double-deduction and preserving closed shift Z-Report immutability).
+     *
+     * @return array<int, int> Map of SalePayment ID => closed cash_register_id to preserve on void
      */
     private function reconcileSaleVoidCashByLeg(
         Sale $sale,
         \Illuminate\Support\Collection $payments,
         \App\Services\PurchaseAccountingService $accountingService,
         ?\App\Models\User $actor = null
-    ): void {
+    ): array {
         $cashByReg = [];
+        $paymentIdsByReg = [];
         if ($payments->isNotEmpty()) {
             foreach ($payments as $p) {
                 if (!$accountingService->isCashPaymentType($p->payment_type)) {
@@ -272,6 +277,7 @@ class SaleController extends Controller
                 }
                 $legRegId = $p->cash_register_id ? (int)$p->cash_register_id : ($sale->cash_register_id ? (int)$sale->cash_register_id : 0);
                 $cashByReg[$legRegId] = round(($cashByReg[$legRegId] ?? 0.0) + $amt, 2);
+                $paymentIdsByReg[$legRegId][] = (int)$p->id;
             }
         } elseif ($accountingService->isCashPaymentType($sale->payment_type) && (float)$sale->paid_amount > 0.001) {
             $legRegId = $sale->cash_register_id ? (int)$sale->cash_register_id : 0;
@@ -279,7 +285,7 @@ class SaleController extends Controller
         }
 
         if (empty($cashByReg)) {
-            return;
+            return [];
         }
 
         $findFallbackOpenRegister = function () use ($sale, $actor): ?\App\Models\CashRegister {
@@ -325,6 +331,8 @@ class SaleController extends Controller
         };
 
         $hasTxTable = $accountingService->schemaHasTable('cash_register_transactions');
+        $hasPreservedCol = $accountingService->schemaHasColumn('sale_payments', 'preserved_on_void');
+        $preservedPayments = [];
 
         foreach ($cashByReg as $regId => $legCashAmount) {
             if ($legCashAmount <= 0.001) {
@@ -340,6 +348,7 @@ class SaleController extends Controller
                 }
                 if ($reg) {
                     // Payment leg belongs to a CLOSED (immutable) shift: record void_refund outflow on current active open shift
+                    // AND preserve the historical closed-shift Cash leg so Cash Flow (+100 Day 1 / -100 Day 2 = 0) and Shift #1 Z-Report stay balanced.
                     $openReg = $findFallbackOpenRegister();
                     if ($openReg) {
                         $curExpected = $openReg->expected_cash !== null ? (float)$openReg->expected_cash : (float)$openReg->opening_cash;
@@ -354,6 +363,32 @@ class SaleController extends Controller
                                 'manager_pin_verified' => true,
                             ]);
                         }
+                        if ($hasPreservedCol) {
+                            if (!empty($paymentIdsByReg[$regId])) {
+                                foreach ($paymentIdsByReg[$regId] as $pid) {
+                                    $preservedPayments[$pid] = (int)$regId;
+                                }
+                            } else {
+                                // Legacy zero-row cash sale on a closed shift: synthesize immutable historical cash inflow leg
+                                $histPay = SalePayment::create([
+                                    'sale_id' => $sale->id,
+                                    'cash_register_id' => (int)$regId,
+                                    'reference_no' => 'PAY-HIST-' . $sale->id . '-' . strtoupper(\Illuminate\Support\Str::random(6)),
+                                    'payment_date' => $this->normalizeSaleDateTime((string)($sale->date ?? now())),
+                                    'payment_type' => $sale->payment_type ?: 'Cash',
+                                    'amount' => round($legCashAmount, 2),
+                                    'received_amount' => round($legCashAmount, 2),
+                                    'change_amount' => 0.0,
+                                    'notes' => 'Historical closed-shift cash receipt preserved on cross-shift void',
+                                    'created_by' => $sale->created_by,
+                                    'user_id' => $sale->user_id,
+                                    'user_name' => $sale->user_name ?? $sale->created_by,
+                                    'user_role' => $sale->user_role ?? 'Cashier',
+                                    'preserved_on_void' => true,
+                                ]);
+                                $preservedPayments[(int)$histPay->id] = (int)$regId;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -362,6 +397,8 @@ class SaleController extends Controller
             // Back-office cash payment (no register attached): reconcile only if sale owner/actor has an open shift
             $this->reconcileRegisterCash($sale, $legCashAmount, 'decrement', null, null, false);
         }
+
+        return $preservedPayments;
     }
 
     /**
@@ -3681,12 +3718,19 @@ class SaleController extends Controller
             $returnedCredit = (float)($sale->returned_credit_amount ?? 0);
             $netCollectible = max(0.0, round($grandTotal - $returnedCredit, 2));
 
+            // Treat empty payments: [] as omitted unless caller explicitly signals an unpaid wipe
+            $hasExplicitPaymentsArray = isset($validated['payments'])
+                && is_array($validated['payments'])
+                && (!empty($validated['payments'])
+                    || ($validated['payment_status'] ?? null) === 'Unpaid'
+                    || (array_key_exists('paid_amount', $validated) && (float)$validated['paid_amount'] <= 0.001));
+
             // Strict accounting rule: Draft / Pending / Ordered sales are unposted & cannot record payments
             if ($targetStatus !== 'Completed') {
                 $paidAmount = 0.0;
                 $dueAmount = $netCollectible;
                 $paymentStatus = $netCollectible <= 0.001 ? 'Paid' : 'Unpaid';
-            } elseif (isset($validated['payments']) && is_array($validated['payments'])) {
+            } elseif ($hasExplicitPaymentsArray) {
                 $validated['payments'] = $this->sortPaymentsNonCashFirst($validated['payments'], $accountingService);
                 $paymentsSum = round(array_sum(array_map(fn($p) => max(0.0, (float)($p['amount'] ?? 0)), $validated['payments'])), 2);
                 $nonCashSum = round(array_sum(array_map(
@@ -3893,6 +3937,41 @@ class SaleController extends Controller
             if ($oldRegisterId) {
                 $priorLegRegIds[] = (int)$oldRegisterId;
             }
+            $priorLegRegIds = array_values(array_unique($priorLegRegIds));
+
+            // Identify any prior register IDs that are CLOSED (immutable historical shifts)
+            $closedRegIdSet = [];
+            if (!empty($priorLegRegIds) && $accountingService->schemaHasTable('cash_registers')) {
+                foreach (\App\Models\CashRegister::whereIn('id', $priorLegRegIds)->get(['id', 'status']) as $pReg) {
+                    if (!in_array(strtolower(trim((string)$pReg->status)), ['open', 'opened'], true)) {
+                        $closedRegIdSet[(int)$pReg->id] = true;
+                    }
+                }
+            }
+
+            if ($warehouseChanged && $prevStatus === 'Completed' && !empty($closedRegIdSet)) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Cannot change warehouse on a sale settled in a closed cash register shift.',
+                ], 422);
+            }
+
+            // Track prior closed-shift payment legs so metadata edits omitting leg cash_register_id never reassign closed legs to today's open shift
+            $priorClosedLegsPool = [];
+            if (!$warehouseChanged && !empty($closedRegIdSet)) {
+                foreach ($priorSalePayments as $ep) {
+                    $epRegId = (int)($ep->cash_register_id ?: ($oldRegisterId ?: 0));
+                    if ($epRegId > 0 && isset($closedRegIdSet[$epRegId])) {
+                        $priorClosedLegsPool[] = [
+                            'payment_type' => strtolower(trim((string)$ep->payment_type)),
+                            'amount' => round((float)$ep->amount, 2),
+                            'cash_register_id' => $epRegId,
+                            'used' => false,
+                        ];
+                    }
+                }
+            }
 
             $normalizedEditDate = isset($validated['date']) ? $this->normalizeSaleDateTime($validated['date']) : null;
             if ($normalizedEditDate !== null) {
@@ -3902,7 +3981,7 @@ class SaleController extends Controller
             if ($targetStatus !== 'Completed') {
                 $sale->payments()->delete();
                 $effectiveRegId = null;
-            } elseif (isset($validated['payments']) && is_array($validated['payments'])) {
+            } elseif ($hasExplicitPaymentsArray) {
                 $sale->payments()->delete();
                 $runningRemainingDue = (float)$netCollectible;
                 foreach ($validated['payments'] as $idx => $p) {
@@ -3934,7 +4013,20 @@ class SaleController extends Controller
                             $legRegId = $legCheck['cash_register_id'];
                         }
                     } else {
-                        $legRegId = $newPaymentRegId;
+                        // Preserve matching unchanged closed-shift leg attribution instead of hijacking to today's open shift
+                        $matchedClosedRegId = null;
+                        $pTypeLower = strtolower(trim((string)$pType));
+                        foreach ($priorClosedLegsPool as $poolIdx => $poolLeg) {
+                            if (!$poolLeg['used']
+                                && $poolLeg['payment_type'] === $pTypeLower
+                                && abs($poolLeg['amount'] - round($netAmount, 2)) <= 0.005
+                            ) {
+                                $priorClosedLegsPool[$poolIdx]['used'] = true;
+                                $matchedClosedRegId = $poolLeg['cash_register_id'];
+                                break;
+                            }
+                        }
+                        $legRegId = $matchedClosedRegId ?? $newPaymentRegId;
                     }
 
                     SalePayment::create([
@@ -3981,14 +4073,33 @@ class SaleController extends Controller
                             : $paidAmount;
                         $singlePayType = $validated['payment_type'] ?? $singlePay->payment_type;
                         $singleIsCash = $accountingService->isCashPaymentType($singlePayType);
-                        $singlePay->update([
-                            'amount' => $paidAmount,
-                            'received_amount' => $singleRec,
-                            'change_amount' => $singleIsCash ? max(0.0, round($singleRec - $paidAmount, 2)) : 0.0,
-                            'payment_date' => isset($validated['date']) ? $validated['date'] : $singlePay->payment_date,
-                            'payment_type' => $singlePayType,
-                            'cash_register_id' => $newPaymentRegId ?? $singlePay->cash_register_id,
-                        ]);
+                        $singlePayRegId = (int)($singlePay->cash_register_id ?: ($oldRegisterId ?: 0));
+                        $singlePayIsClosed = $singlePayRegId > 0 && isset($closedRegIdSet[$singlePayRegId]);
+                        if ($singlePayIsClosed) {
+                            $amtChanged = abs($paidAmount - (float)$singlePay->amount) > 0.005;
+                            $typeChanged = strcasecmp(trim((string)$singlePayType), trim((string)$singlePay->payment_type)) !== 0;
+                            if ($amtChanged || $typeChanged) {
+                                DB::rollBack();
+                                return response()->json([
+                                    'status' => 'error',
+                                    'message' => 'Cannot modify payment amount or method for a sale settled in a closed cash register shift.',
+                                ], 422);
+                            }
+                            // Preserve immutable closed-shift register attribution (never hijack to today's open shift)
+                            $singlePay->update([
+                                'payment_date' => isset($validated['date']) ? $validated['date'] : $singlePay->payment_date,
+                                'cash_register_id' => $singlePay->cash_register_id ?: $singlePayRegId,
+                            ]);
+                        } else {
+                            $singlePay->update([
+                                'amount' => $paidAmount,
+                                'received_amount' => $singleRec,
+                                'change_amount' => $singleIsCash ? max(0.0, round($singleRec - $paidAmount, 2)) : 0.0,
+                                'payment_date' => isset($validated['date']) ? $validated['date'] : $singlePay->payment_date,
+                                'payment_type' => $singlePayType,
+                                'cash_register_id' => $newPaymentRegId ?? $singlePay->cash_register_id,
+                            ]);
+                        }
                     } else {
                         // Preserve existing split legs: absorb reductions Cash-first or extend Cash/first leg cleanly
                         $existingTotal = round((float)$existingPayments->sum('amount'), 2);
@@ -4025,6 +4136,9 @@ class SaleController extends Controller
                         }
                     }
                 }
+            } elseif ($warehouseChanged && $targetStatus === 'Completed') {
+                // Keep open-shift payment legs aligned when warehouse changes without payment fields
+                $sale->payments()->update(['cash_register_id' => $effectiveRegId]);
             }
 
             // Synchronize cash registers per payment leg's actual register ID (never mutating closed shifts)
@@ -4328,6 +4442,7 @@ class SaleController extends Controller
                 $cashPaid = (float) $sale->paid_amount;
             }
 
+            $preservedClosedVoidPayments = [];
             if ($cashPaid > 0.001) {
                 if ($this->hasClosedRegisterWithoutOpenShift($sale, $existingSalePayments, $accountingService, $authUser ?? null)) {
                     DB::rollBack();
@@ -4338,7 +4453,7 @@ class SaleController extends Controller
                 }
 
                 $sale->voided_by = $voidedBy;
-                $this->reconcileSaleVoidCashByLeg($sale, $existingSalePayments, $accountingService, $authUser ?? null);
+                $preservedClosedVoidPayments = $this->reconcileSaleVoidCashByLeg($sale, $existingSalePayments, $accountingService, $authUser ?? null);
             }
 
             // 5. Reopen converted quotation respecting expiry_date
@@ -4350,8 +4465,18 @@ class SaleController extends Controller
                 }
             }
 
-            // 6. Remove payment records & void the Sale record
-            $sale->payments()->delete();
+            // 6. Remove active payment records while preserving closed-shift Cash legs that posted a cross-shift void_refund
+            if (!empty($preservedClosedVoidPayments)) {
+                foreach ($preservedClosedVoidPayments as $preservedPid => $closedRegId) {
+                    SalePayment::where('id', $preservedPid)->update([
+                        'preserved_on_void' => true,
+                        'cash_register_id' => $closedRegId,
+                    ]);
+                }
+                $sale->payments()->whereNotIn('id', array_keys($preservedClosedVoidPayments))->delete();
+            } else {
+                $sale->payments()->delete();
+            }
             $sale->update([
                 'status'         => 'Voided',
                 'payment_status' => 'Voided',

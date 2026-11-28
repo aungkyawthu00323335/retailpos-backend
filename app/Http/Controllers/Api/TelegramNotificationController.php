@@ -39,82 +39,92 @@ class TelegramNotificationController extends Controller
         return $role !== '' ? "{$name} ({$role})" : $name;
     }
 
+    private function isZeroOutletDenied(?array $allowedOutlets): bool
+    {
+        return $allowedOutlets !== null && (empty($allowedOutlets) || in_array(-1, $allowedOutlets, true));
+    }
+
     private function serializeSettingsPayload(Request $request): array
     {
         $setting = TelegramSetting::current();
         $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
+        $isDenied = $this->isZeroOutletDenied($allowedOutlets);
 
-        $outlets = Outlet::query()
-            ->when(!empty($allowedOutlets), fn ($q) => $q->whereIn('id', $allowedOutlets))
-            ->orderBy('name')
-            ->get(['id', 'name'])
-            ->map(fn ($o) => ['id' => (int)$o->id, 'name' => (string)$o->name])
-            ->values()
-            ->all();
+        $outlets = $isDenied
+            ? []
+            : Outlet::query()
+                ->when($allowedOutlets !== null, fn ($q) => $q->whereIn('id', $allowedOutlets))
+                ->orderBy('name')
+                ->get(['id', 'name'])
+                ->map(fn ($o) => ['id' => (int)$o->id, 'name' => (string)$o->name])
+                ->values()
+                ->all();
 
         $outletNamesById = collect($outlets)->pluck('name', 'id')->all();
+        $allowedOutletNames = array_values($outletNamesById);
 
-        $recipients = TelegramRecipient::query()
-            ->when(!empty($allowedOutlets), function ($q) use ($allowedOutlets) {
-                $q->where(function ($sub) use ($allowedOutlets) {
-                    $sub->whereNull('outlet_id')->orWhereIn('outlet_id', $allowedOutlets);
-                });
-            })
-            ->orderBy('id')
-            ->get([
-                'id',
-                'name',
-                'chat_id',
-                'outlet_id',
-                'is_active',
-                'notify_daily_summary',
-                'notify_register_close',
-            ])
-            ->map(function (TelegramRecipient $r) use ($outletNamesById) {
-                return [
-                    'id' => (int)$r->id,
-                    'name' => $r->name,
-                    'chat_id' => $r->chat_id,
-                    'outlet_id' => $r->outlet_id ? (int)$r->outlet_id : null,
-                    'outlet_name' => $r->outlet_id ? ($outletNamesById[(int)$r->outlet_id] ?? ('Outlet #' . $r->outlet_id)) : null,
-                    'is_active' => (bool)$r->is_active,
-                    'notify_daily_summary' => (bool)$r->notify_daily_summary,
-                    'notify_register_close' => (bool)$r->notify_register_close,
-                ];
-            })
-            ->values()
-            ->all();
+        $recipients = $isDenied
+            ? []
+            : TelegramRecipient::query()
+                ->when($allowedOutlets !== null, fn ($q) => $q->whereIn('outlet_id', $allowedOutlets))
+                ->orderBy('id')
+                ->get([
+                    'id',
+                    'name',
+                    'chat_id',
+                    'outlet_id',
+                    'is_active',
+                    'notify_daily_summary',
+                    'notify_register_close',
+                ])
+                ->map(function (TelegramRecipient $r) use ($outletNamesById) {
+                    return [
+                        'id' => (int)$r->id,
+                        'name' => $r->name,
+                        'chat_id' => $r->chat_id,
+                        'outlet_id' => $r->outlet_id ? (int)$r->outlet_id : null,
+                        'outlet_name' => $r->outlet_id ? ($outletNamesById[(int)$r->outlet_id] ?? ('Outlet #' . $r->outlet_id)) : null,
+                        'is_active' => (bool)$r->is_active,
+                        'notify_daily_summary' => (bool)$r->notify_daily_summary,
+                        'notify_register_close' => (bool)$r->notify_register_close,
+                    ];
+                })
+                ->values()
+                ->all();
 
         // Omit heavy message_preview text column on settings load (~90% smaller payload, faster initial load)
-        $logs = TelegramNotificationLog::query()
-            ->orderByDesc('id')
-            ->limit(20)
-            ->get([
-                'id',
-                'event_type',
-                'recipient_name',
-                'chat_id',
-                'outlet_name',
-                'triggered_by',
-                'status',
-                'error_message',
-                'sent_at',
-                'created_at',
-            ])
-            ->map(fn (TelegramNotificationLog $log) => [
-                'id' => (int)$log->id,
-                'event_type' => $log->event_type,
-                'recipient_name' => $log->recipient_name,
-                'chat_id' => $log->chat_id,
-                'outlet_name' => $log->outlet_name,
-                'triggered_by' => $log->triggered_by,
-                'status' => $log->status,
-                'message_preview' => '',
-                'error_message' => $log->error_message,
-                'sent_at' => $log->sent_at ? $log->sent_at->toDateTimeString() : ($log->created_at ? $log->created_at->toDateTimeString() : null),
-            ])
-            ->values()
-            ->all();
+        $logs = ($isDenied || ($allowedOutlets !== null && empty($allowedOutletNames)))
+            ? []
+            : TelegramNotificationLog::query()
+                ->when($allowedOutlets !== null, fn ($q) => $q->whereIn('outlet_name', $allowedOutletNames))
+                ->orderByDesc('id')
+                ->limit(20)
+                ->get([
+                    'id',
+                    'event_type',
+                    'recipient_name',
+                    'chat_id',
+                    'outlet_name',
+                    'triggered_by',
+                    'status',
+                    'error_message',
+                    'sent_at',
+                    'created_at',
+                ])
+                ->map(fn (TelegramNotificationLog $log) => [
+                    'id' => (int)$log->id,
+                    'event_type' => $log->event_type,
+                    'recipient_name' => $log->recipient_name,
+                    'chat_id' => $log->chat_id,
+                    'outlet_name' => $log->outlet_name,
+                    'triggered_by' => $log->triggered_by,
+                    'status' => $log->status,
+                    'message_preview' => '',
+                    'error_message' => $log->error_message,
+                    'sent_at' => $log->sent_at ? $log->sent_at->toDateTimeString() : ($log->created_at ? $log->created_at->toDateTimeString() : null),
+                ])
+                ->values()
+                ->all();
 
         $plainToken = $setting->getPlainBotToken();
 
@@ -174,14 +184,30 @@ class TelegramNotificationController extends Controller
         ]);
 
         $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
-        if (!empty($allowedOutlets)) {
+        if ($this->isZeroOutletDenied($allowedOutlets)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Unauthorized outlet access.',
+            ], 403);
+        }
+
+        if ($allowedOutlets !== null) {
             foreach ($validated['recipients'] as $r) {
-                $oId = isset($r['outlet_id']) ? (int)$r['outlet_id'] : null;
-                if ($oId !== null && $oId > 0 && !in_array($oId, $allowedOutlets, true)) {
+                $oId = !empty($r['outlet_id']) ? (int)$r['outlet_id'] : null;
+                if ($oId === null || !in_array($oId, $allowedOutlets, true)) {
                     return response()->json([
                         'status' => 'error',
                         'message' => 'Unauthorized outlet selected for Telegram recipient.',
                     ], 403);
+                }
+                if (!empty($r['id'])) {
+                    $existingRec = TelegramRecipient::find((int)$r['id']);
+                    if ($existingRec && ($existingRec->outlet_id === null || !in_array((int)$existingRec->outlet_id, $allowedOutlets, true))) {
+                        return response()->json([
+                            'status' => 'error',
+                            'message' => 'Unauthorized Telegram recipient modification.',
+                        ], 403);
+                    }
                 }
             }
         }
@@ -190,7 +216,7 @@ class TelegramNotificationController extends Controller
         $tz = $this->telegram->getStoreTimezone();
         $nowStore = Carbon::now($tz);
 
-        DB::transaction(function () use ($validated, $triggeredBy, $nowStore) {
+        DB::transaction(function () use ($validated, $triggeredBy, $nowStore, $allowedOutlets) {
             $setting = TelegramSetting::current();
             $oldTime = $setting->getNormalizedScheduleTime();
 
@@ -224,7 +250,7 @@ class TelegramNotificationController extends Controller
             $setting->updated_by = $triggeredBy;
             $setting->save();
 
-            // Sync recipients cleanly
+            // Sync recipients strictly within caller's authorized outlet scope
             $keptIds = [];
             foreach ($validated['recipients'] as $item) {
                 $existing = !empty($item['id'])
@@ -249,11 +275,14 @@ class TelegramNotificationController extends Controller
                 }
             }
 
-            if (empty($keptIds)) {
-                TelegramRecipient::query()->delete();
-            } else {
-                TelegramRecipient::query()->whereNotIn('id', $keptIds)->delete();
+            $deleteQuery = TelegramRecipient::query();
+            if ($allowedOutlets !== null) {
+                $deleteQuery->whereIn('outlet_id', $allowedOutlets);
             }
+            if (!empty($keptIds)) {
+                $deleteQuery->whereNotIn('id', $keptIds);
+            }
+            $deleteQuery->delete();
         });
 
         $this->telegram->clearCaches();
@@ -295,7 +324,7 @@ class TelegramNotificationController extends Controller
         $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
         $outletId = !empty($validated['warehouse_id']) ? (int)$validated['warehouse_id'] : null;
 
-        if ($outletId !== null && !empty($allowedOutlets) && !in_array($outletId, $allowedOutlets, true)) {
+        if ($this->isZeroOutletDenied($allowedOutlets) || ($outletId !== null && $allowedOutlets !== null && !in_array($outletId, $allowedOutlets, true))) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Unauthorized outlet access.',
@@ -351,7 +380,7 @@ class TelegramNotificationController extends Controller
         $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
         $outletId = !empty($validated['warehouse_id']) ? (int)$validated['warehouse_id'] : null;
 
-        if ($outletId !== null && !empty($allowedOutlets) && !in_array($outletId, $allowedOutlets, true)) {
+        if ($this->isZeroOutletDenied($allowedOutlets) || ($outletId !== null && $allowedOutlets !== null && !in_array($outletId, $allowedOutlets, true))) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Unauthorized outlet access.',
@@ -396,7 +425,7 @@ class TelegramNotificationController extends Controller
         }
 
         $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
-        if (!empty($allowedOutlets) && !in_array((int)$register->warehouse_id, $allowedOutlets, true)) {
+        if ($this->isZeroOutletDenied($allowedOutlets) || ($allowedOutlets !== null && !in_array((int)$register->warehouse_id, $allowedOutlets, true))) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Unauthorized outlet access for this register.',
@@ -448,9 +477,29 @@ class TelegramNotificationController extends Controller
         ], $statusCode);
     }
 
-    public function logs()
+    public function logs(Request $request)
     {
+        $allowedOutlets = $this->accounting->extractAllowedOutletIds($request);
+        if ($this->isZeroOutletDenied($allowedOutlets)) {
+            return response()->json([
+                'status' => 'success',
+                'logs' => [],
+            ]);
+        }
+
+        $allowedOutletNames = null;
+        if ($allowedOutlets !== null) {
+            $allowedOutletNames = Outlet::whereIn('id', $allowedOutlets)->pluck('name')->all();
+            if (empty($allowedOutletNames)) {
+                return response()->json([
+                    'status' => 'success',
+                    'logs' => [],
+                ]);
+            }
+        }
+
         $logs = TelegramNotificationLog::query()
+            ->when($allowedOutletNames !== null, fn ($q) => $q->whereIn('outlet_name', $allowedOutletNames))
             ->orderByDesc('id')
             ->limit(50)
             ->get([

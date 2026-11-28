@@ -1020,4 +1020,296 @@ class Phase1AuthRbacSecurityTest extends TestCase
         $this->withToken($hrUser->api_token)->getJson('/api/roles')->assertStatus(200);
         $this->withToken($hrUser->api_token)->getJson("/api/roles/{$this->cashierRole->id}")->assertStatus(403);
     }
+
+    public function test_r1_6_settings_allowlist_per_tab_rbac_validation_and_server_side_pin_verification(): void
+    {
+        $prefixOnlyRole = Role::create([
+            'name' => 'Prefix Editor',
+            'slug' => 'prefix_editor',
+            'permissions' => ['prefix_settings.view', 'prefix_settings.update'],
+            'status' => 'Active',
+        ]);
+        $prefixUser = User::create([
+            'user_id' => 'USR-PREF-1',
+            'name' => 'Prefix Staff',
+            'email' => 'prefix@retailpos.test',
+            'password' => bcrypt('secret123'),
+            'role_id' => $prefixOnlyRole->id,
+            'role' => 'Prefix Editor',
+            'status' => 'Active',
+            'api_token' => 'token_prefix_only_123',
+            'api_token_created_at' => now(),
+        ]);
+
+        // 1. Super Admin configures Delete PIN and Manager PIN
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
+            'delete_security_pin' => '98765',
+            'manager_pin' => '554433',
+            'timezone' => 'Asia/Yangon',
+        ])->assertStatus(200);
+
+        // 2. Rejects unknown setting keys (422) and invalid timezone / manager_pin (422)
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
+            'evil_injected_key' => 'hacked',
+        ])->assertStatus(422);
+
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
+            'timezone' => 'Invalid/Zone_XYZ',
+        ])->assertStatus(422);
+
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
+            'manager_pin' => '12ab',
+        ])->assertStatus(422);
+
+        // 3. Per-tab RBAC: prefix_settings.update CAN update prefixes, CANNOT modify delete_security_pin / manager_pin / tax_rate
+        $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
+            'sale_prefix' => 'INV_',
+        ])->assertStatus(200);
+
+        $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
+            'delete_security_pin' => '',
+        ])->assertStatus(403);
+
+        $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
+            'manager_pin' => '9999',
+        ])->assertStatus(403);
+
+        $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
+            'tax_rate' => '0',
+        ])->assertStatus(403);
+
+        // 4. GET /api/settings hides plaintext PINs from prefix_settings.view user while exposing boolean flags
+        $prefixGet = $this->withToken($prefixUser->api_token)->getJson('/api/settings');
+        $prefixGet->assertStatus(200)
+            ->assertJsonPath('data.delete_security_pin', '')
+            ->assertJsonPath('data.manager_pin', '')
+            ->assertJsonPath('data.has_delete_security_pin', true)
+            ->assertJsonPath('data.has_manager_pin', true)
+            ->assertJsonPath('data.manager_pin_length', 6);
+
+        // 5. Cashier (no settings.view) gets non-secret security policy + server-side PIN verification
+        $this->withToken($this->cashier->api_token)->getJson('/api/settings')->assertStatus(403);
+
+        $this->withToken($this->cashier->api_token)->getJson('/api/settings/security-policy')
+            ->assertStatus(200)
+            ->assertJsonPath('data.has_delete_security_pin', true)
+            ->assertJsonPath('data.has_manager_pin', true)
+            ->assertJsonPath('data.manager_pin_length', 6)
+            ->assertJsonMissingPath('data.delete_security_pin')
+            ->assertJsonMissingPath('data.manager_pin');
+
+        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-delete-pin', [
+            'pin' => '00000',
+        ])->assertStatus(422)->assertJsonPath('verified', false);
+
+        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-delete-pin', [
+            'pin' => '98765',
+        ])->assertStatus(200)->assertJsonPath('verified', true);
+
+        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-manager-pin', [
+            'pin' => '1234',
+        ])->assertStatus(422)->assertJsonPath('verified', false);
+
+        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-manager-pin', [
+            'pin' => '554433',
+        ])->assertStatus(200)->assertJsonPath('verified', true);
+    }
+
+    public function test_r1_7_telegram_multi_outlet_isolation_idor_guard_and_authenticated_scheduler(): void
+    {
+        $branchAdminRole = Role::create([
+            'name' => 'Branch Admin',
+            'slug' => 'branch_admin',
+            'permissions' => ['general_settings.view', 'general_settings.update', 'reports.view'],
+            'status' => 'Active',
+        ]);
+        $branchAUser = User::create([
+            'user_id' => 'USR-TG-A',
+            'name' => 'Branch A Admin',
+            'email' => 'tga@retailpos.test',
+            'password' => bcrypt('secret123'),
+            'role_id' => $branchAdminRole->id,
+            'role' => 'Branch Admin',
+            'status' => 'Active',
+            'api_token' => 'token_tg_branch_a',
+            'api_token_created_at' => now(),
+        ]);
+        $branchAUser->outlets()->sync([$this->outletA->id]);
+
+        $zeroOutletAdmin = User::create([
+            'user_id' => 'USR-TG-0',
+            'name' => 'Zero Outlet Admin',
+            'email' => 'tg0@retailpos.test',
+            'password' => bcrypt('secret123'),
+            'role_id' => $branchAdminRole->id,
+            'role' => 'Branch Admin',
+            'status' => 'Active',
+            'api_token' => 'token_tg_zero_outlet',
+            'api_token_created_at' => now(),
+        ]);
+
+        // 1. Unauthenticated POST /api/telegram/check-scheduled MUST return 401
+        $this->postJson('/api/telegram/check-scheduled')->assertStatus(401);
+
+        // 2. Read-only reports.view user cannot broadcast POST /api/telegram/send-daily-summary -> 403
+        $this->withToken($this->cashier->api_token)
+            ->postJson('/api/telegram/send-daily-summary')
+            ->assertStatus(403);
+
+        // 3. Seed Global, Branch A, and Branch B recipients + logs
+        $recGlobal = \App\Models\TelegramRecipient::create([
+            'name' => 'CEO Global',
+            'chat_id' => '100001',
+            'outlet_id' => null,
+            'is_active' => true,
+            'notify_daily_summary' => true,
+            'notify_register_close' => true,
+        ]);
+        $recA = \App\Models\TelegramRecipient::create([
+            'name' => 'Branch A Manager',
+            'chat_id' => '100002',
+            'outlet_id' => $this->outletA->id,
+            'is_active' => true,
+            'notify_daily_summary' => true,
+            'notify_register_close' => true,
+        ]);
+        $recB = \App\Models\TelegramRecipient::create([
+            'name' => 'Branch B Manager',
+            'chat_id' => '100003',
+            'outlet_id' => $this->outletB->id,
+            'is_active' => true,
+            'notify_daily_summary' => true,
+            'notify_register_close' => true,
+        ]);
+
+        \App\Models\TelegramNotificationLog::create([
+            'event_type' => 'daily_summary',
+            'recipient_name' => 'Branch A Manager',
+            'chat_id' => '100002',
+            'outlet_name' => $this->outletA->name,
+            'triggered_by' => 'Admin',
+            'status' => 'sent',
+            'message_preview' => 'Branch A summary',
+            'sent_at' => now(),
+        ]);
+        \App\Models\TelegramNotificationLog::create([
+            'event_type' => 'daily_summary',
+            'recipient_name' => 'Branch B Manager',
+            'chat_id' => '100003',
+            'outlet_name' => $this->outletB->name,
+            'triggered_by' => 'Admin',
+            'status' => 'sent',
+            'message_preview' => 'Branch B summary',
+            'sent_at' => now(),
+        ]);
+
+        // 4. Branch A user sees ONLY Branch A recipients and Branch A logs (NOT Global or Branch B)
+        $getA = $this->withToken($branchAUser->api_token)->getJson('/api/telegram/settings');
+        $getA->assertStatus(200);
+        $this->assertSame([$recA->id], collect($getA->json('recipients'))->pluck('id')->all());
+        $this->assertSame([$this->outletA->name], collect($getA->json('logs'))->pluck('outlet_name')->all());
+
+        $logsA = $this->withToken($branchAUser->api_token)->getJson('/api/telegram/logs');
+        $logsA->assertStatus(200);
+        $this->assertSame([$this->outletA->name], collect($logsA->json('logs'))->pluck('outlet_name')->all());
+
+        // 5. Branch A user saving Telegram settings preserves Global & Branch B recipients untouched!
+        $this->withToken($branchAUser->api_token)->postJson('/api/telegram/settings', [
+            'is_enabled' => true,
+            'auto_send_register_close' => true,
+            'include_profit' => true,
+            'include_registers' => true,
+            'message_language' => 'my',
+            'recipients' => [
+                [
+                    'id' => $recA->id,
+                    'name' => 'Branch A Updated',
+                    'chat_id' => '100002',
+                    'outlet_id' => $this->outletA->id,
+                    'is_active' => true,
+                    'notify_daily_summary' => true,
+                    'notify_register_close' => true,
+                ],
+            ],
+        ])->assertStatus(200);
+
+        $this->assertDatabaseHas('telegram_recipients', ['id' => $recGlobal->id, 'name' => 'CEO Global']);
+        $this->assertDatabaseHas('telegram_recipients', ['id' => $recB->id, 'name' => 'Branch B Manager']);
+        $this->assertDatabaseHas('telegram_recipients', ['id' => $recA->id, 'name' => 'Branch A Updated']);
+
+        // 6. IDOR guard: Branch A user cannot modify Branch B's recipient by supplying its ID -> 403
+        $this->withToken($branchAUser->api_token)->postJson('/api/telegram/settings', [
+            'is_enabled' => true,
+            'auto_send_register_close' => true,
+            'include_profit' => true,
+            'include_registers' => true,
+            'message_language' => 'my',
+            'recipients' => [
+                [
+                    'id' => $recB->id,
+                    'name' => 'Hijacked B',
+                    'chat_id' => '999999',
+                    'outlet_id' => $this->outletA->id,
+                    'is_active' => true,
+                    'notify_daily_summary' => true,
+                    'notify_register_close' => true,
+                ],
+            ],
+        ])->assertStatus(403);
+        $this->assertDatabaseHas('telegram_recipients', ['id' => $recB->id, 'name' => 'Branch B Manager']);
+
+        // 7. Zero-outlet user cannot save settings or preview daily summary -> 403
+        $this->withToken($zeroOutletAdmin->api_token)->postJson('/api/telegram/settings', [
+            'is_enabled' => true,
+            'auto_send_register_close' => false,
+            'include_profit' => false,
+            'include_registers' => false,
+            'message_language' => 'my',
+            'recipients' => [],
+        ])->assertStatus(403);
+        $this->withToken($zeroOutletAdmin->api_token)->getJson('/api/telegram/preview-daily-summary')->assertStatus(403);
+    }
+
+    public function test_r1_11_password_change_rotates_token_and_user_destroy_checks_all_financial_dependencies(): void
+    {
+        // 1. Changing password rotates api_token and immediately revokes old token
+        $oldToken = $this->cashier->api_token;
+        $pwRes = $this->withToken($oldToken)->postJson('/api/change-password', [
+            'current_password' => 'secret123',
+            'new_password' => 'newsecret456',
+            'new_password_confirmation' => 'newsecret456',
+        ]);
+        $pwRes->assertStatus(200)->assertJsonStructure(['status', 'message', 'token']);
+        $newToken = $pwRes->json('token');
+        $this->assertNotEmpty($newToken);
+        $this->assertNotSame($oldToken, $newToken);
+
+        $this->withToken($oldToken)->getJson('/api/me')->assertStatus(401);
+        $this->withToken($newToken)->getJson('/api/me')->assertStatus(200);
+
+        // 2. User with linked StockTransfer cannot be hard-deleted (422)
+        $trfStaff = User::create([
+            'user_id' => 'USR-TRF-DEP',
+            'name' => 'Transfer Staff',
+            'email' => 'trfstaff@retailpos.test',
+            'password' => bcrypt('secret123'),
+            'role_id' => $this->cashierRole->id,
+            'role' => 'Cashier',
+            'status' => 'Active',
+        ]);
+        StockTransfer::create([
+            'reference_no' => 'TRF-DEP-1',
+            'from_warehouse_id' => $this->outletA->id,
+            'from_warehouse' => $this->outletA->name,
+            'to_warehouse_id' => $this->outletB->id,
+            'to_warehouse' => $this->outletB->name,
+            'date' => now()->toDateTimeString(),
+            'status' => 'Pending',
+            'user_id' => $trfStaff->id,
+        ]);
+
+        $this->withToken($this->superAdmin->api_token)
+            ->deleteJson("/api/users/{$trfStaff->id}")
+            ->assertStatus(422);
+    }
 }

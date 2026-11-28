@@ -817,8 +817,12 @@ class TransferController extends Controller
         ];
     }
 
-    private function resolveTransferLine(array $item, int $idx, ProductUnitConversionService $unitService): array
-    {
+    private function resolveTransferLine(
+        array $item,
+        int $idx,
+        ProductUnitConversionService $unitService,
+        bool $canViewCost = false
+    ): array {
         $productId = !empty($item['product_id']) ? (int)$item['product_id'] : null;
         $product   = $productId
             ? Product::with(['unitLinks', 'variants'])->find($productId)
@@ -835,9 +839,13 @@ class TransferController extends Controller
         $unitId    = !empty($item['unit_id']) ? (int)$item['unit_id'] : null;
         $unitName  = isset($item['unit_name']) ? trim((string)$item['unit_name']) : '';
         $convRate  = max(0.0001, (float)($item['conversion_rate'] ?? 1.0));
-        $baseCost  = isset($item['base_unit_cost']) && (float)$item['base_unit_cost'] > 0
+        $clientBaseCost = isset($item['base_unit_cost']) && (float)$item['base_unit_cost'] > 0
             ? (float)$item['base_unit_cost']
-            : (float)($item['unit_cost'] ?? 0);
+            : 0.0;
+        $clientUnitCost = isset($item['unit_cost']) && (float)$item['unit_cost'] > 0
+            ? (float)$item['unit_cost']
+            : 0.0;
+        $baseCost = 0.0;
 
         if ($product) {
             $isVariable = (bool)$product->has_variants
@@ -868,14 +876,25 @@ class TransferController extends Controller
             $unitName = $resolvedUnit['unit_name'];
             $convRate = $resolvedUnit['conversion_rate'];
 
-            $defaultBaseCost = (float)($variant?->cost_price ?: ($product->cost_price ?: ($product->purchase_price ?: 0)));
-            if ($baseCost <= 0 && $defaultBaseCost > 0) {
+            // IAS 2 Inventory Transfer Valuation Guard:
+            // Stock transfers move existing cost layers and NEVER let a client forge inflated destination FIFO batch costs.
+            // Always anchor unbatched fallback cost to authoritative DB master cost; only allow positive client cost when DB cost is 0 AND caller has products.view_cost.
+            $defaultBaseCost = (float)($variant?->cost_price ?: ($variant?->purchase_price ?: ($product->cost_price ?: ($product->purchase_price ?: 0))));
+            if ($defaultBaseCost > 0.0001) {
                 $baseCost = $defaultBaseCost;
-            } elseif (empty($item['base_unit_cost']) && !empty($item['unit_cost']) && $convRate > 0) {
-                $baseCost = (float)$item['unit_cost'] / $convRate;
+            } elseif ($canViewCost) {
+                if ($clientBaseCost > 0.0001) {
+                    $baseCost = $clientBaseCost;
+                } elseif ($clientUnitCost > 0.0001 && $convRate > 0) {
+                    $baseCost = $clientUnitCost / $convRate;
+                }
             }
-        } elseif (empty($item['base_unit_cost']) && !empty($item['unit_cost']) && $convRate > 0) {
-            $baseCost = (float)$item['unit_cost'] / $convRate;
+        } elseif ($canViewCost) {
+            if ($clientBaseCost > 0.0001) {
+                $baseCost = $clientBaseCost;
+            } elseif ($clientUnitCost > 0.0001 && $convRate > 0) {
+                $baseCost = $clientUnitCost / $convRate;
+            }
         }
 
         $baseQty  = round($qty * $convRate, 4);
@@ -1058,14 +1077,6 @@ class TransferController extends Controller
             $stockBalance = $query->lockForUpdate()->value('quantity');
 
             if ($stockBalance === null) {
-                $stockBalance = DB::table('product_warehouse')
-                    ->where('product_id', $productId)
-                    ->where('warehouse_id', $fromWarehouseId)
-                    ->lockForUpdate()
-                    ->value('quantity');
-            }
-
-            if ($stockBalance === null) {
                 $hasBalances  = DB::table('stock_balances')->where('product_id', $productId)->exists();
                 $prod         = Product::find($productId);
                 $stockBalance = (!$hasBalances && $variantId === null && $prod) ? $prod->stock_quantity : 0;
@@ -1180,10 +1191,11 @@ class TransferController extends Controller
             $this->assertTransferWarehouseAccess($request, $fromWarehouseId);
 
             $actor         = $this->resolveTransferActor($request, $validated);
+            $canViewCost   = $accountingService->canViewCost($request);
             $resolvedLines = [];
             $totalQty      = 0.0;
             foreach ($validated['items'] as $idx => $rawItem) {
-                $line            = $this->resolveTransferLine($rawItem, (int)$idx, $unitService);
+                $line            = $this->resolveTransferLine($rawItem, (int)$idx, $unitService, $canViewCost);
                 $resolvedLines[] = $line;
                 $totalQty       += $line['quantity'];
             }
@@ -1496,10 +1508,11 @@ class TransferController extends Controller
 
             $newStatus      = $validated['status'] ?? $transfer->status;
             $actor          = $this->resolveTransferActor($request, $validated, $transfer);
+            $canViewCost    = $accountingService->canViewCost($request);
             $resolvedLines  = [];
             $totalQty       = 0.0;
             foreach ($validated['items'] as $idx => $rawItem) {
-                $line            = $this->resolveTransferLine($rawItem, (int)$idx, $unitService);
+                $line            = $this->resolveTransferLine($rawItem, (int)$idx, $unitService, $canViewCost);
                 $resolvedLines[] = $line;
                 $totalQty       += $line['quantity'];
             }
@@ -2328,6 +2341,14 @@ class TransferController extends Controller
             }
 
             $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
+
+            if (!in_array($transfer->status, ['Sent', 'Completed'], true)) {
+                DB::rollBack();
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => "Cannot record shipping payment while transfer status is '{$transfer->status}'. Dispatch the transfer ('Sent' or 'Completed') first.",
+                ], 422);
+            }
 
             $shippingPrefix  = Setting::get('expense_prefix', 'EXP_');
             $expenseRef      = $shippingPrefix . 'TRF-' . $transfer->reference_no;

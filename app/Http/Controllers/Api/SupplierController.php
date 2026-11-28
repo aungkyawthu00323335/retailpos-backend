@@ -3,12 +3,17 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\CashRegister;
+use App\Models\Outlet;
 use App\Models\Purchase;
 use App\Models\Supplier;
 use App\Models\SupplierCategory;
+use App\Models\SupplierOpeningPayment;
+use App\Models\User;
 use App\Services\PurchaseAccountingService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class SupplierController extends Controller
 {
@@ -153,6 +158,9 @@ class SupplierController extends Controller
             'notes' => 'nullable|string',
         ]);
 
+        $canViewCost = $this->accounting()->canViewCost($request);
+        $initialBalanceDue = $canViewCost ? ($validated['balance_due'] ?? 0.00) : 0.00;
+
         $supplier = Supplier::create([
             'name' => $validated['name'],
             'contact_person' => $validated['contact_person'] ?? null,
@@ -162,14 +170,20 @@ class SupplierController extends Controller
             'country' => $validated['country'] ?? null,
             'city' => $validated['city'] ?? null,
             'address' => $validated['address'] ?? null,
-            'balance_due' => $validated['balance_due'] ?? 0.00,
+            'balance_due' => $initialBalanceDue,
             'payment_terms' => $validated['payment_terms'] ?? 'Net 30 Days',
             'status' => $validated['status'] ?? 'Active',
             'notes' => $validated['notes'] ?? null,
         ]);
 
+        if (!$canViewCost) {
+            $supplier->setAttribute('balance_due', null);
+            $supplier->setAttribute('cost_masked', true);
+        }
+
         return response()->json([
             'status' => 'success',
+            'cost_masked' => !$canViewCost,
             'message' => 'Supplier created successfully',
             'data' => $supplier,
         ], 201);
@@ -231,7 +245,11 @@ class SupplierController extends Controller
             'notes' => 'nullable|string',
         ]);
 
-        if (array_key_exists('balance_due', $validated)) {
+        $canViewCost = $this->accounting()->canViewCost($request);
+        if (!$canViewCost) {
+            // Cost-blind callers cannot view or modify AP balance_due; strip it so profile edits succeed without zeroing AP or failing with 422.
+            unset($validated['balance_due']);
+        } elseif (array_key_exists('balance_due', $validated)) {
             $requestedBalance = round((float)($validated['balance_due'] ?? 0.0), 2);
             $currentBalance = round((float)($supplier->balance_due ?? 0.0), 2);
             if (abs($requestedBalance - $currentBalance) > 0.01) {
@@ -251,9 +269,15 @@ class SupplierController extends Controller
         }
 
         $supplier->update($validated);
+        $supplier = $supplier->fresh();
+        if (!$canViewCost) {
+            $supplier->setAttribute('balance_due', null);
+            $supplier->setAttribute('cost_masked', true);
+        }
 
         return response()->json([
             'status' => 'success',
+            'cost_masked' => !$canViewCost,
             'message' => 'Supplier updated successfully',
             'data' => $supplier,
         ]);
@@ -682,5 +706,287 @@ class SupplierController extends Controller
                 'skipped' => $skipped,
             ],
         ]);
+    }
+
+    /**
+     * List audited opening-balance AP settlement payments for a supplier.
+     */
+    public function openingPayments(Request $request, $id)
+    {
+        $supplier = Supplier::find($id);
+        if (!$supplier) {
+            return response()->json(['status' => 'error', 'message' => 'Supplier not found'], 404);
+        }
+
+        $accounting = $this->accounting();
+        $canViewCost = $accounting->canViewCost($request);
+        $openMap = $accounting->computeSupplierOpeningBalanceAdjustments([(int)$supplier->id], null);
+        $openingRemaining = round((float)($openMap[(int)$supplier->id]['opening_adjustment'] ?? 0.0), 2);
+
+        $payments = $accounting->schemaHasTable('supplier_opening_payments')
+            ? SupplierOpeningPayment::where('supplier_id', $supplier->id)
+                ->orderByDesc('payment_date')
+                ->orderByDesc('id')
+                ->get()
+            : collect();
+
+        if (!$canViewCost) {
+            $payments = $payments->map(function ($p) {
+                $arr = $p->toArray();
+                $arr['amount'] = null;
+                return $arr;
+            });
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'cost_masked' => !$canViewCost,
+            'data' => [
+                'supplier_id' => (int)$supplier->id,
+                'supplier_name' => $supplier->name,
+                'ledger_balance_due' => $canViewCost ? round((float)$supplier->balance_due, 2) : null,
+                'opening_balance_due' => $canViewCost ? max(0.0, $openingRemaining) : null,
+                'payments' => $payments,
+            ],
+        ]);
+    }
+
+    /**
+     * Settle a supplier's prior/go-live Opening AP Balance atomically with full cash-register & Cash Flow audit trail.
+     */
+    public function addOpeningPayment(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'amount' => 'required|numeric|gt:0',
+            'payment_type' => 'nullable|string|max:100',
+            'payment_date' => 'nullable|string|max:50',
+            'warehouse_id' => 'nullable|integer',
+            'warehouse_name' => 'nullable|string|max:150',
+            'cash_register_id' => 'nullable|integer',
+            'reference_no' => 'nullable|string|max:100',
+            'notes' => 'nullable|string|max:1000',
+        ]);
+
+        $accounting = $this->accounting();
+        if (!$accounting->schemaHasTable('supplier_opening_payments')) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Opening balance payments table is not migrated yet.',
+            ], 500);
+        }
+
+        $amount = round((float)$validated['amount'], 2);
+        $paymentType = trim((string)($validated['payment_type'] ?? 'Cash')) ?: 'Cash';
+        if ($accounting->isNonCashSettlementType($paymentType)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Payment method '{$paymentType}' cannot be used as a monetary settlement for opening AP balance.",
+            ], 422);
+        }
+
+        $authUser = User::resolveFromRequest($request) ?? $request->user() ?? auth()->user();
+
+        DB::beginTransaction();
+        try {
+            $supplier = Supplier::where('id', $id)->lockForUpdate()->first();
+            if (!$supplier) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => 'Supplier not found'], 404);
+            }
+
+            $openMap = $accounting->computeSupplierOpeningBalanceAdjustments([(int)$supplier->id], null);
+            $openingDue = round((float)($openMap[(int)$supplier->id]['opening_adjustment'] ?? 0.0), 2);
+            if ($openingDue <= 0.005) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'This supplier has no remaining positive opening balance due to settle.',
+                ], 422);
+            }
+            if ($amount > $openingDue + 0.01) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => sprintf(
+                        'Payment amount (%.2f) exceeds remaining supplier opening balance due (%.2f).',
+                        $amount,
+                        $openingDue
+                    ),
+                ], 422);
+            }
+
+            $warehouseId = !empty($validated['warehouse_id']) ? (int)$validated['warehouse_id'] : null;
+            $warehouseName = trim((string)($validated['warehouse_name'] ?? ''));
+            if ($warehouseId !== null) {
+                $outlet = Outlet::find($warehouseId);
+                if ($outlet && $warehouseName === '') {
+                    $warehouseName = (string)$outlet->name;
+                }
+            } elseif ($warehouseName !== '') {
+                $outlet = Outlet::where('name', $warehouseName)->first();
+                if ($outlet) {
+                    $warehouseId = (int)$outlet->id;
+                }
+            }
+            if ($warehouseId !== null || $warehouseName !== '') {
+                $accounting->assertOutletAccess($request, $warehouseId, $warehouseName ?: null);
+            }
+
+            $resolvedRegId = null;
+            $isCash = $accounting->isCashPaymentType($paymentType);
+            if ($isCash || !empty($validated['cash_register_id'])) {
+                $explicitRegId = !empty($validated['cash_register_id']) ? (int)$validated['cash_register_id'] : null;
+                $regCheck = $accounting->resolveCashRegisterId(
+                    $explicitRegId,
+                    $authUser,
+                    $warehouseId,
+                    $paymentType,
+                    $amount,
+                    $explicitRegId !== null
+                );
+                if ($regCheck['error'] !== null) {
+                    DB::rollBack();
+                    return response()->json(['status' => 'error', 'message' => $regCheck['error']], 422);
+                }
+                $resolvedRegId = $regCheck['cash_register_id'];
+                if ($resolvedRegId !== null && $warehouseId === null) {
+                    $regRow = CashRegister::find($resolvedRegId);
+                    if ($regRow) {
+                        $warehouseId = $regRow->warehouse_id ? (int)$regRow->warehouse_id : null;
+                        $warehouseName = $warehouseName !== '' ? $warehouseName : (string)($regRow->warehouse_name ?? '');
+                    }
+                }
+            }
+
+            $rawDate = trim((string)($validated['payment_date'] ?? ''));
+            $paymentDate = $rawDate !== ''
+                ? $accounting->normalizeTransactionDate($rawDate, now()->format('Y-m-d H:i:s'))
+                : now()->format('Y-m-d H:i:s');
+
+            $refNo = trim((string)($validated['reference_no'] ?? ''));
+            if ($refNo === '') {
+                $refNo = 'SOP-' . date('YmdHis') . '-' . Str::upper(Str::random(5));
+            }
+
+            $payment = SupplierOpeningPayment::create([
+                'supplier_id' => (int)$supplier->id,
+                'reference_no' => $refNo,
+                'warehouse_id' => $warehouseId,
+                'warehouse_name' => $warehouseName !== '' ? $warehouseName : null,
+                'cash_register_id' => $isCash ? $resolvedRegId : null,
+                'payment_date' => $paymentDate,
+                'payment_type' => $paymentType,
+                'amount' => $amount,
+                'notes' => $validated['notes'] ?? 'Supplier opening AP settlement',
+                'user_id' => $authUser?->id,
+                'user_name' => $authUser?->name ?? 'Super Admin',
+                'user_role' => $authUser?->role ?? 'Super Admin',
+                'created_by' => $authUser?->name ?? 'Super Admin',
+            ]);
+
+            $supplier->update([
+                'balance_due' => round((float)$supplier->balance_due - $amount, 2),
+            ]);
+
+            if ($isCash && $resolvedRegId !== null) {
+                $accounting->adjustOpenRegisterExpectedCash((int)$resolvedRegId, -$amount);
+            }
+
+            DB::commit();
+            $accounting->invalidateAllCaches();
+
+            $freshSupplier = $supplier->fresh();
+            $afterMap = $accounting->computeSupplierOpeningBalanceAdjustments([(int)$supplier->id], null);
+            $afterOpeningDue = round(max(0.0, (float)($afterMap[(int)$supplier->id]['opening_adjustment'] ?? 0.0)), 2);
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Supplier opening balance payment recorded successfully.',
+                'data' => [
+                    'payment' => $payment,
+                    'supplier' => $freshSupplier,
+                    'remaining_opening_balance_due' => $afterOpeningDue,
+                ],
+            ], 201);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], $e->getStatusCode());
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Reverse an audited opening-balance AP settlement payment (blocked if tied to a closed cash register).
+     */
+    public function deleteOpeningPayment(Request $request, $id, $paymentId)
+    {
+        $accounting = $this->accounting();
+        if (!$accounting->schemaHasTable('supplier_opening_payments')) {
+            return response()->json(['status' => 'error', 'message' => 'Opening balance payments table is not migrated yet.'], 500);
+        }
+
+        DB::beginTransaction();
+        try {
+            $supplier = Supplier::where('id', $id)->lockForUpdate()->first();
+            if (!$supplier) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => 'Supplier not found'], 404);
+            }
+
+            $payment = SupplierOpeningPayment::where('supplier_id', $supplier->id)
+                ->where(function ($q) use ($paymentId) {
+                    if (is_numeric($paymentId)) {
+                        $q->where('id', (int)$paymentId)->orWhere('reference_no', (string)$paymentId);
+                    } else {
+                        $q->where('reference_no', (string)$paymentId);
+                    }
+                })
+                ->lockForUpdate()
+                ->first();
+
+            if (!$payment) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => 'Opening payment not found'], 404);
+            }
+
+            if ($payment->warehouse_id || $payment->warehouse_name) {
+                $accounting->assertOutletAccess($request, $payment->warehouse_id, $payment->warehouse_name);
+            }
+
+            $amount = round((float)$payment->amount, 2);
+            $isCash = $accounting->isCashPaymentType((string)$payment->payment_type);
+            if ($isCash && !empty($payment->cash_register_id)) {
+                $regId = (int)$payment->cash_register_id;
+                if ($errMsg = $accounting->assertCashRegisterDeltaMutable([$regId => $amount], [])) {
+                    DB::rollBack();
+                    return response()->json(['status' => 'error', 'message' => $errMsg], 422);
+                }
+                $accounting->adjustOpenRegisterExpectedCash($regId, $amount);
+            }
+
+            $supplier->update([
+                'balance_due' => round((float)$supplier->balance_due + $amount, 2),
+            ]);
+            $payment->delete();
+
+            DB::commit();
+            $accounting->invalidateAllCaches();
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Supplier opening balance payment deleted and balance restored.',
+                'data' => [
+                    'supplier' => $supplier->fresh(),
+                ],
+            ]);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], $e->getStatusCode());
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+        }
     }
 }

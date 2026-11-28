@@ -469,7 +469,7 @@ class UserController extends Controller
         $oldName = $user->name;
         $user->update($validated);
 
-        // Propagate user name & role updates to existing stock adjustments
+        // Propagate user name & role updates strictly for this user's own rows (never match unrelated users by name)
         if (isset($validated['name']) || isset($validated['role'])) {
             $adjUpdate = [];
             if (isset($validated['name'])) {
@@ -480,10 +480,8 @@ class UserController extends Controller
             }
             if (!empty($adjUpdate)) {
                 \App\Models\StockAdjustment::where('user_id', $user->id)
-                    ->orWhere('created_by', $oldName)
                     ->update($adjUpdate);
                 \App\Models\StockTransfer::where('user_id', $user->id)
-                    ->orWhere('created_by', $oldName)
                     ->update($adjUpdate);
             }
         }
@@ -597,12 +595,19 @@ class UserController extends Controller
         $expensesCount = \App\Models\Expense::where('user_id', $user->id)->count();
         $registersCount = \App\Models\CashRegister::where('user_id', $user->id)->count();
         $adjustmentsCount = \App\Models\StockAdjustment::where('user_id', $user->id)->count();
-        $totalDependencies = $salesCount + $purchasesCount + $expensesCount + $registersCount + $adjustmentsCount;
+        $transfersCount = \App\Models\StockTransfer::where('user_id', $user->id)->count();
+        $quotationsCount = \App\Models\Quotation::where('user_id', $user->id)->count();
+        $saleReturnsCount = \App\Models\SaleReturn::where('user_id', $user->id)->count();
+        $purchaseReturnsCount = \App\Models\PurchaseReturn::where('user_id', $user->id)->count();
+        $salePaymentsCount = \App\Models\SalePayment::where('user_id', $user->id)->count();
+        $totalDependencies = $salesCount + $purchasesCount + $expensesCount + $registersCount
+            + $adjustmentsCount + $transfersCount + $quotationsCount
+            + $saleReturnsCount + $purchaseReturnsCount + $salePaymentsCount;
 
         if ($totalDependencies > 0) {
             return response()->json([
                 'status' => 'error',
-                'message' => "Cannot delete staff account '{$user->name}'. This user has {$totalDependencies} linked operational & financial record(s) ({$salesCount} sales, {$purchasesCount} purchases, {$expensesCount} expenses, {$registersCount} cash shifts). Please deactivate the user account instead to preserve financial audit trails and ledger integrity.",
+                'message' => "Cannot delete staff account '{$user->name}'. This user has {$totalDependencies} linked operational & financial record(s) ({$salesCount} sales, {$purchasesCount} purchases, {$expensesCount} expenses, {$registersCount} cash shifts, {$transfersCount} transfers, {$quotationsCount} quotations, {$saleReturnsCount} sale returns, {$purchaseReturnsCount} purchase returns, {$salePaymentsCount} payments). Please deactivate the user account instead to preserve financial audit trails and ledger integrity.",
             ], 422);
         }
 

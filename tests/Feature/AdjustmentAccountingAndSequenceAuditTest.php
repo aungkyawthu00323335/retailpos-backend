@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Outlet;
 use App\Models\Product;
+use App\Models\ProductUnitLink;
 use App\Models\Role;
 use App\Models\StockAdjustment;
 use App\Models\StockAdjustmentItem;
@@ -31,7 +32,7 @@ class AdjustmentAccountingAndSequenceAuditTest extends TestCase
             'cost_price' => $cost,
             'price' => $cost * 1.5,
             'stock_quantity' => $stock,
-            'product_unit' => 'Piece',
+            'unit_name' => 'Piece',
             'barcode_symbol' => 'CODE128',
         ]);
     }
@@ -41,6 +42,15 @@ class AdjustmentAccountingAndSequenceAuditTest extends TestCase
         $outlet = $this->createOutlet('Central Warehouse');
         $prodA = $this->createProduct('AUD-SUM-A', 'Summary Item A', 20.0, 500.0);
         $prodB = $this->createProduct('AUD-SUM-B', 'Summary Item B', 50.0, 200.0);
+
+        ProductUnitLink::create([
+            'product_id' => $prodA->id,
+            'unit_type' => 'purchase',
+            'unit_name' => 'Box',
+            'conversion_rate' => 12.0,
+            'is_default' => true,
+            'is_active' => true,
+        ]);
 
         // 1. Mixed voucher via API (Addition 2 boxes @ conv 12 = +24 pcs @ 6000/box = +12000; Subtraction 5 pcs @ 200 = -1000)
         $res = $this->postJson('/api/adjustments', [

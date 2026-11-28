@@ -215,6 +215,9 @@ Route::get('suppliers/template', [SupplierController::class, 'downloadTemplate']
 Route::get('suppliers/export', [SupplierController::class, 'export'])->middleware('permission:suppliers.export');
 Route::post('suppliers/bulk-import', [SupplierController::class, 'bulkImport'])->middleware('permission:suppliers.import');
 Route::patch('suppliers/{id}/toggle-status', [SupplierController::class, 'toggleStatus'])->middleware('permission:suppliers.update');
+Route::get('suppliers/{id}/opening-payments', [SupplierController::class, 'openingPayments'])->middleware('permission:suppliers.view,purchases.view,report_supplier.view,report_ap_aging.view');
+Route::post('suppliers/{id}/opening-payments', [SupplierController::class, 'addOpeningPayment'])->middleware('permission:purchases.pay');
+Route::delete('suppliers/{id}/opening-payments/{paymentId}', [SupplierController::class, 'deleteOpeningPayment'])->middleware('permission:purchases.delete');
 $crudResource('suppliers', SupplierController::class, 'suppliers', $supplierReadPerms);
 Route::patch('supplier-categories/{id}/toggle-status', [SupplierCategoryController::class, 'toggleStatus'])->middleware('permission:supplier_categories.update');
 $crudResource('supplier-categories', SupplierCategoryController::class, 'supplier_categories', 'suppliers.view,suppliers.create,suppliers.update');
@@ -275,6 +278,9 @@ Route::post('cash-register/close/{id?}', [CashRegisterController::class, 'close'
 Route::post('cash-register/transaction', [CashRegisterController::class, 'recordTransaction'])->middleware('permission:cash_register.safe_drop');
 
 // General Settings, Multi-Currency, Voucher & Prefix Settings
+Route::get('settings/security-policy', [SettingController::class, 'getSecurityPolicy'])->middleware('permission');
+Route::post('settings/verify-delete-pin', [SettingController::class, 'verifyDeletePin'])->middleware(['permission', 'throttle:10,1']);
+Route::post('settings/verify-manager-pin', [SettingController::class, 'verifyManagerPin'])->middleware(['permission', 'throttle:10,1']);
 Route::get('settings', [SettingController::class, 'getSettings'])->middleware('permission:general_settings.view,voucher_settings.view,prefix_settings.view');
 Route::post('settings', [SettingController::class, 'updateSettings'])->middleware('permission:general_settings.update,voucher_settings.update,prefix_settings.update');
 Route::post('currencies/{id}/set-default', [CurrencyController::class, 'setDefault'])->middleware('permission:currencies.update');
@@ -284,10 +290,10 @@ $crudResource('currencies', CurrencyController::class, 'currencies', 'dashboard.
 Route::get('telegram/settings', [TelegramNotificationController::class, 'getSettings'])->middleware('permission:general_settings.view');
 Route::post('telegram/settings', [TelegramNotificationController::class, 'updateSettings'])->middleware('permission:general_settings.update');
 Route::get('telegram/preview-daily-summary', [TelegramNotificationController::class, 'previewDailySummary'])->middleware('permission:general_settings.view,reports.view,report_register.view');
-Route::post('telegram/send-daily-summary', [TelegramNotificationController::class, 'sendDailySummary'])->middleware('permission:general_settings.view,general_settings.update,reports.view');
+Route::post('telegram/send-daily-summary', [TelegramNotificationController::class, 'sendDailySummary'])->middleware('permission:general_settings.update');
 Route::post('telegram/send-register/{id}', [TelegramNotificationController::class, 'sendRegisterSummary'])->middleware('permission:cash_register.view,report_register.view,general_settings.view,general_settings.update');
 Route::post('telegram/test', [TelegramNotificationController::class, 'sendTest'])->middleware('permission:general_settings.update');
-Route::post('telegram/check-scheduled', [TelegramNotificationController::class, 'checkScheduledDaily']);
+Route::post('telegram/check-scheduled', [TelegramNotificationController::class, 'checkScheduledDaily'])->middleware('permission:general_settings.view,general_settings.update');
 Route::get('telegram/logs', [TelegramNotificationController::class, 'logs'])->middleware('permission:general_settings.view');
 
 

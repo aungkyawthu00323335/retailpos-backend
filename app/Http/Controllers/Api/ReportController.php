@@ -72,6 +72,71 @@ class ReportController extends Controller
         });
     }
 
+    /**
+     * Include active sales OR closed-shift Cash SalePayment rows preserved on cross-shift void
+     * (so Day-1 historical Cash Inflow & Shift #1 Z-Report stay balanced against Day-2 void_refund).
+     */
+    private function applyActiveDocumentOrPreservedVoidFilter(
+        $query,
+        string $statusCol = 'sales.status',
+        string $preservedCol = 'sale_payments.preserved_on_void'
+    ): void {
+        if (!$this->accounting()->schemaHasColumn('sale_payments', 'preserved_on_void')) {
+            $this->applyActiveDocumentFilter($query, $statusCol);
+            return;
+        }
+        $query->where(function ($q) use ($statusCol, $preservedCol) {
+            $q->whereNull($statusCol)
+              ->orWhereNotIn($statusCol, [
+                  'Voided', 'voided', 'VOIDED',
+                  'Cancelled', 'cancelled', 'CANCELLED',
+                  'Canceled', 'canceled', 'CANCELED',
+                  'Draft', 'draft', 'DRAFT',
+                  'Pending', 'pending', 'PENDING',
+                  'Ordered', 'ordered', 'ORDERED',
+              ])
+              ->orWhere($preservedCol, true);
+        });
+    }
+
+    /**
+     * Exclude inactive / cancelled / draft / pending / voided expenses consistently across
+     * Dashboard, P&L, Z-Report, and Register Report (checking both payment_status and status when present).
+     */
+    private function applyActiveExpenseFilter(
+        $query,
+        string $paymentStatusCol = 'payment_status',
+        ?string $statusCol = null
+    ): void {
+        $excluded = [
+            'Pending', 'pending', 'PENDING',
+            'Draft', 'draft', 'DRAFT',
+            'Voided', 'voided', 'VOIDED',
+            'Cancelled', 'cancelled', 'CANCELLED',
+            'Canceled', 'canceled', 'CANCELED',
+        ];
+        $query->where(function ($q) use ($paymentStatusCol, $excluded) {
+            $q->whereNull($paymentStatusCol)
+              ->orWhereNotIn($paymentStatusCol, $excluded);
+        });
+        if ($statusCol !== null && $this->accounting()->schemaHasColumn('expenses', 'status')) {
+            $query->where(function ($q) use ($statusCol, $excluded) {
+                $q->whereNull($statusCol)
+                  ->orWhereNotIn($statusCol, $excluded);
+            });
+        }
+    }
+
+    /**
+     * Canonical SQL predicate matching PurchaseAccountingService::isCashPaymentType()
+     * (includes Cash / Petty Cash / COD / Cash on Delivery; excludes Cashless & Non-Cash).
+     */
+    private function sqlCashTenderCondition(string $col): string
+    {
+        $lc = "LOWER(TRIM(COALESCE({$col}, '')))";
+        return "(({$lc} LIKE '%cash%' OR {$lc} IN ('cod', 'cash on delivery')) AND {$lc} NOT LIKE '%non-cash%' AND {$lc} NOT LIKE '%non cash%' AND {$lc} NOT LIKE '%cashless%')";
+    }
+
     private function effectiveAdjustmentTypeSql(): string
     {
         return "LOWER(COALESCE(NULLIF(TRIM(stock_adjustment_items.type), ''), NULLIF(TRIM(stock_adjustments.type), ''), 'Addition'))";
@@ -1121,16 +1186,8 @@ class ReportController extends Controller
         $this->applyActiveDocumentFilter($salesBaseQuery, 'sales.status');
         $purchBaseQuery = DB::table('purchases')->whereIn('purchases.status', ['Received', 'Completed']);
         $this->excludeOpeningStockPurchases($purchBaseQuery, 'purchases.payment_type');
-        $expBaseQuery = DB::table('expenses')
-            ->where(function ($q) {
-                $q->whereNull('payment_status')
-                  ->orWhereNotIn('payment_status', [
-                      'Pending', 'pending', 'PENDING',
-                      'Draft', 'draft', 'DRAFT',
-                      'Voided', 'voided', 'VOIDED',
-                      'Cancelled', 'cancelled', 'CANCELLED',
-                  ]);
-            });
+        $expBaseQuery = DB::table('expenses');
+        $this->applyActiveExpenseFilter($expBaseQuery, 'payment_status', 'status');
 
         $this->applyWarehouseFilter($salesBaseQuery, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
         $this->applyWarehouseFilter($purchBaseQuery, $warehouse, $warehouseId, 'purchases.warehouse_name', 'purchases.warehouse_id');
@@ -1941,9 +1998,17 @@ class ReportController extends Controller
             }
         }
 
-        // 9. Top Selling Products in Period (uniformly applying active filter + allowedOutlets)
+        // 9. Top Selling Products in Period (canonical base_quantity, tax-exclusive discount-prorated net revenue, returns deducted, no zero-sale backfill)
         $topProducts = [];
+        $topProductsByRevenue = [];
         try {
+            $dashBaseQtySql = 'COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1))';
+            $dashHasPointsDisc = $purchaseAccounting->schemaHasColumn('sales', 'points_discount');
+            $dashOrderDiscSql = $dashHasPointsDisc
+                ? '(COALESCE(sales.discount, 0) + COALESCE(sales.points_discount, 0))'
+                : 'COALESCE(sales.discount, 0)';
+            $dashNetRevSql = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$dashOrderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
+
             $topProductAggQuery = DB::table('sale_items')
                 ->join('sales', 'sale_items.sale_id', '=', 'sales.id');
             $this->applyActiveDocumentFilter($topProductAggQuery, 'sales.status');
@@ -1958,76 +2023,159 @@ class ReportController extends Controller
                     'sale_items.product_id',
                     DB::raw('MAX(sale_items.product_name) as product_name'),
                     DB::raw('MAX(sale_items.product_code) as product_code'),
-                    DB::raw('SUM(sale_items.quantity) as total_qty'),
-                    DB::raw('SUM(sale_items.subtotal) as total_rev')
+                    DB::raw("COALESCE(SUM({$dashBaseQtySql}), 0) as total_qty"),
+                    DB::raw("COALESCE(SUM({$dashNetRevSql}), 0) as total_rev")
                 )
                 ->groupBy('sale_items.product_id')
-                ->orderByDesc('total_qty')
-                ->limit(6)
                 ->get();
 
             if ($topProductAggs->isNotEmpty()) {
-                $pIds = $topProductAggs->pluck('product_id')->filter()->all();
-                $productDetails = DB::table('products')
-                    ->whereIn('id', $pIds)
-                    ->select('id', 'name', 'alternative_name', 'brand_name', 'category_name', 'retail_price', 'stock_quantity', 'image_url')
-                    ->get()
-                    ->keyBy('id');
+                // Deduct active completed sale returns in the same period & branch scope
+                $dashRetByProd = [];
+                if ($purchaseAccounting->schemaHasTable('sale_returns')) {
+                    $dashSrQ = DB::table('sale_returns')
+                        ->whereNotNull('items_payload')
+                        ->where('items_payload', '!=', '')
+                        ->where('items_payload', '!=', '[]');
+                    $this->applyActiveDocumentFilter($dashSrQ, 'status');
+                    $this->applyWarehouseFilter($dashSrQ, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
+                    if (!empty($allowedOutlets)) {
+                        $dashSrQ->whereIn('warehouse_id', $allowedOutlets);
+                    }
+                    $applyDateScope($dashSrQ, 'date');
+                    $dashSrCols = ['subtotal', 'discount', 'items_payload'];
+                    if ($purchaseAccounting->schemaHasColumn('sale_returns', 'points_discount')) {
+                        $dashSrCols[] = 'points_discount';
+                    }
+                    foreach ($dashSrQ->select($dashSrCols)->cursor() as $srRow) {
+                        $srItems = json_decode((string)$srRow->items_payload, true);
+                        if (!is_array($srItems)) {
+                            continue;
+                        }
+                        $rSub = (float)($srRow->subtotal ?? 0);
+                        $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
+                        foreach ($srItems as $ri) {
+                            if (!is_array($ri)) {
+                                continue;
+                            }
+                            $rPid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                            if ($rPid <= 0) {
+                                continue;
+                            }
+                            $rQty = (float)($ri['quantity'] ?? 0);
+                            $rConv = (float)($ri['conversion_rate'] ?? 1.0);
+                            if ($rConv <= 0) {
+                                $rConv = 1.0;
+                            }
+                            $rBaseQty = (float)($ri['base_quantity'] ?? 0);
+                            if ($rBaseQty <= 0) {
+                                $rBaseQty = $rQty * $rConv;
+                            }
+                            $lSub = (float)($ri['subtotal'] ?? ($rQty * (float)($ri['unit_price'] ?? 0)));
+                            $lTax = (float)($ri['tax'] ?? 0);
+                            $discShare = $rSub > 0.0001 ? ($rDisc * ($lSub / $rSub)) : 0.0;
+                            $netRetRev = max(0.0, $lSub - $lTax - $discShare);
+                            if (!isset($dashRetByProd[$rPid])) {
+                                $dashRetByProd[$rPid] = ['qty' => 0.0, 'rev' => 0.0];
+                            }
+                            $dashRetByProd[$rPid]['qty'] += $rBaseQty;
+                            $dashRetByProd[$rPid]['rev'] += $netRetRev;
+                        }
+                    }
+                }
 
+                $netEntries = [];
                 foreach ($topProductAggs as $tp) {
-                    $prod = $productDetails->get($tp->product_id);
-                    $topProducts[] = [
-                        'id' => (int)$tp->product_id,
-                        'name' => $prod->name ?? ($tp->product_name ?? 'Product'),
-                        'code' => $tp->product_code ?? '',
-                        'alternative_name' => $prod->alternative_name ?? '',
-                        'brand' => $prod->brand_name ?? 'Generic',
-                        'category' => $prod->category_name ?? 'General',
-                        'price' => (float)($prod->retail_price ?? 0),
-                        'stock_quantity' => (float)($prod->stock_quantity ?? 0),
-                        'total_quantity' => (float)$tp->total_qty,
-                        'total_revenue' => (float)$tp->total_rev,
-                        'image_url' => $prod->image_url ?? '',
+                    $pid = (int)$tp->product_id;
+                    $retQty = (float)($dashRetByProd[$pid]['qty'] ?? 0.0);
+                    $retRev = (float)($dashRetByProd[$pid]['rev'] ?? 0.0);
+                    $netQty = round(max(0.0, (float)$tp->total_qty - $retQty), 4);
+                    $netRev = round(max(0.0, (float)$tp->total_rev - $retRev), 2);
+                    if ($netQty <= 0.0001) {
+                        continue;
+                    }
+                    $netEntries[] = [
+                        'product_id' => $pid,
+                        'product_name' => $tp->product_name,
+                        'product_code' => $tp->product_code,
+                        'total_qty' => $netQty,
+                        'total_rev' => $netRev,
                     ];
+                }
+
+                if (!empty($netEntries)) {
+                    $byQty = $netEntries;
+                    usort($byQty, static function ($a, $b) {
+                        $cmp = $b['total_qty'] <=> $a['total_qty'];
+                        return $cmp !== 0 ? $cmp : ($b['total_rev'] <=> $a['total_rev']);
+                    });
+                    $topQtySlice = array_slice($byQty, 0, 5);
+
+                    $byRev = $netEntries;
+                    usort($byRev, static function ($a, $b) {
+                        $cmp = $b['total_rev'] <=> $a['total_rev'];
+                        return $cmp !== 0 ? $cmp : ($b['total_qty'] <=> $a['total_qty']);
+                    });
+                    $topRevSlice = array_slice($byRev, 0, 5);
+
+                    $neededPids = array_values(array_unique(array_merge(
+                        array_column($topQtySlice, 'product_id'),
+                        array_column($topRevSlice, 'product_id')
+                    )));
+
+                    $productDetails = DB::table('products')
+                        ->whereIn('id', $neededPids)
+                        ->select('id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name', 'retail_price', 'selling_price', 'stock_quantity', 'image_url')
+                        ->get()
+                        ->keyBy('id');
+
+                    $branchStockMap = [];
+                    if ($isBranchScoped && !empty($neededPids) && $purchaseAccounting->schemaHasTable('stock_balances')) {
+                        $sbQ = DB::table('stock_balances')
+                            ->whereIn('product_id', $neededPids)
+                            ->select(['product_id', DB::raw('COALESCE(SUM(quantity), 0) as wh_qty')])
+                            ->groupBy('product_id');
+                        if ($warehouseId !== null) {
+                            $sbQ->where('warehouse_id', $warehouseId);
+                        } elseif (!empty($allowedOutlets)) {
+                            $sbQ->whereIn('warehouse_id', $allowedOutlets);
+                        }
+                        foreach ($sbQ->pluck('wh_qty', 'product_id') as $spid => $sqty) {
+                            $branchStockMap[(int)$spid] = (float)$sqty;
+                        }
+                    }
+
+                    $hydrateTop = static function (array $entry) use ($productDetails, $isBranchScoped, $branchStockMap): array {
+                        $pid = (int)$entry['product_id'];
+                        $prod = $productDetails->get($pid);
+                        $stockQty = $isBranchScoped
+                            ? (float)($branchStockMap[$pid] ?? 0.0)
+                            : (float)($prod->stock_quantity ?? 0.0);
+                        $netQty = (float)$entry['total_qty'];
+                        $netRev = (float)$entry['total_rev'];
+                        $price = $netQty > 0
+                            ? round($netRev / $netQty, 2)
+                            : (float)($prod->retail_price ?? ($prod->selling_price ?? 0));
+                        return [
+                            'id' => $pid,
+                            'name' => ($prod && !empty($prod->name)) ? $prod->name : ($entry['product_name'] ?? 'Product'),
+                            'code' => ($prod && !empty($prod->code)) ? $prod->code : ($entry['product_code'] ?? ''),
+                            'alternative_name' => $prod->alternative_name ?? '',
+                            'brand' => $prod->brand_name ?? 'Generic',
+                            'category' => $prod->category_name ?? 'General',
+                            'price' => $price,
+                            'stock_quantity' => $stockQty,
+                            'total_quantity' => $netQty,
+                            'total_revenue' => $netRev,
+                            'image_url' => $prod->image_url ?? '',
+                        ];
+                    };
+
+                    $topProducts = array_map($hydrateTop, $topQtySlice);
+                    $topProductsByRevenue = array_map($hydrateTop, $topRevSlice);
                 }
             }
         } catch (\Throwable $e) {}
-
-        if (empty($topProducts)) {
-            $fallbackProdQ = Product::whereNull('products.deleted_at');
-            if ($isBranchScoped) {
-                $fallbackProdQ->whereExists(function ($q) use ($warehouseId, $allowedOutlets) {
-                    $q->select(DB::raw(1))
-                        ->from('stock_balances as sb')
-                        ->whereColumn('sb.product_id', 'products.id');
-                    if ($warehouseId !== null) {
-                        $q->where('sb.warehouse_id', $warehouseId);
-                    } else {
-                        $q->whereIn('sb.warehouse_id', $allowedOutlets);
-                    }
-                });
-            }
-            $topProducts = $fallbackProdQ
-                ->select('products.id', 'products.name', 'products.code', 'products.alternative_name', 'products.brand_name', 'products.category_name', 'products.retail_price', 'products.selling_price', 'products.stock_quantity', 'products.image_url')
-                ->orderBy('products.stock_quantity', 'desc')
-                ->limit(5)
-                ->get()
-                ->map(function ($prod) {
-                    return [
-                        'id' => $prod->id,
-                        'name' => $prod->name,
-                        'code' => $prod->code,
-                        'alternative_name' => $prod->alternative_name ?? '',
-                        'brand' => $prod->brand_name ?? 'Generic',
-                        'category' => $prod->category_name ?? 'General',
-                        'price' => (float)($prod->retail_price ?? ($prod->selling_price ?? 0)),
-                        'stock_quantity' => (float)$prod->stock_quantity,
-                        'total_quantity' => 0.0,
-                        'total_revenue' => 0.0,
-                        'image_url' => $prod->image_url,
-                    ];
-                })->all();
-        }
 
         // 10 & 11. Top Category Sales Share & Recent Sales (skipped in compact=1 mode)
         $categorySales = [];
@@ -2167,6 +2315,7 @@ class ReportController extends Controller
 
                 'payment_methods' => $paymentMethods,
                 'top_products' => $topProducts,
+                'top_products_by_revenue' => $topProductsByRevenue,
                 'top_categories' => $categorySales,
                 'recent_sales' => $recentSales,
                 'low_stock_products' => $lowStockProducts,
@@ -2445,6 +2594,28 @@ class ReportController extends Controller
                 }
                 $totalSaleReturns = round((float)$srNetQ->sum('grand_total'), 2);
             }
+            $unbackedReturnedCredit = 0.0;
+            if ($hasReturnedCredit && $totalReturnedCredit > 0.0001) {
+                if ($this->accounting()->schemaHasTable('sale_returns')) {
+                    $hasSrSaleIdCol = $this->accounting()->schemaHasColumn('sale_returns', 'sale_id');
+                    $unbackedReturnedCredit = round((float)(clone $baseQuery)
+                        ->where('returned_credit_amount', '>', 0.0001)
+                        ->whereNotExists(function ($sub) use ($hasSrSaleIdCol) {
+                            $sub->select(DB::raw(1))
+                                ->from('sale_returns as sr_bk')
+                                ->where(function ($link) use ($hasSrSaleIdCol) {
+                                    $link->whereColumn('sr_bk.sale_reference_no', 'sales.reference_no');
+                                    if ($hasSrSaleIdCol) {
+                                        $link->orWhereColumn('sr_bk.sale_id', 'sales.id');
+                                    }
+                                });
+                            $this->applyActiveDocumentFilter($sub, 'sr_bk.status');
+                        })
+                        ->sum('returned_credit_amount'), 2);
+                } else {
+                    $unbackedReturnedCredit = $totalReturnedCredit;
+                }
+            }
         } elseif ($knownTotal !== null) {
             $totalCount = $knownTotal;
         } else {
@@ -2548,7 +2719,7 @@ class ReportController extends Controller
                 'total_revenue' => $totalRevenue,
                 'total_returns' => $totalSaleReturns,
                 'total_returned_credit' => $totalReturnedCredit,
-                'net_revenue' => round($totalRevenue - max($totalReturnedCredit, $totalSaleReturns), 2),
+                'net_revenue' => round($totalRevenue - ($totalSaleReturns + ($unbackedReturnedCredit ?? 0.0)), 2),
                 'total_paid' => $totalPaid,
                 'total_due' => $totalDue,
                 'sales' => $salesItems,
@@ -2825,6 +2996,28 @@ class ReportController extends Controller
                 }
                 $totalPurchaseReturns = round((float)$prNetQ->sum('grand_total'), 2);
             }
+            $unbackedPoReturnedCredit = 0.0;
+            if ($hasReturnedCredit && $totalReturnedCredit > 0.0001) {
+                if ($accounting->schemaHasTable('purchase_returns')) {
+                    $hasPrPurchIdCol = $accounting->schemaHasColumn('purchase_returns', 'purchase_id');
+                    $unbackedPoReturnedCredit = round((float)(clone $baseQuery)
+                        ->where('returned_credit_amount', '>', 0.0001)
+                        ->whereNotExists(function ($sub) use ($hasPrPurchIdCol) {
+                            $sub->select(DB::raw(1))
+                                ->from('purchase_returns as pr_bk')
+                                ->whereIn('pr_bk.status', ['Completed', 'Received'])
+                                ->where(function ($link) use ($hasPrPurchIdCol) {
+                                    $link->whereColumn('pr_bk.purchase_reference_no', 'purchases.reference_no');
+                                    if ($hasPrPurchIdCol) {
+                                        $link->orWhereColumn('pr_bk.purchase_id', 'purchases.id');
+                                    }
+                                });
+                        })
+                        ->sum('returned_credit_amount'), 2);
+                } else {
+                    $unbackedPoReturnedCredit = $totalReturnedCredit;
+                }
+            }
         } elseif ($knownTotal !== null) {
             $totalCount = $knownTotal;
         } else {
@@ -2890,7 +3083,7 @@ class ReportController extends Controller
             'total_due' => $totalDue,
             'total_returns' => $totalPurchaseReturns,
             'total_returned_credit' => $totalReturnedCredit,
-            'net_cost' => round(max(0.0, $totalCost - max($totalReturnedCredit, $totalPurchaseReturns)), 2),
+            'net_cost' => round($totalCost - ($totalPurchaseReturns + ($unbackedPoReturnedCredit ?? 0.0)), 2),
         ], $canViewCost, ['total_purchases_count']);
 
         $availableFilters = [];
@@ -6093,7 +6286,7 @@ class ReportController extends Controller
         $orderDiscSql = $hasPointsDiscountCol
             ? '(COALESCE(sales.discount, 0) + COALESCE(sales.points_discount, 0))'
             : 'COALESCE(sales.discount, 0)';
-        $netSaleRevSql = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * (COALESCE(sale_items.subtotal, 0) / sales.subtotal) ELSE 0 END))";
+        $netSaleRevSql = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
 
         $salesAgg = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id');
@@ -6110,11 +6303,13 @@ class ReportController extends Controller
             });
         }
         $this->applyReportDateRange($salesAgg, $startDate, $endDate, 'sales.date');
+        $uncostedQtySql = "CASE WHEN COALESCE(sale_items.total_cogs, 0) = 0 AND COALESCE(sale_items.base_unit_cost, 0) = 0 THEN {$saleBaseQtySql} ELSE 0 END";
         $salesAggSelect = [
             'sale_items.product_id',
             DB::raw("COALESCE(SUM({$saleBaseQtySql}), 0) as total_sold_quantity"),
             DB::raw("COALESCE(SUM({$netSaleRevSql}), 0) as total_sales_revenue"),
             DB::raw("COALESCE(SUM(COALESCE(NULLIF(sale_items.total_cogs, 0), NULLIF(sale_items.base_unit_cost, 0) * ({$saleBaseQtySql}), 0)), 0) as total_sales_cogs"),
+            DB::raw("COALESCE(SUM({$uncostedQtySql}), 0) as uncosted_qty"),
         ];
         if (!empty($search)) {
             $salesAggSelect[] = DB::raw('MIN(sale_items.product_name) as si_product_name');
@@ -6332,16 +6527,60 @@ class ReportController extends Controller
             'sa.total_sold_quantity',
             'sa.total_sales_revenue',
             'sa.total_sales_cogs',
+            'sa.uncosted_qty',
         ];
 
-        $formatProductRow = function ($p, float $soldQty, float $salesRev, float $salesCogs) use ($canViewCost): array {
+        // Resolve exact uncosted variant/catalog COGS fallback ONLY for product_ids that actually have mixed uncosted lines
+        $resolveUncostedFallbackMap = function (array $productIds) use ($accounting, $allowedOutlets, $warehouse, $warehouseIdResolved, $startDate, $endDate, $saleBaseQtySql): array {
+            if (empty($productIds)) {
+                return [[], []];
+            }
+            $varCogsByPid = [];
+            $catalogQtyByPid = [];
+            foreach (array_chunk(array_values(array_unique($productIds)), 400) as $pidChunk) {
+                $uq = DB::table('sale_items')
+                    ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
+                    ->leftJoin('product_variants', 'sale_items.product_variant_id', '=', 'product_variants.id')
+                    ->whereIn('sale_items.product_id', $pidChunk)
+                    ->whereRaw('COALESCE(sale_items.total_cogs, 0) = 0 AND COALESCE(sale_items.base_unit_cost, 0) = 0');
+                $this->applyActiveDocumentFilter($uq, 'sales.status');
+                if (!empty($allowedOutlets)) {
+                    $uq->whereIn('sales.warehouse_id', $allowedOutlets);
+                }
+                if ($warehouse !== 'All' && !empty($warehouse)) {
+                    $uq->where(function ($q) use ($warehouse, $warehouseIdResolved) {
+                        $q->where('sales.warehouse_name', $warehouse);
+                        if ($warehouseIdResolved !== null) {
+                            $q->orWhere('sales.warehouse_id', $warehouseIdResolved);
+                        }
+                    });
+                }
+                $this->applyReportDateRange($uq, $startDate, $endDate, 'sales.date');
+                foreach ($uq->selectRaw("
+                    sale_items.product_id,
+                    SUM(CASE WHEN COALESCE(product_variants.cost_price, 0) > 0 THEN ({$saleBaseQtySql}) * product_variants.cost_price ELSE 0 END) as var_cost,
+                    SUM(CASE WHEN COALESCE(product_variants.cost_price, 0) = 0 THEN ({$saleBaseQtySql}) ELSE 0 END) as catalog_qty
+                ")->groupBy('sale_items.product_id')->get() as $ur) {
+                    $upid = (int)$ur->product_id;
+                    $varCogsByPid[$upid] = (float)($ur->var_cost ?? 0.0);
+                    $catalogQtyByPid[$upid] = (float)($ur->catalog_qty ?? 0.0);
+                }
+            }
+            return [$varCogsByPid, $catalogQtyByPid];
+        };
+
+        $formatProductRow = function ($p, float $soldQty, float $salesRev, float $salesCogs, float $uncostedVarCogs = 0.0, float $uncostedCatalogQty = 0.0, bool $hasMixedFallback = false) use ($canViewCost): array {
             $code = $p->product_code ?: ($p->master_code ?: '');
             // Use weighted-average realized selling price so Units Sold x Price reconciles with Net Revenue
             $price = $soldQty > 0
                 ? round($salesRev / $soldQty, 2)
                 : (float)($p->master_retail_price ?? 0);
             $masterCost = (float)($p->master_cost_price ?? 0);
-            $effectiveCogs = $salesCogs > 0 ? round($salesCogs, 2) : round($soldQty * $masterCost, 2);
+            if ($hasMixedFallback) {
+                $effectiveCogs = round(max(0.0, $salesCogs + $uncostedVarCogs + ($uncostedCatalogQty * $masterCost)), 2);
+            } else {
+                $effectiveCogs = $salesCogs > 0 ? round($salesCogs, 2) : round($soldQty * $masterCost, 2);
+            }
             $grossProfit = round($salesRev - $effectiveCogs, 2);
             $marginPct = $salesRev > 0 ? round(($grossProfit / $salesRev) * 100, 2) : 0.0;
 
@@ -6381,6 +6620,8 @@ class ReportController extends Controller
         $totalCount = 0;
         $totalRevenue = 0.0;
         $totalQuantity = 0.0;
+        $crossPeriodExcessRetQty = 0.0;
+        $crossPeriodExcessRetRev = 0.0;
         $hasMore = false;
 
         if (empty($retByProd)) {
@@ -6448,6 +6689,12 @@ class ReportController extends Controller
                         ->get()
                         ->keyBy('product_id');
                 }
+                $uncostedSlicePids = $slice
+                    ->filter(fn($r) => (float)($r->uncosted_qty ?? 0) > 0.0001)
+                    ->pluck('product_id')
+                    ->map(fn($v) => (int)$v)
+                    ->all();
+                [$sliceVarCogsMap, $sliceCatalogQtyMap] = $resolveUncostedFallbackMap($uncostedSlicePids);
                 foreach ($slice as $p) {
                     if (empty($p->product_name) && isset($fallbackByPid[$p->product_id])) {
                         $p->product_name = $fallbackByPid[$p->product_id]->pn ?: 'Product';
@@ -6457,10 +6704,20 @@ class ReportController extends Controller
                     } elseif (empty($p->product_name)) {
                         $p->product_name = 'Product';
                     }
+                    $pidInt = (int)$p->product_id;
                     $soldQty = round((float)$p->total_sold_quantity, 4);
                     $salesRev = round((float)$p->total_sales_revenue, 2);
                     $salesCogs = (float)($p->total_sales_cogs ?? 0);
-                    $pagedTopProducts[] = $formatProductRow($p, $soldQty, $salesRev, $salesCogs);
+                    $hasMixed = (float)($p->uncosted_qty ?? 0) > 0.0001;
+                    $pagedTopProducts[] = $formatProductRow(
+                        $p,
+                        $soldQty,
+                        $salesRev,
+                        $salesCogs,
+                        (float)($sliceVarCogsMap[$pidInt] ?? 0.0),
+                        (float)($sliceCatalogQtyMap[$pidInt] ?? 0.0),
+                        $hasMixed
+                    );
                 }
                 $hasMore = ($topCap > 0)
                     ? (($offset + count($pagedTopProducts)) < $topCap && $hasMoreFromRows)
@@ -6473,18 +6730,28 @@ class ReportController extends Controller
                 'sa.total_sold_quantity',
                 'sa.total_sales_revenue',
                 'sa.total_sales_cogs',
+                'sa.uncosted_qty',
             ])->get();
             $rankedTuples = [];
+            $seenSalesPids = [];
 
             foreach ($aggRaw as $p) {
                 $pid = (int)$p->product_id;
+                $seenSalesPids[$pid] = true;
                 $retQty = $retByProd[$pid]['qty'] ?? 0.0;
                 $retRev = $retByProd[$pid]['rev'] ?? 0.0;
                 $rawSoldQty = (float)$p->total_sold_quantity;
                 $rawSalesRev = (float)$p->total_sales_revenue;
                 $rawSalesCogs = (float)($p->total_sales_cogs ?? 0);
+                $rawUncostedQty = (float)($p->uncosted_qty ?? 0);
                 $deductQty = min($rawSoldQty, $retQty);
                 $deductRev = min($rawSalesRev, $retRev);
+                if ($retQty > $rawSoldQty + 0.0001) {
+                    $crossPeriodExcessRetQty += ($retQty - $rawSoldQty);
+                }
+                if ($retRev > $rawSalesRev + 0.0001) {
+                    $crossPeriodExcessRetRev += ($retRev - $rawSalesRev);
+                }
                 if ($pid > 0 && isset($retByProd[$pid])) {
                     $retByProd[$pid]['qty'] = max(0.0, $retQty - $deductQty);
                     $retByProd[$pid]['rev'] = max(0.0, $retRev - $deductRev);
@@ -6493,19 +6760,52 @@ class ReportController extends Controller
                 $soldQty = round(max(0.0, $rawSoldQty - $deductQty), 4);
                 $salesRev = round(max(0.0, $rawSalesRev - $deductRev), 2);
                 if ($soldQty <= 0.0001) {
+                    // Net-zero qty products with positive price-variance residual revenue must offset
+                    // crossPeriodExcessRetRev so reconciled_net_revenue matches Product Margins & P&L to 0.00!
+                    if ($salesRev > 0.0001) {
+                        $crossPeriodExcessRetRev -= $salesRev;
+                    }
                     continue;
                 }
                 $retCogs = (float)($retCogsByProd[$pid] ?? 0.0);
-                if ($rawSalesCogs > 0 && $retCogs > 0) {
-                    $netCogs = max(0.0, round($rawSalesCogs - $retCogs, 2));
-                } elseif ($rawSoldQty > 0 && $rawSalesCogs > 0) {
-                    $netCogs = ($rawSalesCogs * ($soldQty / $rawSoldQty));
-                } else {
-                    $netCogs = 0.0;
-                }
+                // Store raw explicit cogs, retCogs, and uncostedQty so mixed fallback is resolved accurately on hydrated page rows
+                // [0]=pid, [1]=soldQty, [2]=salesRev, [3]=rawSalesCogs, [4]=retCogs, [5]=rawSoldQty, [6]=rawUncostedQty
+                $rankedTuples[] = [$pid, $soldQty, $salesRev, $rawSalesCogs, $retCogs, $rawSoldQty, $rawUncostedQty];
+            }
 
-                // [0]=pid, [1]=soldQty, [2]=salesRev, [3]=netCogs
-                $rankedTuples[] = [$pid, $soldQty, $salesRev, $netCogs];
+            // Include return-only products (returned in this period with zero gross sales in period) in cross-period reconciliation
+            if (!$skipSummary) {
+                $retOnlyPids = array_values(array_diff(array_keys($retByProd), array_keys($seenSalesPids)));
+                if (!empty($retOnlyPids)) {
+                    $retOnlyMeta = [];
+                    if (($category !== 'All' && !empty($category)) || !empty($search)) {
+                        foreach (array_chunk($retOnlyPids, 400) as $rc) {
+                            foreach (DB::table('products')->whereIn('id', $rc)->get(['id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name']) as $pm) {
+                                $retOnlyMeta[(int)$pm->id] = $pm;
+                            }
+                        }
+                    }
+                    foreach ($retOnlyPids as $rPid) {
+                        if ($category !== 'All' && !empty($category)) {
+                            $pm = $retOnlyMeta[$rPid] ?? null;
+                            if (!$pm || (string)$pm->category_name !== (string)$category) continue;
+                        }
+                        if (!empty($search)) {
+                            $pm = $retOnlyMeta[$rPid] ?? null;
+                            if (!$pm) continue;
+                            $sq = strtolower($search);
+                            if (!str_contains(strtolower((string)$pm->name), $sq)
+                                && !str_contains(strtolower((string)$pm->code), $sq)
+                                && !str_contains(strtolower((string)($pm->alternative_name ?? '')), $sq)
+                                && !str_contains(strtolower((string)($pm->brand_name ?? '')), $sq)
+                                && !str_contains(strtolower((string)($pm->category_name ?? '')), $sq)) {
+                                continue;
+                            }
+                        }
+                        $crossPeriodExcessRetQty += (float)($retByProd[$rPid]['qty'] ?? 0.0);
+                        $crossPeriodExcessRetRev += (float)($retByProd[$rPid]['rev'] ?? 0.0);
+                    }
+                }
             }
 
             usort($rankedTuples, function ($a, $b) use ($sortBy) {
@@ -6599,10 +6899,38 @@ class ReportController extends Controller
                     }
                 }
 
+                $uncostedPagePids = [];
                 foreach ($pageTuples as $tp) {
-                    $row = $hydratedById[$tp[0]] ?? null;
+                    if ((float)$tp[6] > 0.0001) {
+                        $uncostedPagePids[] = (int)$tp[0];
+                    }
+                }
+                [$pageVarCogsMap, $pageCatalogQtyMap] = $resolveUncostedFallbackMap($uncostedPagePids);
+
+                foreach ($pageTuples as $tp) {
+                    $pidInt = (int)$tp[0];
+                    $row = $hydratedById[$pidInt] ?? null;
                     if ($row !== null) {
-                        $pagedTopProducts[] = $formatProductRow($row, $tp[1], $tp[2], $tp[3]);
+                        $soldQty = (float)$tp[1];
+                        $salesRev = (float)$tp[2];
+                        $rawSalesCogs = (float)$tp[3];
+                        $retCogs = (float)$tp[4];
+                        $rawSoldQty = (float)$tp[5];
+                        $rawUncostedQty = (float)$tp[6];
+                        $masterCost = (float)($row->master_cost_price ?? 0.0);
+                        $grossCogs = $rawSalesCogs;
+                        if ($rawUncostedQty > 0.0001) {
+                            $grossCogs += (float)($pageVarCogsMap[$pidInt] ?? 0.0)
+                                + ((float)($pageCatalogQtyMap[$pidInt] ?? 0.0) * $masterCost);
+                        }
+                        if ($grossCogs > 0 && $retCogs > 0) {
+                            $netCogs = max(0.0, round($grossCogs - $retCogs, 2));
+                        } elseif ($rawSoldQty > 0 && $grossCogs > 0) {
+                            $netCogs = round($grossCogs * ($soldQty / $rawSoldQty), 2);
+                        } else {
+                            $netCogs = 0.0;
+                        }
+                        $pagedTopProducts[] = $formatProductRow($row, $soldQty, $salesRev, $netCogs, 0.0, 0.0, $rawUncostedQty > 0.0001);
                     }
                 }
             }
@@ -6614,6 +6942,10 @@ class ReportController extends Controller
         $globalTotalRevenue = round($totalRevenue, 2);
         $globalTotalQuantity = round($totalQuantity, 2);
         $averageRevenue = $globalProductsCount > 0 ? round($globalTotalRevenue / $globalProductsCount, 2) : 0.0;
+        $crossAdjQty = round($crossPeriodExcessRetQty, 4);
+        $crossAdjRev = round($crossPeriodExcessRetRev, 2);
+        $reconciledNetQty = round($globalTotalQuantity - $crossAdjQty, 4);
+        $reconciledNetRev = round($globalTotalRevenue - $crossAdjRev, 2);
 
         return $this->noStoreJson([
             'status' => 'success',
@@ -6623,6 +6955,10 @@ class ReportController extends Controller
                 'total_revenue' => $globalTotalRevenue,
                 'total_quantity' => $globalTotalQuantity,
                 'average_revenue' => $averageRevenue,
+                'cross_period_return_adjustment_qty' => $crossAdjQty,
+                'cross_period_return_adjustment_revenue' => $crossAdjRev,
+                'reconciled_net_quantity' => $reconciledNetQty,
+                'reconciled_net_revenue' => $reconciledNetRev,
             ],
             'pagination' => [
                 'current_page' => $page,
@@ -6880,15 +7216,8 @@ class ReportController extends Controller
         $grossMarginPct = $netSales > 0 ? round(($grossProfit / $netSales) * 100, 2) : 0.0;
 
         // 5. Operating Expenses & Category Breakdown (Single Pass for Global + Category Totals)
-        $expQuery = DB::table('expenses')
-            ->where(function ($q) {
-                $q->whereNull('payment_status')
-                  ->orWhereNotIn('payment_status', [
-                      'Pending', 'pending', 'PENDING',
-                      'Draft', 'draft', 'DRAFT',
-                      'Voided', 'voided', 'VOIDED',
-                  ]);
-            });
+        $expQuery = DB::table('expenses');
+        $this->applyActiveExpenseFilter($expQuery, 'payment_status', 'status');
         $this->applyWarehouseFilter($expQuery, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
         if (!empty($allowedOutlets)) {
             $expQuery->whereIn('warehouse_id', $allowedOutlets);
@@ -8391,6 +8720,14 @@ class ReportController extends Controller
                             $pName = (string)($item['product_name'] ?? $item['name'] ?? 'Returned Item');
                             $pCode = (string)($item['product_code'] ?? $item['code'] ?? 'SKU-001');
                             $qty = (float)($item['quantity'] ?? $item['qty'] ?? 1);
+                            $convRate = (float)($item['conversion_rate'] ?? 1.0);
+                            if ($convRate <= 0) {
+                                $convRate = 1.0;
+                            }
+                            $baseQty = (float)($item['base_quantity'] ?? 0);
+                            if ($baseQty <= 0) {
+                                $baseQty = $qty * $convRate;
+                            }
                             $subtotal = (float)($item['subtotal'] ?? $item['total'] ?? ($qty * (float)($item['unit_price'] ?? 0)));
                             $key = $pCode . '|' . $pName;
                             if (!isset($productMap[$key])) {
@@ -8398,10 +8735,14 @@ class ReportController extends Controller
                                     'product_name' => $pName,
                                     'product_code' => $pCode,
                                     'quantity' => 0.0,
+                                    'base_quantity' => 0.0,
+                                    'display_quantity' => 0.0,
                                     'total_amount' => 0.0,
                                 ];
                             }
-                            $productMap[$key]['quantity'] += $qty;
+                            $productMap[$key]['quantity'] += $baseQty;
+                            $productMap[$key]['base_quantity'] += $baseQty;
+                            $productMap[$key]['display_quantity'] += $qty;
                             $productMap[$key]['total_amount'] += $subtotal;
                         }
                     }
@@ -8448,10 +8789,13 @@ class ReportController extends Controller
 
             foreach ($productMap as $prod) {
                 $amt = round((float)$prod['total_amount'], 2);
+                $baseQtyVal = round((float)($prod['base_quantity'] ?? $prod['quantity']), 4);
                 $byProductList[] = [
                     'product_name' => $prod['product_name'],
                     'product_code' => $prod['product_code'],
-                    'quantity' => (float)$prod['quantity'],
+                    'quantity' => $baseQtyVal,
+                    'base_quantity' => $baseQtyVal,
+                    'display_quantity' => round((float)($prod['display_quantity'] ?? $baseQtyVal), 4),
                     'total_amount' => $amt,
                     'total' => $amt,
                     'percentage' => $totalReturnedAmt > 0 ? round(($amt / $totalReturnedAmt) * 100, 2) : 0.0,
@@ -8834,6 +9178,14 @@ class ReportController extends Controller
                             $pName = (string)($item['product_name'] ?? $item['name'] ?? 'Returned Item');
                             $pCode = (string)($item['product_code'] ?? $item['code'] ?? $item['sku'] ?? 'SKU-001');
                             $qty = (float)($item['quantity'] ?? $item['qty'] ?? 1);
+                            $convRate = (float)($item['conversion_rate'] ?? 1.0);
+                            if ($convRate <= 0) {
+                                $convRate = 1.0;
+                            }
+                            $baseQty = (float)($item['base_quantity'] ?? 0);
+                            if ($baseQty <= 0) {
+                                $baseQty = $qty * $convRate;
+                            }
                             $unitCost = (float)($item['unit_cost'] ?? $item['unit_price'] ?? $item['cost'] ?? 0);
                             $rawSub = isset($item['subtotal']) && (float)$item['subtotal'] > 0
                                 ? (float)$item['subtotal']
@@ -8846,10 +9198,14 @@ class ReportController extends Controller
                                     'product_name' => $pName,
                                     'product_code' => $pCode,
                                     'quantity' => 0.0,
+                                    'base_quantity' => 0.0,
+                                    'display_quantity' => 0.0,
                                     'total_amount' => 0.0,
                                 ];
                             }
-                            $productMap[$key]['quantity'] += $qty;
+                            $productMap[$key]['quantity'] += $baseQty;
+                            $productMap[$key]['base_quantity'] += $baseQty;
+                            $productMap[$key]['display_quantity'] += $qty;
                             $productMap[$key]['total_amount'] += $rawSub;
                         }
                     }
@@ -8908,10 +9264,13 @@ class ReportController extends Controller
 
             foreach ($productMap as $prod) {
                 $amt = round((float)$prod['total_amount'], 2);
+                $baseQtyVal = round((float)($prod['base_quantity'] ?? $prod['quantity']), 4);
                 $byProductList[] = [
                     'product_name' => $prod['product_name'],
                     'product_code' => $prod['product_code'],
-                    'quantity' => (float)$prod['quantity'],
+                    'quantity' => $baseQtyVal,
+                    'base_quantity' => $baseQtyVal,
+                    'display_quantity' => round((float)($prod['display_quantity'] ?? $baseQtyVal), 4),
                     'total_amount' => $canViewCost ? $amt : 0.0,
                     'total' => $canViewCost ? $amt : 0.0,
                     'cost_masked' => !$canViewCost,
@@ -9198,10 +9557,7 @@ class ReportController extends Controller
         $hasSrCostLayers = $accounting->schemaHasTable('sale_return_cost_layers') && DB::table('sale_return_cost_layers')->exists();
         $hasLateOfflineCol = $accounting->schemaHasColumn('sales', 'late_offline_reconciliation');
 
-        $cashCondSql = static function (string $col): string {
-            $lc = "LOWER(TRIM(COALESCE({$col}, '')))";
-            return "({$lc} LIKE '%cash%' AND {$lc} NOT LIKE '%non-cash%' AND {$lc} NOT LIKE '%non cash%' AND {$lc} NOT LIKE '%cashless%')";
-        };
+        $cashCondSql = fn (string $col): string => $this->sqlCashTenderCondition($col);
         $cardCondSql = static function (string $col): string {
             $lc = "LOWER(TRIM(COALESCE({$col}, '')))";
             return "({$lc} IN ('card', 'pos card', 'visa', 'mastercard', 'credit card', 'debit card') OR {$lc} LIKE '%card%')";
@@ -9262,28 +9618,52 @@ class ReportController extends Controller
                 $sliceSourceDefs[] = ['table' => 'cash_registers', 'dateCol' => 'opened_at', 'statuses' => null];
             }
             if ($hasSpTable) {
+                $isSqliteZ = DB::getDriverName() === 'sqlite';
+                $spEffDateExprSlice = $isSqliteZ
+                    ? "COALESCE(NULLIF(sale_payments.payment_date, ''), sales.date)"
+                    : 'COALESCE(sale_payments.payment_date, sales.date)';
                 $spKeys = DB::table('sale_payments')
                     ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
-                    ->where('sale_payments.amount', '>', 0.0001)
-                    ->whereNotNull('sale_payments.payment_date');
-                $this->applyActiveDocumentFilter($spKeys, 'sales.status');
-                $applyBucketFilters($spKeys, 'sale_payments.payment_date', 'sales.warehouse_name', 'sales.warehouse_id');
-                $keyQueries[] = $spKeys->selectRaw("SUBSTRING(sale_payments.payment_date, 1, 10) as d_date, COALESCE(sales.warehouse_id, 1) as w_id")
-                    ->groupBy(DB::raw("SUBSTRING(sale_payments.payment_date, 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"));
+                    ->where('sale_payments.amount', '>', 0.0001);
+                $this->applyActiveDocumentOrPreservedVoidFilter($spKeys, 'sales.status', 'sale_payments.preserved_on_void');
+                if (!empty($allowedOutlets)) {
+                    $spKeys->whereIn('sales.warehouse_id', $allowedOutlets);
+                }
+                $this->applyWarehouseFilter($spKeys, $warehouseFilter, $resolvedWarehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
+                if (!empty($effStartDate) || !empty($effEndDate)) {
+                    $spSliceStart = !empty($effStartDate) ? $accounting->normalizeFilterBoundaryDate((string)$effStartDate, false) : null;
+                    $spSliceEnd = !empty($effEndDate) ? $accounting->normalizeFilterBoundaryDate((string)$effEndDate, true) : null;
+                    $spKeys->where(function ($dq) use ($spSliceStart, $spSliceEnd, $isSqliteZ) {
+                        $dq->where(function ($nonNull) use ($spSliceStart, $spSliceEnd, $isSqliteZ) {
+                            $nonNull->whereNotNull('sale_payments.payment_date');
+                            if ($isSqliteZ) {
+                                $nonNull->where('sale_payments.payment_date', '!=', '');
+                            }
+                            if ($spSliceStart !== null) $nonNull->where('sale_payments.payment_date', '>=', $spSliceStart);
+                            if ($spSliceEnd !== null) $nonNull->where('sale_payments.payment_date', '<=', $spSliceEnd);
+                        })->orWhere(function ($isNull) use ($spSliceStart, $spSliceEnd, $isSqliteZ) {
+                            if ($isSqliteZ) {
+                                $isNull->where(function ($blank) {
+                                    $blank->whereNull('sale_payments.payment_date')
+                                          ->orWhere('sale_payments.payment_date', '');
+                                });
+                            } else {
+                                $isNull->whereNull('sale_payments.payment_date');
+                            }
+                            if ($spSliceStart !== null) $isNull->where('sales.date', '>=', $spSliceStart);
+                            if ($spSliceEnd !== null) $isNull->where('sales.date', '<=', $spSliceEnd);
+                        });
+                    });
+                }
+                $keyQueries[] = $spKeys->selectRaw("SUBSTRING({$spEffDateExprSlice}, 1, 10) as d_date, COALESCE(sales.warehouse_id, 1) as w_id")
+                    ->groupBy(DB::raw("SUBSTRING({$spEffDateExprSlice}, 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"));
             }
             if ($hasEpTable) {
                 $epKeys = DB::table('expense_payments')
                     ->join('expenses', 'expense_payments.expense_id', '=', 'expenses.id')
                     ->where('expense_payments.amount', '>', 0.0001)
-                    ->whereNotNull('expense_payments.payment_date')
-                    ->where(function ($q) {
-                        $q->whereNull('expenses.payment_status')
-                          ->orWhereNotIn('expenses.payment_status', [
-                              'Pending', 'pending', 'PENDING',
-                              'Draft', 'draft', 'DRAFT',
-                              'Voided', 'voided', 'VOIDED',
-                          ]);
-                    });
+                    ->whereNotNull('expense_payments.payment_date');
+                $this->applyActiveExpenseFilter($epKeys, 'expenses.payment_status', 'expenses.status');
                 $applyBucketFilters($epKeys, 'expense_payments.payment_date', 'expenses.warehouse_name', 'expenses.warehouse_id');
                 $keyQueries[] = $epKeys->selectRaw("SUBSTRING(expense_payments.payment_date, 1, 10) as d_date, COALESCE(expenses.warehouse_id, 1) as w_id")
                     ->groupBy(DB::raw("SUBSTRING(expense_payments.payment_date, 1, 10)"), DB::raw("COALESCE(expenses.warehouse_id, 1)"));
@@ -9304,14 +9684,7 @@ class ReportController extends Controller
                     $this->applyActiveDocumentFilter($eq, 'status');
                 }
                 if (!empty($src['activeExp'])) {
-                    $eq->where(function ($q) {
-                        $q->whereNull('payment_status')
-                          ->orWhereNotIn('payment_status', [
-                              'Pending', 'pending', 'PENDING',
-                              'Draft', 'draft', 'DRAFT',
-                              'Voided', 'voided', 'VOIDED',
-                          ]);
-                    });
+                    $this->applyActiveExpenseFilter($eq, 'payment_status', 'status');
                 }
                 $applyBucketFilters($eq, $src['dateCol'], 'warehouse_name', 'warehouse_id');
                 $sub = $eq->selectRaw("SUBSTRING({$src['dateCol']}, 1, 10) as d_date, COALESCE(warehouse_id, 1) as w_id")
@@ -9402,13 +9775,35 @@ class ReportController extends Controller
                     SUBSTRING(sales.date, 1, 10) as sale_date,
                     COALESCE(sales.warehouse_id, 1) as w_id,
                     COALESCE(SUM(
-                        COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity, 1) * COALESCE(NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0)
+                        COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1), 1)
+                        * COALESCE(NULLIF(sale_items.base_unit_cost, 0), NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0)
                     ), 0) as fb_cogs
                 ")
                 ->groupBy(DB::raw("SUBSTRING(sales.date, 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"))
                 ->get() as $mc) {
                 $bKey = $mc->sale_date . '_' . (int)$mc->w_id;
                 $cogsAgg[$bKey] = ($cogsAgg[$bKey] ?? 0.0) + (float)$mc->fb_cogs;
+            }
+        }
+
+        // Legacy header-only sales.total_cogs fallback (sales with total_cogs > 0 and no sale_items rows)
+        if ($accounting->schemaHasColumn('sales', 'total_cogs')) {
+            $hdrOnlyCogsQ = DB::table('sales')
+                ->where('sales.total_cogs', '>', 0.0001)
+                ->whereNotExists(function ($sub) {
+                    $sub->select(DB::raw(1))->from('sale_items')->whereColumn('sale_items.sale_id', 'sales.id');
+                });
+            $this->applyActiveDocumentFilter($hdrOnlyCogsQ, 'sales.status');
+            $applyBucketFilters($hdrOnlyCogsQ, 'sales.date', 'sales.warehouse_name', 'sales.warehouse_id');
+            foreach ($hdrOnlyCogsQ->selectRaw("
+                    SUBSTRING(sales.date, 1, 10) as sale_date,
+                    COALESCE(sales.warehouse_id, 1) as w_id,
+                    COALESCE(SUM(sales.total_cogs), 0) as hdr_cogs
+                ")
+                ->groupBy(DB::raw("SUBSTRING(sales.date, 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"))
+                ->get() as $hc) {
+                $bKey = $hc->sale_date . '_' . (int)$hc->w_id;
+                $cogsAgg[$bKey] = ($cogsAgg[$bKey] ?? 0.0) + (float)$hc->hdr_cogs;
             }
         }
 
@@ -9493,13 +9888,45 @@ class ReportController extends Controller
             $dayBuckets[$bKey] = $b;
         }
 
-        // Attribute actual payment collections strictly by sale_payments.payment_date in SQL
+        // Attribute actual payment collections strictly by COALESCE(sale_payments.payment_date, sales.date) in SQL
         if ($hasSpTable) {
+            $isSqliteSp = DB::getDriverName() === 'sqlite';
+            $spEffDateExpr = $isSqliteSp
+                ? "COALESCE(NULLIF(sale_payments.payment_date, ''), sales.date)"
+                : 'COALESCE(sale_payments.payment_date, sales.date)';
             $spQ = DB::table('sale_payments')
                 ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
                 ->where('sale_payments.amount', '>', 0.0001);
-            $this->applyActiveDocumentFilter($spQ, 'sales.status');
-            $applyBucketFilters($spQ, 'sale_payments.payment_date', 'sales.warehouse_name', 'sales.warehouse_id');
+            $this->applyActiveDocumentOrPreservedVoidFilter($spQ, 'sales.status', 'sale_payments.preserved_on_void');
+            if (!empty($allowedOutlets)) {
+                $spQ->whereIn('sales.warehouse_id', $allowedOutlets);
+            }
+            $this->applyWarehouseFilter($spQ, $warehouseFilter, $resolvedWarehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
+            if (!empty($effStartDate) || !empty($effEndDate)) {
+                $spStartDt = !empty($effStartDate) ? $accounting->normalizeFilterBoundaryDate((string)$effStartDate, false) : null;
+                $spEndDt = !empty($effEndDate) ? $accounting->normalizeFilterBoundaryDate((string)$effEndDate, true) : null;
+                $spQ->where(function ($dq) use ($spStartDt, $spEndDt, $isSqliteSp) {
+                    $dq->where(function ($nonNull) use ($spStartDt, $spEndDt, $isSqliteSp) {
+                        $nonNull->whereNotNull('sale_payments.payment_date');
+                        if ($isSqliteSp) {
+                            $nonNull->where('sale_payments.payment_date', '!=', '');
+                        }
+                        if ($spStartDt !== null) $nonNull->where('sale_payments.payment_date', '>=', $spStartDt);
+                        if ($spEndDt !== null) $nonNull->where('sale_payments.payment_date', '<=', $spEndDt);
+                    })->orWhere(function ($isNull) use ($spStartDt, $spEndDt, $isSqliteSp) {
+                        if ($isSqliteSp) {
+                            $isNull->where(function ($blank) {
+                                $blank->whereNull('sale_payments.payment_date')
+                                      ->orWhere('sale_payments.payment_date', '');
+                            });
+                        } else {
+                            $isNull->whereNull('sale_payments.payment_date');
+                        }
+                        if ($spStartDt !== null) $isNull->where('sales.date', '>=', $spStartDt);
+                        if ($spEndDt !== null) $isNull->where('sales.date', '<=', $spEndDt);
+                    });
+                });
+            }
             if ($hasLateOfflineCol) {
                 $spQ->where(function ($sub) {
                     $sub->whereNull('sales.late_offline_reconciliation')
@@ -9510,7 +9937,7 @@ class ReportController extends Controller
             $spCardExpr = $cardCondSql('sale_payments.payment_type');
             $spActiveExpr = $nonEmptyActiveTenderSql('sale_payments.payment_type');
             $spAggRows = $spQ->selectRaw("
-                SUBSTRING(COALESCE(sale_payments.payment_date, sales.date), 1, 10) as pay_date,
+                SUBSTRING({$spEffDateExpr}, 1, 10) as pay_date,
                 COALESCE(sales.warehouse_id, 1) as w_id,
                 MAX(COALESCE(sales.warehouse_name, 'Main Branch Outlet')) as w_name,
                 COALESCE(SUM(CASE WHEN {$spCashExpr} THEN sale_payments.amount ELSE 0 END), 0) as cash_amt,
@@ -9520,7 +9947,7 @@ class ReportController extends Controller
                 COALESCE(SUM(CASE WHEN NOT {$spCashExpr} AND NOT {$spCardExpr} AND {$spActiveExpr} THEN sale_payments.amount ELSE 0 END), 0) as dig_amt,
                 COALESCE(SUM(CASE WHEN NOT {$spCashExpr} AND NOT {$spCardExpr} AND {$spActiveExpr} THEN 1 ELSE 0 END), 0) as dig_cnt
             ")
-                ->groupBy(DB::raw("SUBSTRING(COALESCE(sale_payments.payment_date, sales.date), 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"))
+                ->groupBy(DB::raw("SUBSTRING({$spEffDateExpr}, 1, 10)"), DB::raw("COALESCE(sales.warehouse_id, 1)"))
                 ->get();
 
             foreach ($spAggRows as $sp) {
@@ -9735,17 +10162,58 @@ class ReportController extends Controller
             }
         }
 
+        // Capture prior-day sale_returns that disbursed cash refund legs inside [effStartDate, effEndDate]
+        if (!empty($effStartDate)) {
+            $priorStartDay = substr((string)$effStartDate, 0, 10);
+            $priorEndDay = !empty($effEndDate) ? substr((string)$effEndDate, 0, 10) : null;
+            $priorRetQ = DB::table('sale_returns')
+                ->where('sale_returns.date', '<', $priorStartDay)
+                ->where('sale_returns.paid_amount', '>', 0.0001)
+                ->whereNotNull('sale_returns.payments_payload')
+                ->where('sale_returns.payments_payload', '!=', '')
+                ->where('sale_returns.payments_payload', '!=', '[]');
+            $this->applyActiveDocumentFilter($priorRetQ, 'sale_returns.status');
+            if (!empty($allowedOutlets)) {
+                $priorRetQ->whereIn('sale_returns.warehouse_id', $allowedOutlets);
+            }
+            $this->applyWarehouseFilter($priorRetQ, $warehouseFilter, $resolvedWarehouseId, 'sale_returns.warehouse_name', 'sale_returns.warehouse_id');
+            foreach ($priorRetQ->select(['warehouse_id', 'warehouse_name', 'refund_tender', 'payment_type', 'payments_payload'])->cursor() as $prRow) {
+                $legs = json_decode((string)$prRow->payments_payload, true);
+                if (!is_array($legs) || empty($legs)) {
+                    continue;
+                }
+                $wId = (int)($prRow->warehouse_id ?? 1);
+                $wNameStr = (string)($prRow->warehouse_name ?? 'Main Branch Outlet');
+                foreach ($legs as $leg) {
+                    if (!is_array($leg) || empty($leg['payment_date'])) {
+                        continue;
+                    }
+                    $amt = (float)($leg['amount'] ?? 0);
+                    $ptRaw = (string)($leg['payment_type'] ?? ($prRow->refund_tender ?? ($prRow->payment_type ?? '')));
+                    if ($amt <= 0.0001 || !$accounting->isCashPaymentType($ptRaw)) {
+                        continue;
+                    }
+                    $legDay = substr((string)$leg['payment_date'], 0, 10);
+                    if ($legDay < $priorStartDay) continue;
+                    if ($priorEndDay !== null && $legDay > $priorEndDay) continue;
+                    $payKey = $legDay . '_' . $wId;
+                    if (!isset($dayBuckets[$payKey])) {
+                        $bucket = $initZBucket($legDay, $wId, $wNameStr);
+                        $bucket->u_role = 'Super Admin';
+                        $dayBuckets[$payKey] = $bucket;
+                    }
+                    if (!isset($returnsMap[$payKey])) {
+                        $returnsMap[$payKey] = (object)['total_returns' => 0.0, 'returns_tax' => 0.0, 'cash_refunds' => 0.0, 'returned_cogs' => 0.0];
+                    }
+                    $returnsMap[$payKey]->cash_refunds += $amt;
+                }
+            }
+        }
+
         // Expenses: pure SQL GROUP BY (total_expenses + cash_expenses via expense_payments & single-record fallback)
         $expensesMap = [];
-        $expAccrualQ = DB::table('expenses')
-            ->where(function ($q) {
-                $q->whereNull('payment_status')
-                  ->orWhereNotIn('payment_status', [
-                      'Pending', 'pending', 'PENDING',
-                      'Draft', 'draft', 'DRAFT',
-                      'Voided', 'voided', 'VOIDED',
-                  ]);
-            });
+        $expAccrualQ = DB::table('expenses');
+        $this->applyActiveExpenseFilter($expAccrualQ, 'payment_status', 'status');
         $applyBucketFilters($expAccrualQ, 'date', 'warehouse_name', 'warehouse_id');
         foreach ($expAccrualQ->selectRaw("
             SUBSTRING(expenses.date, 1, 10) as exp_date,
@@ -9777,15 +10245,8 @@ class ReportController extends Controller
                 $sub->select(DB::raw(1))->from('expense_payments')->whereColumn('expense_payments.expense_id', 'expenses.id');
             }))
             ->whereRaw("LOWER(TRIM(COALESCE(expenses.payment_status, ''))) != 'unpaid'")
-            ->where(function ($q) {
-                $q->whereNull('payment_status')
-                  ->orWhereNotIn('payment_status', [
-                      'Pending', 'pending', 'PENDING',
-                      'Draft', 'draft', 'DRAFT',
-                      'Voided', 'voided', 'VOIDED',
-                  ]);
-            })
             ->whereRaw($expPmCashExpr);
+        $this->applyActiveExpenseFilter($expFbCashQ, 'payment_status', 'status');
         $applyBucketFilters($expFbCashQ, 'date', 'warehouse_name', 'warehouse_id');
         foreach ($expFbCashQ->selectRaw("
             SUBSTRING(expenses.date, 1, 10) as exp_date,
@@ -9805,15 +10266,8 @@ class ReportController extends Controller
             $epCashQ = DB::table('expense_payments')
                 ->join('expenses', 'expense_payments.expense_id', '=', 'expenses.id')
                 ->where('expense_payments.amount', '>', 0)
-                ->where(function ($q) {
-                    $q->whereNull('expenses.payment_status')
-                      ->orWhereNotIn('expenses.payment_status', [
-                          'Pending', 'pending', 'PENDING',
-                          'Draft', 'draft', 'DRAFT',
-                          'Voided', 'voided', 'VOIDED',
-                      ]);
-                })
                 ->whereRaw($cashCondSql('expense_payments.payment_type'));
+            $this->applyActiveExpenseFilter($epCashQ, 'expenses.payment_status', 'expenses.status');
             if (!empty($allowedOutlets)) {
                 $epCashQ->whereIn('expenses.warehouse_id', $allowedOutlets);
             }
@@ -9932,19 +10386,20 @@ class ReportController extends Controller
             ? $accounting->summarizeRegisterPurchaseCashFlowBatch($allRegIds)
             : [];
 
-        // Single-pass purchase / purchase_return bucket discovery + unlinked cash aggregation (conditional split cursor)
-        $batchUnlinkedCashDocs = function (string $table, array $statuses, bool $exclOpening = false) use ($applyBucketFilters, $accounting, $cashCondSql, &$dayBuckets, $initZBucket): array {
+        // Single-pass purchase / purchase_return bucket discovery + unlinked cash aggregation (including payment_date attribution & prior-day payload settlements)
+        $batchUnlinkedCashDocs = function (string $table, array $statuses, bool $exclOpening = false) use ($applyBucketFilters, $accounting, $cashCondSql, &$dayBuckets, $initZBucket, $effStartDate, $effEndDate, $allowedOutlets, $warehouseFilter, $resolvedWarehouseId): array {
             if (!$accounting->schemaHasTable($table)) {
                 return [];
             }
             $totalsByKey = [];
             $hasSplitCol = $accounting->schemaHasColumn($table, 'has_register_split');
+            $hasPayloadExpr = "(payments_payload IS NOT NULL AND payments_payload != '' AND payments_payload != '[]')";
 
-            $unlinkedPlainCashCond = "paid_amount > 0 AND cash_register_id IS NULL AND {$cashCondSql("COALESCE(payment_type, '')")} AND LOWER(TRIM(COALESCE(payment_type, ''))) NOT LIKE '%split%'";
+            $unlinkedPlainCashCond = "paid_amount > 0 AND cash_register_id IS NULL AND NOT {$hasPayloadExpr} AND {$cashCondSql("COALESCE(payment_type, '')")} AND LOWER(TRIM(COALESCE(payment_type, ''))) NOT LIKE '%split%'";
             if ($hasSplitCol) {
                 $unlinkedPlainCashCond .= " AND (has_register_split IS NULL OR has_register_split = 0)";
             }
-            $splitOrBlankCond = "paid_amount > 0 AND (LOWER(TRIM(COALESCE(payment_type, ''))) LIKE '%split%' OR payment_type IS NULL OR payment_type = ''" . ($hasSplitCol ? " OR has_register_split = 1" : "") . ")";
+            $splitOrBlankCond = "paid_amount > 0 AND ({$hasPayloadExpr} OR LOWER(TRIM(COALESCE(payment_type, ''))) LIKE '%split%' OR payment_type IS NULL OR payment_type = ''" . ($hasSplitCol ? " OR has_register_split = 1" : "") . ")";
 
             $aggQ = DB::table($table)
                 ->whereNotNull('date')
@@ -9980,34 +10435,16 @@ class ReportController extends Controller
                 }
             }
 
-            if ($splitDocCnt <= 0) {
-                return $totalsByKey;
-            }
+            $startDayBound = !empty($effStartDate) ? substr((string)$effStartDate, 0, 10) : null;
+            $endDayBound = !empty($effEndDate) ? substr((string)$effEndDate, 0, 10) : null;
 
-            // Targeted PHP parsing ONLY when Split Payment or has_register_split rows exist
-            $docsQ = DB::table($table)
-                ->whereNotNull('date')
-                ->whereIn('status', $statuses)
-                ->where('paid_amount', '>', 0)
-                ->where(function ($q) use ($hasSplitCol) {
-                    $q->whereRaw("LOWER(TRIM(COALESCE(payment_type, ''))) LIKE '%split%'")
-                      ->orWhereNull('payment_type')
-                      ->orWhere('payment_type', '');
-                    if ($hasSplitCol) {
-                        $q->orWhere('has_register_split', true);
-                    }
-                });
-            if ($exclOpening) {
-                $this->excludeOpeningStockPurchases($docsQ, 'payment_type');
-            }
-            $applyBucketFilters($docsQ, 'date', 'warehouse_name', 'warehouse_id');
-            $docs = $docsQ->select(['id', 'date', 'warehouse_id', 'cash_register_id', 'payment_type', 'paid_amount', 'payments_payload'])->cursor();
-            foreach ($docs as $doc) {
-                $k = substr((string)$doc->date, 0, 10) . '_' . (int)($doc->warehouse_id ?? 1);
+            $processPayloadDoc = static function ($doc, bool $priorOnly) use ($accounting, &$totalsByKey, &$dayBuckets, $initZBucket, $startDayBound, $endDayBound): void {
+                $docDay = substr((string)$doc->date, 0, 10);
+                $wId = (int)($doc->warehouse_id ?? 1);
+                $wNameStr = (string)($doc->warehouse_name ?? 'Main Branch Outlet');
                 $headerReg = !empty($doc->cash_register_id) ? (int)$doc->cash_register_id : null;
                 $rawPayload = $doc->payments_payload ?? null;
                 $lines = is_array($rawPayload) ? $rawPayload : (!empty($rawPayload) ? json_decode((string)$rawPayload, true) : null);
-                $docTotal = 0.0;
                 if (is_array($lines) && !empty($lines)) {
                     foreach ($lines as $p) {
                         if (!is_array($p)) {
@@ -10021,19 +10458,65 @@ class ReportController extends Controller
                         }
                         $pTypeRaw = (string)($p['payment_type'] ?? ($doc->payment_type ?? ''));
                         $pType = strtolower(trim($pTypeRaw));
-                        if ($pType === '' || $accounting->isCashPaymentType($pTypeRaw)) {
-                            $docTotal += max(0.0, (float)($p['amount'] ?? 0));
+                        if ($pType !== '' && !$accounting->isCashPaymentType($pTypeRaw)) {
+                            continue;
                         }
+                        $legAmt = max(0.0, (float)($p['amount'] ?? 0));
+                        if ($legAmt <= 0.0001) {
+                            continue;
+                        }
+                        $legDay = !empty($p['payment_date']) ? substr((string)$p['payment_date'], 0, 10) : $docDay;
+                        if ($startDayBound !== null && $legDay < $startDayBound) continue;
+                        if ($endDayBound !== null && $legDay > $endDayBound) continue;
+                        $legKey = $legDay . '_' . $wId;
+                        if (!isset($dayBuckets[$legKey])) {
+                            $bucket = $initZBucket($legDay, $wId, $wNameStr);
+                            $bucket->u_role = 'Super Admin';
+                            $dayBuckets[$legKey] = $bucket;
+                        }
+                        $totalsByKey[$legKey] = round(($totalsByKey[$legKey] ?? 0.0) + $legAmt, 2);
                     }
-                } elseif ($headerReg === null) {
+                } elseif (!$priorOnly && $headerReg === null) {
                     $pTypeRaw = (string)($doc->payment_type ?: 'cash');
                     $pType = strtolower(trim($pTypeRaw));
                     if ($accounting->isCashPaymentType($pTypeRaw) || str_contains($pType, 'split')) {
-                        $docTotal += (float)$doc->paid_amount;
+                        $docKey = $docDay . '_' . $wId;
+                        $totalsByKey[$docKey] = round(($totalsByKey[$docKey] ?? 0.0) + (float)$doc->paid_amount, 2);
                     }
                 }
-                if ($docTotal > 0.0001) {
-                    $totalsByKey[$k] = round(($totalsByKey[$k] ?? 0.0) + $docTotal, 2);
+            };
+
+            if ($splitDocCnt > 0) {
+                $docsQ = DB::table($table)
+                    ->whereNotNull('date')
+                    ->whereIn('status', $statuses)
+                    ->where('paid_amount', '>', 0)
+                    ->whereRaw($splitOrBlankCond);
+                if ($exclOpening) {
+                    $this->excludeOpeningStockPurchases($docsQ, 'payment_type');
+                }
+                $applyBucketFilters($docsQ, 'date', 'warehouse_name', 'warehouse_id');
+                foreach ($docsQ->select(['id', 'date', 'warehouse_id', 'warehouse_name', 'cash_register_id', 'payment_type', 'paid_amount', 'payments_payload'])->cursor() as $doc) {
+                    $processPayloadDoc($doc, false);
+                }
+            }
+
+            if ($startDayBound !== null) {
+                $priorDocsQ = DB::table($table)
+                    ->whereNotNull('date')
+                    ->where('date', '<', $startDayBound)
+                    ->whereIn('status', $statuses)
+                    ->where('paid_amount', '>', 0)
+                    ->whereRaw($hasPayloadExpr);
+                if ($exclOpening) {
+                    $this->excludeOpeningStockPurchases($priorDocsQ, 'payment_type');
+                }
+                if (!empty($allowedOutlets)) {
+                    $priorDocsQ->whereIn('warehouse_id', $allowedOutlets);
+                }
+                $this->applyWarehouseFilter($priorDocsQ, $warehouseFilter, $resolvedWarehouseId, 'warehouse_name', 'warehouse_id');
+                foreach ($priorDocsQ->select(['id', 'date', 'warehouse_id', 'warehouse_name', 'cash_register_id', 'payment_type', 'paid_amount', 'payments_payload'])->cursor() as $doc) {
+                    $processPayloadDoc($doc, true);
                 }
             }
             return $totalsByKey;
@@ -10041,6 +10524,118 @@ class ReportController extends Controller
 
         $unlinkedPoByKey = $batchUnlinkedCashDocs('purchases', ['Received', 'Completed'], true);
         $unlinkedPrByKey = $batchUnlinkedCashDocs('purchase_returns', ['Completed', 'Received'], false);
+
+        // Pre-fetch register-linked cash flows for closed shifts ONCE so closed-day Z-Report drawer rows never contradict expected_cash
+        $closedRegIds = [];
+        foreach ($regSessionsByKey as $rList) {
+            foreach ($rList as $rRow) {
+                if (strtolower((string)($rRow->status ?? '')) === 'closed' && $rRow->expected_cash !== null) {
+                    $closedRegIds[] = (int)$rRow->id;
+                }
+            }
+        }
+        $closedRegCashSales = [];
+        $closedRegCashRefunds = [];
+        $closedRegCashExpenses = [];
+        if (!empty($closedRegIds)) {
+            $closedRegIdSet = array_flip($closedRegIds);
+            if ($hasSpTable && $accounting->schemaHasColumn('sale_payments', 'cash_register_id')) {
+                foreach (array_chunk($closedRegIds, 400) as $idChunk) {
+                    $csQ = DB::table('sale_payments')
+                        ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
+                        ->whereIn('sale_payments.cash_register_id', $idChunk)
+                        ->where('sale_payments.amount', '>', 0.0001)
+                        ->whereRaw($cashCondSql('sale_payments.payment_type'));
+                    $this->applyActiveDocumentOrPreservedVoidFilter($csQ, 'sales.status', 'sale_payments.preserved_on_void');
+                    foreach ($csQ->selectRaw('sale_payments.cash_register_id, COALESCE(SUM(sale_payments.amount), 0) as amt')
+                        ->groupBy('sale_payments.cash_register_id')
+                        ->pluck('amt', 'cash_register_id') as $rid => $amt) {
+                        $closedRegCashSales[(int)$rid] = ($closedRegCashSales[(int)$rid] ?? 0.0) + (float)$amt;
+                    }
+                }
+            }
+            if ($accounting->schemaHasColumn('sales', 'cash_register_id')) {
+                foreach (array_chunk($closedRegIds, 400) as $idChunk) {
+                    $legacyCsQ = DB::table('sales')
+                        ->whereIn('cash_register_id', $idChunk)
+                        ->where('paid_amount', '>', 0.0001)
+                        ->whereRaw($cashCondSql("COALESCE(payment_type, 'cash')"))
+                        ->when($hasSpTable, fn($q) => $q->whereNotExists(function ($sub) {
+                            $sub->select(DB::raw(1))->from('sale_payments')->whereColumn('sale_payments.sale_id', 'sales.id');
+                        }));
+                    $this->applyActiveDocumentFilter($legacyCsQ, 'status');
+                    foreach ($legacyCsQ->selectRaw('cash_register_id, COALESCE(SUM(paid_amount), 0) as amt')
+                        ->groupBy('cash_register_id')
+                        ->pluck('amt', 'cash_register_id') as $rid => $amt) {
+                        $closedRegCashSales[(int)$rid] = ($closedRegCashSales[(int)$rid] ?? 0.0) + (float)$amt;
+                    }
+                }
+            }
+            if ($accounting->schemaHasTable('sale_returns') && $accounting->schemaHasColumn('sale_returns', 'cash_register_id')) {
+                $crSrQ = DB::table('sale_returns')
+                    ->where('paid_amount', '>', 0.0001)
+                    ->where(function ($q) use ($closedRegIds) {
+                        $q->whereIn('cash_register_id', $closedRegIds)
+                          ->orWhere(function ($sp) {
+                              $sp->whereNotNull('payments_payload')->where('payments_payload', 'like', '%cash_register_id%');
+                          });
+                    });
+                $this->applyActiveDocumentFilter($crSrQ, 'status');
+                foreach ($crSrQ->select(['cash_register_id', 'paid_amount', 'refund_tender', 'payment_type', 'payments_payload'])->cursor() as $srRow) {
+                    $hdrRid = !empty($srRow->cash_register_id) ? (int)$srRow->cash_register_id : null;
+                    $legs = !empty($srRow->payments_payload) ? json_decode((string)$srRow->payments_payload, true) : null;
+                    if (is_array($legs) && !empty($legs)) {
+                        foreach ($legs as $leg) {
+                            if (!is_array($leg)) continue;
+                            $lAmt = max(0.0, (float)($leg['amount'] ?? 0));
+                            $ptRaw = (string)($leg['payment_type'] ?? ($srRow->refund_tender ?: ($srRow->payment_type ?: 'cash')));
+                            if ($lAmt <= 0.0001 || !$accounting->isCashPaymentType($ptRaw)) continue;
+                            $legRid = !empty($leg['cash_register_id']) ? (int)$leg['cash_register_id'] : $hdrRid;
+                            if ($legRid !== null && isset($closedRegIdSet[$legRid])) {
+                                $closedRegCashRefunds[$legRid] = ($closedRegCashRefunds[$legRid] ?? 0.0) + $lAmt;
+                            }
+                        }
+                    } elseif ($hdrRid !== null && isset($closedRegIdSet[$hdrRid])) {
+                        $ptRaw = (string)($srRow->refund_tender ?: ($srRow->payment_type ?: 'cash'));
+                        if ($accounting->isCashPaymentType($ptRaw)) {
+                            $closedRegCashRefunds[$hdrRid] = ($closedRegCashRefunds[$hdrRid] ?? 0.0) + (float)$srRow->paid_amount;
+                        }
+                    }
+                }
+            }
+            if ($hasEpTable && $accounting->schemaHasColumn('expense_payments', 'cash_register_id')) {
+                foreach (array_chunk($closedRegIds, 400) as $idChunk) {
+                    $ceQ = DB::table('expense_payments')
+                        ->join('expenses', 'expense_payments.expense_id', '=', 'expenses.id')
+                        ->whereIn('expense_payments.cash_register_id', $idChunk)
+                        ->where('expense_payments.amount', '>', 0.0001)
+                        ->whereRaw($cashCondSql('expense_payments.payment_type'));
+                    $this->applyActiveExpenseFilter($ceQ, 'expenses.payment_status', 'expenses.status');
+                    foreach ($ceQ->selectRaw('expense_payments.cash_register_id, COALESCE(SUM(expense_payments.amount), 0) as amt')
+                        ->groupBy('expense_payments.cash_register_id')
+                        ->pluck('amt', 'cash_register_id') as $rid => $amt) {
+                        $closedRegCashExpenses[(int)$rid] = ($closedRegCashExpenses[(int)$rid] ?? 0.0) + (float)$amt;
+                    }
+                }
+            }
+            if ($accounting->schemaHasTable('expenses') && $accounting->schemaHasColumn('expenses', 'cash_register_id')) {
+                foreach (array_chunk($closedRegIds, 400) as $idChunk) {
+                    $legCeQ = DB::table('expenses')
+                        ->whereIn('cash_register_id', $idChunk)
+                        ->where('paid_amount', '>', 0.0001)
+                        ->whereRaw($cashCondSql("COALESCE(payment_method, 'cash')"))
+                        ->when($hasEpTable, fn($q) => $q->whereNotExists(function ($sub) {
+                            $sub->select(DB::raw(1))->from('expense_payments')->whereColumn('expense_payments.expense_id', 'expenses.id');
+                        }));
+                    $this->applyActiveExpenseFilter($legCeQ, 'payment_status', 'status');
+                    foreach ($legCeQ->selectRaw('cash_register_id, COALESCE(SUM(paid_amount), 0) as amt')
+                        ->groupBy('cash_register_id')
+                        ->pluck('amt', 'cash_register_id') as $rid => $amt) {
+                        $closedRegCashExpenses[(int)$rid] = ($closedRegCashExpenses[(int)$rid] ?? 0.0) + (float)$amt;
+                    }
+                }
+            }
+        }
 
         if ($allowedPageBucketSet !== null) {
             foreach (array_keys($dayBuckets) as $bk) {
@@ -10091,28 +10686,43 @@ class ReportController extends Controller
             $regSessions = collect($regSessionsByKey[$key] ?? []);
             $regIds = $regSessions->pluck('id')->map(fn($v) => (int)$v)->filter(fn($v) => $v > 0)->all();
             $openingCash = round((float)$regSessions->sum('opening_cash'), 2);
-            $cashSales = (float)$s->cash_sales;
+            $branchCashSales = (float)$s->cash_sales;
+            $cashSales = $branchCashSales;
             $cardSales = (float)$s->card_sales;
             $digitalSales = (float)$s->digital_sales;
-            $cashRefunds = $ret ? (float)$ret->cash_refunds : 0.0;
-            $cashPayouts = $exp ? (float)($exp->cash_expenses ?? 0.0) : 0.0;
+            $branchCashRefunds = $ret ? (float)$ret->cash_refunds : 0.0;
+            $branchCashPayouts = $exp ? (float)($exp->cash_expenses ?? 0.0) : 0.0;
+            $cashPayouts = $branchCashPayouts;
             $floatsIn = 0.0;
             $cashDrops = 0.0;
             $voidRefunds = 0.0;
-            $cashPurchasesPaid = 0.0;
-            $cashPurchaseRefunds = 0.0;
+            $linkedCashPurchasesPaid = 0.0;
+            $linkedCashPurchaseRefunds = 0.0;
+            $linkedCashSales = 0.0;
+            $linkedCashRefunds = 0.0;
+            $linkedCashPayouts = 0.0;
 
             foreach ($regIds as $rid) {
                 $floatsIn += (float)($regTxByReg[$rid]['float_in'] ?? 0.0);
                 $cashDrops += (float)($regTxByReg[$rid]['drop'] ?? 0.0);
                 $voidRefunds += (float)($regTxByReg[$rid]['void_refund'] ?? 0.0);
-                $cashPurchasesPaid += (float)($regPurchaseCashMap[$rid]['cash_purchases_paid'] ?? 0.0);
-                $cashPurchaseRefunds += (float)($regPurchaseCashMap[$rid]['cash_purchase_refunds'] ?? 0.0);
+                $linkedCashPurchasesPaid += (float)($regPurchaseCashMap[$rid]['cash_purchases_paid'] ?? 0.0);
+                $linkedCashPurchaseRefunds += (float)($regPurchaseCashMap[$rid]['cash_purchase_refunds'] ?? 0.0);
+                $linkedCashSales += (float)($closedRegCashSales[$rid] ?? 0.0);
+                $linkedCashRefunds += (float)($closedRegCashRefunds[$rid] ?? 0.0);
+                $linkedCashPayouts += (float)($closedRegCashExpenses[$rid] ?? 0.0);
             }
-            $cashRefunds = round($cashRefunds + $voidRefunds, 2);
+            $branchCashRefunds = round($branchCashRefunds + $voidRefunds, 2);
+            $linkedCashRefunds = round($linkedCashRefunds + $voidRefunds, 2);
+            $cashRefunds = $branchCashRefunds;
 
-            $cashPurchasesPaid = round($cashPurchasesPaid + (float)($unlinkedPoByKey[$key] ?? 0.0), 2);
-            $cashPurchaseRefunds = round($cashPurchaseRefunds + (float)($unlinkedPrByKey[$key] ?? 0.0), 2);
+            $unlinkedCashPurchasesPaid = round((float)($unlinkedPoByKey[$key] ?? 0.0), 2);
+            $unlinkedCashPurchaseRefunds = round((float)($unlinkedPrByKey[$key] ?? 0.0), 2);
+            $cashPurchasesPaid = round($linkedCashPurchasesPaid + $unlinkedCashPurchasesPaid, 2);
+            $cashPurchaseRefunds = round($linkedCashPurchaseRefunds + $unlinkedCashPurchaseRefunds, 2);
+            $unlinkedCashPayouts = 0.0;
+            $backOfficeCashNet = 0.0;
+            $hasRegisterSession = $regSessions->isNotEmpty();
 
             $allClosed = $regSessions->isNotEmpty() && $regSessions->every(function ($r) {
                 return strtolower((string)($r->status ?? '')) === 'closed' && $r->expected_cash !== null;
@@ -10122,12 +10732,32 @@ class ReportController extends Controller
                 $closingCash = round((float)$regSessions->sum(function ($r) {
                     return $r->closing_cash !== null ? (float)$r->closing_cash : (float)$r->expected_cash;
                 }), 2);
-            } else {
+                $linkedFormula = round($openingCash + $linkedCashSales + $floatsIn + $linkedCashPurchaseRefunds - $cashDrops - $linkedCashRefunds - $linkedCashPayouts - $linkedCashPurchasesPaid, 2);
+                $branchFormula = round($openingCash + $branchCashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $branchCashRefunds - $branchCashPayouts - $cashPurchasesPaid, 2);
+                $unlinkedCashPayouts = round(max(0.0, $branchCashPayouts - $linkedCashPayouts), 2);
+                $backOfficeCashNet = round($unlinkedCashPurchaseRefunds - $unlinkedCashPayouts - $unlinkedCashPurchasesPaid, 2);
+                // Keep Z-Report drawer columns 100% arithmetically consistent with frozen closed-shift expected_cash
+                if (abs($linkedFormula - $expectedCash) <= 0.05 && abs($branchFormula - $expectedCash) > 0.05) {
+                    $cashSales = round($linkedCashSales, 2);
+                    $cashRefunds = round($linkedCashRefunds, 2);
+                    $cashPayouts = round($linkedCashPayouts, 2);
+                    $cashPurchasesPaid = round($linkedCashPurchasesPaid, 2);
+                    $cashPurchaseRefunds = round($linkedCashPurchaseRefunds, 2);
+                }
+            } elseif ($regSessions->isNotEmpty()) {
                 $expectedCash = round($openingCash + $cashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $cashRefunds - $cashPayouts - $cashPurchasesPaid, 2);
                 $closedVariance = (float)$regSessions
                     ->filter(fn($r) => strtolower((string)($r->status ?? '')) === 'closed' && $r->closing_cash !== null && $r->expected_cash !== null)
                     ->sum(fn($r) => (float)$r->closing_cash - (float)$r->expected_cash);
                 $closingCash = round($expectedCash + $closedVariance, 2);
+            } else {
+                // No POS register shift was opened on this day: legacy POS drawer balance reflects
+                // cash sales net of cash refunds only, while unlinked back-office expenses/purchases
+                // are tracked separately in back_office_cash_net instead of producing huge negative drawer balances.
+                $unlinkedCashPayouts = round($branchCashPayouts, 2);
+                $backOfficeCashNet = round($cashPurchaseRefunds - $branchCashPayouts - $cashPurchasesPaid, 2);
+                $expectedCash = round($branchCashSales - $branchCashRefunds, 2);
+                $closingCash = $expectedCash;
             }
             $actualCash = $closingCash;
             $discrepancy = ($allClosed && $regSessions->every(fn($r) => $r->cash_difference !== null))
@@ -10226,6 +10856,11 @@ class ReportController extends Controller
                 'cash_drops' => round($cashDrops, 2),
                 'cash_purchases_paid' => round($cashPurchasesPaid, 2),
                 'cash_purchase_refunds' => round($cashPurchaseRefunds, 2),
+                'has_register_session' => $hasRegisterSession,
+                'unlinked_cash_payouts' => round($unlinkedCashPayouts, 2),
+                'unlinked_cash_purchases_paid' => round($unlinkedCashPurchasesPaid, 2),
+                'unlinked_cash_purchase_refunds' => round($unlinkedCashPurchaseRefunds, 2),
+                'back_office_cash_net' => round($backOfficeCashNet, 2),
                 'expected_cash' => round($expectedCash, 2),
                 'closing_cash' => round($closingCash, 2),
                 'actual_cash' => round($actualCash, 2),
@@ -10250,6 +10885,9 @@ class ReportController extends Controller
                         'opening_cash',
                         'cash_purchases_paid',
                         'cash_purchase_refunds',
+                        'unlinked_cash_purchases_paid',
+                        'unlinked_cash_purchase_refunds',
+                        'back_office_cash_net',
                         'expected_cash',
                         'closing_cash',
                         'actual_cash',
@@ -10592,7 +11230,7 @@ class ReportController extends Controller
                             ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
                             ->whereIn('sale_payments.cash_register_id', $idChunk)
                             ->where(function ($q) {
-                                $this->applyActiveDocumentFilter($q, 'sales.status');
+                                $this->applyActiveDocumentOrPreservedVoidFilter($q, 'sales.status', 'sale_payments.preserved_on_void');
                             })
                             ->when($hasLateOfflineColReg, fn ($q) => $q->where(function ($sub) {
                                 $sub->whereNull('sales.late_offline_reconciliation')->orWhere('sales.late_offline_reconciliation', false);
@@ -10625,22 +11263,19 @@ class ReportController extends Controller
             $allShiftExpIds = [];
             $hasExpensesTable = $accounting->schemaHasTable('expenses');
             $hasExpRegCol = $hasExpensesTable && $accounting->schemaHasColumn('expenses', 'cash_register_id');
+            $hasExpUserCol = $hasExpensesTable && $accounting->schemaHasColumn('expenses', 'user_id');
             if ($hasExpensesTable && !empty($realRegIds)) {
                 $seenExpIds = [];
                 $expCols = ['id', 'warehouse_name', 'amount', 'paid_amount', 'due_amount', 'payment_status', 'payment_method', 'created_at'];
+                if ($hasExpUserCol) {
+                    $expCols[] = 'user_id';
+                }
                 if ($hasExpRegCol) {
                     $expCols[] = 'cash_register_id';
                     foreach (array_chunk($realRegIds, 400) as $idChunk) {
                         $eq = DB::table('expenses')
-                            ->whereIn('cash_register_id', $idChunk)
-                            ->where(function ($q) {
-                                $q->whereNull('payment_status')
-                                  ->orWhereNotIn('payment_status', [
-                                      'Pending', 'pending', 'PENDING',
-                                      'Draft', 'draft', 'DRAFT',
-                                      'Voided', 'voided', 'VOIDED',
-                                  ]);
-                            });
+                            ->whereIn('cash_register_id', $idChunk);
+                        $this->applyActiveExpenseFilter($eq, 'payment_status', 'status');
                         foreach ($eq->get($expCols) as $ex) {
                             $eid = (int)$ex->id;
                             if (isset($seenExpIds[$eid])) continue;
@@ -10653,16 +11288,9 @@ class ReportController extends Controller
                 if (!empty($regWhNameList) && $minOpenedAt !== null && $maxClosedAt !== null) {
                     $expCols[] = 'warehouse_id';
                     $eq = DB::table('expenses')
-                        ->where(function ($q) {
-                            $q->whereNull('payment_status')
-                              ->orWhereNotIn('payment_status', [
-                                  'Pending', 'pending', 'PENDING',
-                                  'Draft', 'draft', 'DRAFT',
-                                  'Voided', 'voided', 'VOIDED',
-                              ]);
-                        })
                         ->whereIn('warehouse_name', $regWhNameList)
                         ->whereBetween('created_at', [$minOpenedAt, $maxClosedAt]);
+                    $this->applyActiveExpenseFilter($eq, 'payment_status', 'status');
                     if ($hasExpRegCol) {
                         $eq->whereNull('cash_register_id');
                     }
@@ -10678,6 +11306,9 @@ class ReportController extends Controller
                             if ($r->warehouse_id && isset($ex->warehouse_id) && $ex->warehouse_id) {
                                 if ((int)$ex->warehouse_id !== (int)$r->warehouse_id) continue;
                             } elseif ((string)$ex->warehouse_name !== (string)$r->warehouse_name) {
+                                continue;
+                            }
+                            if (!empty($r->user_id) && !empty($ex->user_id) && (int)$ex->user_id !== (int)$r->user_id) {
                                 continue;
                             }
                             $eCreated = (string)($ex->created_at ?? '');
@@ -10697,17 +11328,11 @@ class ReportController extends Controller
                 $seenEpIds = [];
                 if (!empty($realRegIds) && $accounting->schemaHasColumn('expense_payments', 'cash_register_id')) {
                     foreach (array_chunk($realRegIds, 400) as $idChunk) {
-                        $crossEps = DB::table('expense_payments')
+                        $crossEpsQ = DB::table('expense_payments')
                             ->join('expenses', 'expense_payments.expense_id', '=', 'expenses.id')
-                            ->whereIn('expense_payments.cash_register_id', $idChunk)
-                            ->where(function ($q) {
-                                $q->whereNull('expenses.payment_status')
-                                  ->orWhereNotIn('expenses.payment_status', [
-                                      'Pending', 'pending', 'PENDING',
-                                      'Draft', 'draft', 'DRAFT',
-                                      'Voided', 'voided', 'VOIDED',
-                                  ]);
-                            })
+                            ->whereIn('expense_payments.cash_register_id', $idChunk);
+                        $this->applyActiveExpenseFilter($crossEpsQ, 'expenses.payment_status', 'expenses.status');
+                        $crossEps = $crossEpsQ
                             ->select(['expense_payments.id', 'expense_payments.expense_id', 'expense_payments.cash_register_id', 'expense_payments.amount', 'expense_payments.payment_type'])
                             ->get();
                         foreach ($crossEps as $ep) {
@@ -10736,10 +11361,14 @@ class ReportController extends Controller
             $hasSaleReturnsTable = $accounting->schemaHasTable('sale_returns');
             $hasSrRegCol = $hasSaleReturnsTable && $accounting->schemaHasColumn('sale_returns', 'cash_register_id');
             $hasSrSplitCol = $hasSaleReturnsTable && $accounting->schemaHasColumn('sale_returns', 'has_register_split');
+            $hasSrUserCol = $hasSaleReturnsTable && $accounting->schemaHasColumn('sale_returns', 'user_id');
             if ($hasSaleReturnsTable && !empty($realRegIds)) {
                 $seenSrIds = [];
                 $realRegIdSet = array_flip($realRegIds);
                 $srCols = ['id', 'warehouse_name', 'grand_total', 'paid_amount', 'refund_tender', 'payment_type', 'payments_payload', 'created_at'];
+                if ($hasSrUserCol) {
+                    $srCols[] = 'user_id';
+                }
                 if ($hasSrRegCol) {
                     $srCols[] = 'cash_register_id';
                     foreach (array_chunk($realRegIds, 400) as $idChunk) {
@@ -10792,6 +11421,9 @@ class ReportController extends Controller
                             if ($r->warehouse_id && isset($ret->warehouse_id) && $ret->warehouse_id) {
                                 if ((int)$ret->warehouse_id !== (int)$r->warehouse_id) continue;
                             } elseif ((string)$ret->warehouse_name !== (string)$r->warehouse_name) {
+                                continue;
+                            }
+                            if (!empty($r->user_id) && !empty($ret->user_id) && (int)$ret->user_id !== (int)$r->user_id) {
                                 continue;
                             }
                             $rCreated = (string)($ret->created_at ?? '');
@@ -12780,10 +13412,12 @@ class ReportController extends Controller
                 return round(max(0.0, $fallbackPaid), 2);
             }
             $sum = 0.0;
+            $allLegsSum = 0.0;
             foreach ($decoded as $leg) {
                 if (!is_array($leg)) continue;
                 $amt = (float)($leg['amount'] ?? 0);
                 if ($amt <= 0) continue;
+                $allLegsSum += $amt;
                 $rawDate = trim((string)($leg['payment_date'] ?? $docDate));
                 if ($rawDate === '') {
                     $sum += $amt;
@@ -12792,6 +13426,10 @@ class ReportController extends Controller
                 } else {
                     if ($accounting->normalizeTransactionDate($rawDate, $docDate) <= $asOfEnd) $sum += $amt;
                 }
+            }
+            $unlinkedLegacyGap = round(max(0.0, $fallbackPaid - $allLegsSum), 2);
+            if ($unlinkedLegacyGap > 0.005) {
+                $sum += $unlinkedLegacyGap;
             }
             return round($sum, 2);
         };
@@ -13272,12 +13910,14 @@ class ReportController extends Controller
             $includePurchases = false;
             $includeExpenses = false;
             $includeSaleReturns = false;
+            $includeFloatIn = false;
             $includeDrops = false;
             $includeVoidRefunds = false;
         } elseif ($actLow === 'operating outflow' || $actLow === 'outflow') {
             $includeSales = false;
             $includePurchaseReturns = false;
             $includeFloatIn = false;
+            $includeDrops = false;
         } elseif ($actLow === 'sales' || $actLow === 'sale') {
             $includePurchases = false;
             $includeExpenses = false;
@@ -13464,7 +14104,7 @@ class ReportController extends Controller
             $q = DB::table('sale_payments')
                 ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
                 ->where('sale_payments.amount', '>', 0);
-            $this->applyActiveDocumentFilter($q, 'sales.status');
+            $this->applyActiveDocumentOrPreservedVoidFilter($q, 'sales.status', 'sale_payments.preserved_on_void');
             $applyCashSettlementFilter($q, 'sale_payments.payment_type');
             if ($warehouse !== 'All' && !empty($warehouse)) {
                 if (is_numeric($warehouse) && $warehouseId !== null) {
@@ -14090,6 +14730,74 @@ class ReportController extends Controller
             $this->excludeOpeningStockPurchases($purchBaseQ, 'payment_type');
             $applyWh($purchBaseQ, 'warehouse_name', 'warehouse_id');
             $scanPayloadDocs($purchBaseQ, 'purchase', false, null, true, $includePurchases);
+
+            // 3a. Audited Supplier Opening Balance Settlements (Operating Supplier Outflows)
+            if ($accounting->schemaHasTable('supplier_opening_payments')) {
+                $buildSopQ = function (bool $isPrior) use ($applyCashSettlementFilter, $applyWh, $applyPaymentSql, $applyUserSql, $applySearchSql, $priorStartDateTime, $startDt, $endDt) {
+                    $q = DB::table('supplier_opening_payments as sop')
+                        ->leftJoin('suppliers as s', 'sop.supplier_id', '=', 's.id')
+                        ->where('sop.amount', '>', 0.0001);
+                    $applyCashSettlementFilter($q, 'sop.payment_type');
+                    $applyWh($q, 'sop.warehouse_name', 'sop.warehouse_id');
+                    $applyPaymentSql($q, 'sop.payment_type');
+                    if ($isPrior) {
+                        $q->where('sop.payment_date', '<', $priorStartDateTime);
+                    } else {
+                        if ($startDt !== null) $q->where('sop.payment_date', '>=', $startDt);
+                        if ($endDt !== null) $q->where('sop.payment_date', '<=', $endDt);
+                        $applyUserSql($q, ['sop.user_name', 'sop.created_by', 'sop.user_role']);
+                        $applySearchSql($q, ['sop.reference_no', 's.name', 'sop.warehouse_name', 'sop.payment_type', 'sop.user_name', 'sop.created_by', 'sop.notes']);
+                    }
+                    return $q;
+                };
+
+                if (!$fastPageOnly && $priorStartDateTime !== null) {
+                    $openingBalance -= (float)$buildSopQ(true)->sum('sop.amount');
+                }
+
+                if ($includePurchases) {
+                    $sopPeriodQ = $buildSopQ(false);
+                    if (!$fastPageOnly) {
+                        if (!$skipSummary) {
+                            foreach ((clone $sopPeriodQ)
+                                ->selectRaw("SUBSTRING(sop.payment_date, 1, 10) as day_date, SUM(sop.amount) as amt, COUNT(*) as cnt")
+                                ->groupBy(DB::raw("SUBSTRING(sop.payment_date, 1, 10)"))
+                                ->get() as $sopRow) {
+                                $amt = (float)$sopRow->amt;
+                                $cnt = (int)$sopRow->cnt;
+                                $purchCashPaid += $amt;
+                                $precomputedSqlCount += $cnt;
+                                $dKey = (string)$sopRow->day_date;
+                                $dailyPurchArr[$dKey] = ($dailyPurchArr[$dKey] ?? 0.0) + $amt;
+                            }
+                        } else {
+                            $purchCashPaid += (float)(clone $sopPeriodQ)->sum('sop.amount');
+                        }
+                    }
+
+                    $sqlBranches[] = [
+                        'q' => (clone $sopPeriodQ)->select([
+                            'sop.id',
+                            'sop.reference_no',
+                            'sop.payment_date as date',
+                            DB::raw("'purchase' as type"),
+                            DB::raw("'Operating Outflow (Supplier Opening AP)' as type_label"),
+                            DB::raw("'Operating' as activity"),
+                            DB::raw("COALESCE(s.name, 'General Supplier') as party_name"),
+                            DB::raw("COALESCE(sop.warehouse_name, 'Main Branch Outlet') as warehouse_name"),
+                            DB::raw("COALESCE(sop.payment_type, 'Cash') as payment_method"),
+                            DB::raw('0 as amount_in'),
+                            'sop.amount as amount_out',
+                            DB::raw("COALESCE(sop.user_name, sop.created_by, 'Super Admin') as created_by"),
+                            DB::raw("COALESCE(sop.user_role, 'Super Admin') as user_role"),
+                            DB::raw("'Paid' as status"),
+                            DB::raw("COALESCE(sop.notes, 'Supplier opening AP settlement') as notes"),
+                        ]),
+                        'dateCol' => 'sop.payment_date',
+                        'idCol' => 'sop.id',
+                    ];
+                }
+            }
         }
 
         if ($includePurchaseReturns || (!$fastPageOnly && $priorStartDateTime !== null)) {
@@ -16506,7 +17214,7 @@ class ReportController extends Controller
         $orderDiscSql = $hasPointsDiscountCol
             ? '(COALESCE(sales.discount, 0) + COALESCE(sales.points_discount, 0))'
             : 'COALESCE(sales.discount, 0)';
-        $netLineRevExpr = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * (COALESCE(sale_items.subtotal, 0) / sales.subtotal) ELSE 0 END))";
+        $netLineRevExpr = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
 
         // Keep sales aggregation strictly 2-table (sale_items + sales) so MariaDB uses idx_si_pm_cover;
         // category & search filters are applied against resolved product metadata & fallback names below.
@@ -17556,17 +18264,26 @@ class ReportController extends Controller
             });
         }
 
-        $saleCashCond = "(LOWER(TRIM(COALESCE(sales.payment_type, ''))) LIKE '%cash%' AND LOWER(TRIM(COALESCE(sales.payment_type, ''))) NOT LIKE '%non%cash%' AND LOWER(TRIM(COALESCE(sales.payment_type, ''))) NOT LIKE '%cashless%')";
+        $saleCashCond = $this->sqlCashTenderCondition('sales.payment_type');
         $noPayRowsSql = "NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = sales.id)";
-        $normNameWh = function (?string $userName, ?string $createdBy, ?string $warehouseName): array {
-            $u = trim((string)($userName ?? ''));
-            $c = trim((string)($createdBy ?? ''));
+        $normNameWh = static function (?string $userName, ?string $createdBy, ?string $warehouseName): array {
+            $stripRole = static function (?string $raw): string {
+                $t = trim((string)($raw ?? ''));
+                if ($t === '') {
+                    return '';
+                }
+                $clean = trim((string)(preg_replace('/\s*\([^)]*\)\s*$/', '', $t) ?: $t));
+                return $clean !== '' ? $clean : $t;
+            };
+            $u = $stripRole($userName);
+            $c = $stripRole($createdBy);
             $w = trim((string)($warehouseName ?? ''));
             return [
                 $u !== '' ? $u : ($c !== '' ? $c : 'Unknown Staff'),
                 $w !== '' ? $w : 'Main Branch Outlet',
             ];
         };
+        $normKey = static fn (string $cName, string $wName): string => strtolower($cName) . '|' . strtolower($wName);
 
         $siDiscSub = DB::table('sale_items')
             ->where('discount', '>', 0)
@@ -17592,7 +18309,7 @@ class ReportController extends Controller
         ->groupBy('sales.user_name', 'sales.created_by', 'sales.warehouse_name')
         ->get() as $r) {
             [$cName, $wName] = $normNameWh($r->user_name, $r->created_by, $r->warehouse_name);
-            $cKey = $cName . '|' . $wName;
+            $cKey = $normKey($cName, $wName);
             if ($cashiers->has($cKey)) {
                 $existing = $cashiers->get($cKey);
                 if (($existing->role === 'Cashier' || empty($existing->role)) && !empty($r->role)) {
@@ -17617,7 +18334,7 @@ class ReportController extends Controller
         // SARGable multi-tender split from sale_payments attributed to the COLLECTING cashier (sp.user_name / sp.created_by fallback to sales)
         $payFromDt = !empty($startDate) ? $accounting->normalizeFilterBoundaryDate((string)$startDate, false) : null;
         $payToDt = !empty($endDate) ? $accounting->normalizeFilterBoundaryDate((string)$endDate, true) : null;
-        $payLegCashCond = "(LOWER(TRIM(COALESCE(sp.payment_type, ''))) LIKE '%cash%' AND LOWER(TRIM(COALESCE(sp.payment_type, ''))) NOT LIKE '%non%cash%' AND LOWER(TRIM(COALESCE(sp.payment_type, ''))) NOT LIKE '%cashless%')";
+        $payLegCashCond = $this->sqlCashTenderCondition('sp.payment_type');
         $hasSpUserName = $accounting->schemaHasColumn('sale_payments', 'user_name');
         $hasSpCreatedBy = $accounting->schemaHasColumn('sale_payments', 'created_by');
         $spCollectorNameExpr = $hasSpUserName && $hasSpCreatedBy
@@ -17636,7 +18353,7 @@ class ReportController extends Controller
         if ($payToDt !== null) {
             $spQuery->where('sp.payment_date', '<=', $payToDt);
         }
-        $this->applyActiveDocumentFilter($spQuery, 'sales.status');
+        $this->applyActiveDocumentOrPreservedVoidFilter($spQuery, 'sales.status', 'sp.preserved_on_void');
         if (!empty($allowedOutlets)) {
             $spQuery->whereIn('sales.warehouse_id', $allowedOutlets);
         }
@@ -17686,7 +18403,7 @@ class ReportController extends Controller
                 $sr->sale_created_by ?? null,
                 $sr->warehouse_name
             );
-            $nk = $cName . '|' . $wName;
+            $nk = $normKey($cName, $wName);
             if ($tenderMap->has($nk)) {
                 $existing = $tenderMap->get($nk);
                 $existing->cash_collected = (float)$existing->cash_collected + (float)$sr->cash_collected;
@@ -17703,7 +18420,7 @@ class ReportController extends Controller
                 ->join('sales', 'sales.id', '=', 'sp.sale_id')
                 ->whereNull('sp.payment_date');
             $this->applyReportDateRange($nullSpQ, $startDate, $endDate, 'sales.date');
-            $this->applyActiveDocumentFilter($nullSpQ, 'sales.status');
+            $this->applyActiveDocumentOrPreservedVoidFilter($nullSpQ, 'sales.status', 'sp.preserved_on_void');
             if (!empty($allowedOutlets)) {
                 $nullSpQ->whereIn('sales.warehouse_id', $allowedOutlets);
             }
@@ -17732,7 +18449,7 @@ class ReportController extends Controller
                     $nr->sale_created_by ?? null,
                     $nr->warehouse_name
                 );
-                $nk = $cName . '|' . $wName;
+                $nk = $normKey($cName, $wName);
                 if ($tenderMap->has($nk)) {
                     $existing = $tenderMap->get($nk);
                     $existing->cash_collected = (float)$existing->cash_collected + (float)$nr->cash_collected;
@@ -17770,12 +18487,21 @@ class ReportController extends Controller
             if ($regFromDt !== null && $regToDt !== null) {
                 $regDateFilteredQ->where(function ($q) use ($regFromDt, $regToDt) {
                     $q->whereBetween('opened_at', [$regFromDt, $regToDt])
-                      ->orWhereBetween('closed_at', [$regFromDt, $regToDt]);
+                      ->orWhereBetween('closed_at', [$regFromDt, $regToDt])
+                      ->orWhere(function ($openQ) use ($regToDt) {
+                          $openQ->whereRaw("LOWER(status) IN ('open', 'opened')")
+                                ->where('opened_at', '<=', $regToDt);
+                      })
+                      ->orWhere(function ($spanQ) use ($regFromDt, $regToDt) {
+                          $spanQ->where('opened_at', '<', $regFromDt)
+                                ->where('closed_at', '>', $regToDt);
+                      });
                 });
             } elseif ($regFromDt !== null) {
                 $regDateFilteredQ->where(function ($q) use ($regFromDt) {
                     $q->where('opened_at', '>=', $regFromDt)
-                      ->orWhere('closed_at', '>=', $regFromDt);
+                      ->orWhere('closed_at', '>=', $regFromDt)
+                      ->orWhereRaw("LOWER(status) IN ('open', 'opened')");
                 });
             } elseif ($regToDt !== null) {
                 $regDateFilteredQ->where(function ($q) use ($regToDt) {
@@ -17802,7 +18528,7 @@ class ReportController extends Controller
                 ->groupBy('user_name', 'warehouse_name')
                 ->get() as $rr) {
                 [$rUser, $rWh] = $normNameWh($rr->user_name, null, $rr->warehouse_name);
-                $rk = $rUser . '|' . $rWh;
+                $rk = $normKey($rUser, $rWh);
                 if (!empty($rr->latest_closed_at)) {
                     $prevClosed = $latestClosedAtByKey[$rk] ?? '';
                     if ($prevClosed === '' || (string)$rr->latest_closed_at > $prevClosed) {
@@ -17831,11 +18557,10 @@ class ReportController extends Controller
 
             foreach ((clone $regBaseQ)->whereRaw('LOWER(status) IN (?, ?)', ['open', 'opened'])->select(['id', 'user_name', 'warehouse_name', 'opened_at'])->get() as $or) {
                 $rid = (int)$or->id;
-                $uName = trim((string)($or->user_name ?? '')) ?: 'Unknown Staff';
-                $wName = trim((string)($or->warehouse_name ?? '')) ?: 'Main Branch Outlet';
-                $oKey = $uName . '|' . $wName;
+                [$uName, $wName] = $normNameWh($or->user_name, null, $or->warehouse_name);
+                $oKey = $normKey($uName, $wName);
                 $openRegIdsByKey[$oKey][] = $rid;
-                $openRegMeta[$rid] = ['key' => $oKey, 'opened_at' => (string)($or->opened_at ?? '')];
+                $openRegMeta[$rid] = ['key' => $oKey, 'name' => $uName, 'opened_at' => (string)($or->opened_at ?? '')];
                 $allOpenRegIds[] = $rid;
             }
         }
@@ -17846,13 +18571,29 @@ class ReportController extends Controller
         $openCashRefundsByKey = [];
         $openCashRefundsByReg = [];
         if ($accounting->schemaHasTable('sale_returns')) {
-            $retAuditQ = DB::table('sale_returns');
-            $this->applyReportDateRange($retAuditQ, $startDate, $endDate, 'date');
-            $this->applyActiveDocumentFilter($retAuditQ, 'status');
+            $ensureRetBucket = static function (array &$map, string $key, string $cName, string $whLabel): void {
+                if (!isset($map[$key])) {
+                    $map[$key] = [
+                        'cashier_name' => $cName,
+                        'warehouse_name' => $whLabel,
+                        'total' => 0.0,
+                        'open_credit' => 0.0,
+                        'refunded' => 0.0,
+                        'cash_refunded' => 0.0,
+                        'non_cash_refunded' => 0.0,
+                    ];
+                }
+            };
+
+            $retBaseAuditQ = DB::table('sale_returns');
+            $this->applyActiveDocumentFilter($retBaseAuditQ, 'status');
             if (!empty($allowedOutlets)) {
-                $retAuditQ->whereIn('warehouse_id', $allowedOutlets);
+                $retBaseAuditQ->whereIn('warehouse_id', $allowedOutlets);
             }
-            $applyWhScope($retAuditQ);
+            $applyWhScope($retBaseAuditQ);
+
+            $retAuditQ = (clone $retBaseAuditQ);
+            $this->applyReportDateRange($retAuditQ, $startDate, $endDate, 'date');
             if (!empty($search)) {
                 $retAuditQ->where(function ($q) use ($search) {
                     $q->where('created_by', 'like', "%{$search}%")
@@ -17863,7 +18604,7 @@ class ReportController extends Controller
 
             $hasAnySplitRet = false;
             $retEffTenderSql = "LOWER(TRIM(COALESCE(NULLIF(TRIM(refund_tender), ''), NULLIF(TRIM(payment_type), ''), 'cash')))";
-            $retCashCond = "({$retEffTenderSql} LIKE '%cash%' AND {$retEffTenderSql} NOT LIKE '%non%cash%' AND {$retEffTenderSql} NOT LIKE '%cashless%')";
+            $retCashCond = $this->sqlCashTenderCondition("COALESCE(NULLIF(TRIM(refund_tender), ''), NULLIF(TRIM(payment_type), ''), 'cash')");
             // Exclude Store Credit / Credit Note / AR credit offsets from bank/digital non-cash refunds!
             $retNonCashSettlementCond = "({$retEffTenderSql} IN ('credit note', 'store credit', 'credit', 'unpaid', 'points', 'loyalty points', 'opening stock', 'none', 'n/a', 'void', 'voided', 'credit settled', 'ar credit', 'ap credit'))";
             foreach ((clone $retAuditQ)
@@ -17879,18 +18620,8 @@ class ReportController extends Controller
                     MAX(CASE WHEN payments_payload IS NOT NULL AND payments_payload != '' THEN 1 ELSE 0 END) as has_split
                 ")->groupBy('user_name', 'created_by', 'warehouse_name')->get() as $srAgg) {
                 [$primaryName, $whLabel] = $normNameWh($srAgg->user_name, $srAgg->created_by, $srAgg->warehouse_name);
-                $rKey = $primaryName . '|' . $whLabel;
-                if (!isset($retByCashier[$rKey])) {
-                    $retByCashier[$rKey] = [
-                        'cashier_name' => $primaryName,
-                        'warehouse_name' => $whLabel,
-                        'total' => 0.0,
-                        'open_credit' => 0.0,
-                        'refunded' => 0.0,
-                        'cash_refunded' => 0.0,
-                        'non_cash_refunded' => 0.0,
-                    ];
-                }
+                $rKey = $normKey($primaryName, $whLabel);
+                $ensureRetBucket($retByCashier, $rKey, $primaryName, $whLabel);
                 $retByCashier[$rKey]['total'] += (float)$srAgg->ret_total;
                 $retByCashier[$rKey]['open_credit'] += (float)($srAgg->ret_open_credit ?? 0.0);
                 $retByCashier[$rKey]['refunded'] += (float)$srAgg->ret_refunded;
@@ -17901,17 +18632,18 @@ class ReportController extends Controller
                 }
             }
 
-            // Single combined cursor for split payments_payload rows and open-shift cash refund attribution
+            // Single combined cursor for split payments_payload rows (attributed by leg payment_date & leg cashier) and open-shift cash refund attribution
             $needOpenAttribution = !empty($allOpenRegIds);
+            $retHasRegCol = $needOpenAttribution && $accounting->schemaHasColumn('sale_returns', 'cash_register_id');
+            $extraRetCols = ['user_name', 'created_by', 'warehouse_name', 'grand_total', 'paid_amount', 'due_amount', 'refund_tender', 'payment_type', 'payments_payload', 'date', 'created_at'];
+            if ($retHasRegCol) {
+                $extraRetCols[] = 'cash_register_id';
+            }
+
             if ($hasAnySplitRet || $needOpenAttribution) {
                 $openCashierNames = $needOpenAttribution
-                    ? array_values(array_unique(array_map(fn($m) => explode('|', $m['key'])[0], $openRegMeta)))
+                    ? array_values(array_unique(array_map(fn($m) => $m['name'], $openRegMeta)))
                     : [];
-                $retHasRegCol = $needOpenAttribution && $accounting->schemaHasColumn('sale_returns', 'cash_register_id');
-                $extraRetCols = ['user_name', 'created_by', 'warehouse_name', 'grand_total', 'paid_amount', 'due_amount', 'refund_tender', 'payment_type', 'payments_payload', 'date', 'created_at'];
-                if ($retHasRegCol) {
-                    $extraRetCols[] = 'cash_register_id';
-                }
 
                 $combinedRetQ = (clone $retAuditQ)->where(function ($outer) use ($hasAnySplitRet, $needOpenAttribution, $openCashierNames) {
                     $hasAny = false;
@@ -17926,7 +18658,12 @@ class ReportController extends Controller
                         $outer->$method(function ($oq) use ($openCashierNames) {
                             $oq->where('paid_amount', '>', 0)
                                ->when(!empty($openCashierNames) && !in_array('Unknown Staff', $openCashierNames, true), function ($q) use ($openCashierNames) {
-                                   $q->where(fn($w) => $w->whereIn('user_name', $openCashierNames)->orWhereIn('created_by', $openCashierNames));
+                                   $q->where(function ($w) use ($openCashierNames) {
+                                       foreach ($openCashierNames as $ocName) {
+                                           $w->orWhere('user_name', 'like', $ocName . '%')
+                                             ->orWhere('created_by', 'like', $ocName . '%');
+                                       }
+                                   });
                                });
                         });
                     }
@@ -17934,66 +18671,85 @@ class ReportController extends Controller
 
                 foreach ($combinedRetQ->select($extraRetCols)->cursor() as $sr) {
                     [$primaryName, $whLabel] = $normNameWh($sr->user_name, $sr->created_by, $sr->warehouse_name);
-                    $uN = trim((string)($sr->user_name ?? ''));
-                    $cN = trim((string)($sr->created_by ?? ''));
-                    $rKey = $primaryName . '|' . $whLabel;
+                    $rKey = $normKey($primaryName, $whLabel);
                     $isSplitRow = !empty($sr->payments_payload) && trim((string)$sr->payments_payload) !== '';
 
-                    $cashPart = 0.0;
-                    $nonCashPart = 0.0;
+                    $cashPartForOpen = 0.0;
                     $legs = $isSplitRow ? json_decode((string)$sr->payments_payload, true) : null;
+                    if ($isSplitRow) {
+                        $ensureRetBucket($retByCashier, $rKey, $primaryName, $whLabel);
+                        $retByCashier[$rKey]['total'] += (float)$sr->grand_total;
+                        $retByCashier[$rKey]['open_credit'] += (float)($sr->due_amount ?? 0.0);
+                    }
+
                     if (is_array($legs) && !empty($legs)) {
                         foreach ($legs as $leg) {
+                            if (!is_array($leg)) continue;
                             $lAmt = max(0.0, (float)($leg['amount'] ?? 0));
                             if ($lAmt <= 0.0001) continue;
                             $ptRaw = (string)($leg['payment_type'] ?? ($sr->refund_tender ?: ($sr->payment_type ?: 'cash')));
                             if ($accounting->isNonCashSettlementType($ptRaw)) {
                                 continue;
                             }
-                            if ($accounting->isCashPaymentType($ptRaw)) {
-                                $cashPart += $lAmt;
+                            $isCashLeg = $accounting->isCashPaymentType($ptRaw);
+                            if ($isCashLeg) {
+                                $cashPartForOpen += $lAmt;
+                            }
+                            if (!$isSplitRow) {
+                                continue;
+                            }
+                            $legDateRaw = trim((string)($leg['payment_date'] ?? ''));
+                            $legDt = $legDateRaw !== ''
+                                ? $accounting->normalizeTransactionDate($legDateRaw, (string)$sr->date)
+                                : $accounting->normalizeTransactionDate((string)$sr->date, (string)$sr->date);
+                            if ($payFromDt !== null && $legDt !== '' && $legDt < $payFromDt) {
+                                continue;
+                            }
+                            if ($payToDt !== null && $legDt !== '' && $legDt > $payToDt) {
+                                continue;
+                            }
+                            $legUserRaw = trim((string)($leg['user_name'] ?? ($leg['created_by'] ?? '')));
+                            [$legCashier, $legWh] = $normNameWh(
+                                $legUserRaw !== '' ? $legUserRaw : $sr->user_name,
+                                $legUserRaw !== '' ? $legUserRaw : $sr->created_by,
+                                $sr->warehouse_name
+                            );
+                            $legKey = $normKey($legCashier, $legWh);
+                            $ensureRetBucket($retByCashier, $legKey, $legCashier, $legWh);
+                            $retByCashier[$legKey]['refunded'] += $lAmt;
+                            if ($isCashLeg) {
+                                $retByCashier[$legKey]['cash_refunded'] += $lAmt;
                             } else {
-                                $nonCashPart += $lAmt;
+                                $retByCashier[$legKey]['non_cash_refunded'] += $lAmt;
                             }
                         }
                     } elseif ((float)$sr->paid_amount > 0) {
                         $tenderRaw = (string)($sr->refund_tender ?: ($sr->payment_type ?: 'cash'));
                         if (!$accounting->isNonCashSettlementType($tenderRaw)) {
-                            if ($accounting->isCashPaymentType($tenderRaw)) {
-                                $cashPart = (float)$sr->paid_amount;
-                            } else {
-                                $nonCashPart = (float)$sr->paid_amount;
+                            $paidAmtSr = (float)$sr->paid_amount;
+                            $isCashSr = $accounting->isCashPaymentType($tenderRaw);
+                            if ($isCashSr) {
+                                $cashPartForOpen = $paidAmtSr;
+                            }
+                            if ($isSplitRow) {
+                                $retByCashier[$rKey]['refunded'] += $paidAmtSr;
+                                if ($isCashSr) {
+                                    $retByCashier[$rKey]['cash_refunded'] += $paidAmtSr;
+                                } else {
+                                    $retByCashier[$rKey]['non_cash_refunded'] += $paidAmtSr;
+                                }
                             }
                         }
                     }
 
-                    if ($isSplitRow) {
-                        if (!isset($retByCashier[$rKey])) {
-                            $retByCashier[$rKey] = [
-                                'cashier_name' => $primaryName,
-                                'warehouse_name' => $whLabel,
-                                'total' => 0.0,
-                                'open_credit' => 0.0,
-                                'refunded' => 0.0,
-                                'cash_refunded' => 0.0,
-                                'non_cash_refunded' => 0.0,
-                            ];
-                        }
-                        $retByCashier[$rKey]['total'] += (float)$sr->grand_total;
-                        $retByCashier[$rKey]['open_credit'] += (float)($sr->due_amount ?? 0.0);
-                        $retByCashier[$rKey]['refunded'] += ($cashPart + $nonCashPart);
-                        $retByCashier[$rKey]['cash_refunded'] += $cashPart;
-                        $retByCashier[$rKey]['non_cash_refunded'] += $nonCashPart;
-                    }
-
-                    if (!$needOpenAttribution || $cashPart <= 0.0001) {
+                    if (!$needOpenAttribution || $cashPartForOpen <= 0.0001) {
                         continue;
                     }
 
                     if ($retHasRegCol && !empty($sr->cash_register_id)) {
                         $rrid = (int)$sr->cash_register_id;
                         if (isset($openRegMeta[$rrid])) {
-                            $openCashRefundsByReg[$rrid] = ($openCashRefundsByReg[$rrid] ?? 0.0) + $cashPart;
+                            $openCashRefundsByReg[$rrid] = ($openCashRefundsByReg[$rrid] ?? 0.0) + $cashPartForOpen;
                         }
                         continue;
                     }
@@ -18003,10 +18759,56 @@ class ReportController extends Controller
                     if ($closedCutoff !== '' && $retTs !== '' && $retTs <= $closedCutoff) {
                         continue;
                     }
-                    $openCashRefundsByKey[$rKey] = ($openCashRefundsByKey[$rKey] ?? 0.0) + $cashPart;
-                    if ($uN !== '' && $cN !== '' && $uN !== $cN) {
-                        $altK = $cN . '|' . $whLabel;
-                        $openCashRefundsByKey[$altK] = ($openCashRefundsByKey[$altK] ?? 0.0) + $cashPart;
+                    $openCashRefundsByKey[$rKey] = ($openCashRefundsByKey[$rKey] ?? 0.0) + $cashPartForOpen;
+                }
+            }
+
+            // Capture prior-period sale_returns that disbursed refund legs inside [$payFromDt, $payToDt]
+            if ($payFromDt !== null) {
+                $priorRetAuditQ = (clone $retBaseAuditQ)
+                    ->where('date', '<', $payFromDt)
+                    ->where('paid_amount', '>', 0.0001)
+                    ->whereNotNull('payments_payload')
+                    ->where('payments_payload', '!=', '')
+                    ->where('payments_payload', '!=', '[]');
+                foreach ($priorRetAuditQ->select(['user_name', 'created_by', 'warehouse_name', 'refund_tender', 'payment_type', 'payments_payload', 'date'])->cursor() as $psr) {
+                    $legs = json_decode((string)$psr->payments_payload, true);
+                    if (!is_array($legs) || empty($legs)) {
+                        continue;
+                    }
+                    foreach ($legs as $leg) {
+                        if (!is_array($leg) || empty($leg['payment_date'])) {
+                            continue;
+                        }
+                        $lAmt = max(0.0, (float)($leg['amount'] ?? 0));
+                        if ($lAmt <= 0.0001) continue;
+                        $ptRaw = (string)($leg['payment_type'] ?? ($psr->refund_tender ?: ($psr->payment_type ?: 'cash')));
+                        if ($accounting->isNonCashSettlementType($ptRaw)) {
+                            continue;
+                        }
+                        $legDt = $accounting->normalizeTransactionDate((string)$leg['payment_date'], (string)$psr->date);
+                        if ($legDt === '' || $legDt < $payFromDt) continue;
+                        if ($payToDt !== null && $legDt > $payToDt) continue;
+                        $legUserRaw = trim((string)($leg['user_name'] ?? ($leg['created_by'] ?? '')));
+                        [$legCashier, $legWh] = $normNameWh(
+                            $legUserRaw !== '' ? $legUserRaw : $psr->user_name,
+                            $legUserRaw !== '' ? $legUserRaw : $psr->created_by,
+                            $psr->warehouse_name
+                        );
+                        if (!empty($search)) {
+                            $sq = strtolower($search);
+                            if (!str_contains(strtolower($legCashier), $sq) && !str_contains(strtolower($legWh), $sq)) {
+                                continue;
+                            }
+                        }
+                        $legKey = $normKey($legCashier, $legWh);
+                        $ensureRetBucket($retByCashier, $legKey, $legCashier, $legWh);
+                        $retByCashier[$legKey]['refunded'] += $lAmt;
+                        if ($accounting->isCashPaymentType($ptRaw)) {
+                            $retByCashier[$legKey]['cash_refunded'] += $lAmt;
+                        } else {
+                            $retByCashier[$legKey]['non_cash_refunded'] += $lAmt;
+                        }
                     }
                 }
             }
@@ -18948,8 +19750,6 @@ class ReportController extends Controller
                     'grand_total'    => $grandTotal,
                 ];
             });
-        } elseif ($knownTotal !== null) {
-            $totalSales = $knownTotal;
         }
 
         $applyTaxablePurchaseScope = function ($q) use ($hasAnyPurchLineTax, $purchLineIds) {
@@ -19043,8 +19843,6 @@ class ReportController extends Controller
                     'grand_total'    => $grandTotal,
                 ];
             });
-        } elseif ($knownTotal !== null) {
-            $totalPurchases = $knownTotal;
         }
 
         $salesLastPage = max(1, (int)ceil($totalSales / max(1, $perPage)));

@@ -27,7 +27,9 @@ use Carbon\Carbon;
 class FifoInventoryService
 {
     /**
-     * Record a new inventory batch into the FIFO ledger
+     * Record a new inventory batch into the FIFO ledger.
+     * When $overdraftAbsorbedQty > 0 (e.g. stock arrived to cover prior offline negative stock),
+     * initial_quantity records the full receipt while remaining_quantity reflects only the net physical on-hand units.
      */
     public function recordBatch(
         int $warehouseId,
@@ -40,13 +42,21 @@ class FifoInventoryService
         ?string $receivedDate = null,
         ?int $purchaseItemId = null,
         ?int $createdBy = null,
-        ?string $notes = null
+        ?string $notes = null,
+        float $overdraftAbsorbedQty = 0.0
     ): InventoryBatch {
         $baseQuantity = round(max(0.0, $baseQuantity), 4);
         $baseUnitCost = round(max(0.0, $baseUnitCost), 8);
+        $absorbed = round(min($baseQuantity, max(0.0, $overdraftAbsorbedQty)), 4);
+        $remainingQuantity = round(max(0.0, $baseQuantity - $absorbed), 4);
         $rxDate = $receivedDate ? Carbon::parse($receivedDate) : now();
 
         $batchNumber = 'LOT-' . $rxDate->format('Ymd') . '-' . $productId . ($variantId ? "-V{$variantId}" : '') . '-' . rand(100, 999);
+        $finalNotes = $notes;
+        if ($absorbed > 0.0001) {
+            $suffix = sprintf('[Overdraft offset: %.4f units settled prior negative stock]', $absorbed);
+            $finalNotes = $finalNotes ? ($finalNotes . ' ' . $suffix) : $suffix;
+        }
 
         return InventoryBatch::create([
             'warehouse_id' => $warehouseId,
@@ -59,10 +69,10 @@ class FifoInventoryService
             'received_date' => $rxDate,
             'unit_cost' => $baseUnitCost,
             'initial_quantity' => $baseQuantity,
-            'remaining_quantity' => $baseQuantity,
-            'status' => $baseQuantity > 0 ? 'active' : 'exhausted',
+            'remaining_quantity' => $remainingQuantity,
+            'status' => $remainingQuantity > 0.0001 ? 'active' : 'exhausted',
             'created_by' => $createdBy ?? auth()->id(),
-            'notes' => $notes,
+            'notes' => $finalNotes,
         ]);
     }
 
@@ -1224,10 +1234,11 @@ class FifoInventoryService
                 $saleAvgUnitCost = round($sumSaleItemCogs / $sumSaleItemBase, 4);
             }
 
-            // Determine already-returned base quantity from active sibling SaleReturns on this Sale
+            // Determine already-returned base quantity from active sibling SaleReturns AND earlier lines of THIS same SaleReturn
+            // (SaleReturnController::update reverses prior layers for $saleReturn before re-applying, so any layers currently in DB
+            // for $saleReturn->id belong strictly to earlier lines of the same multi-line return and MUST be accounted for.)
             $priorRestoredQuery = DB::table('sale_return_cost_layers')
                 ->join('sale_returns', 'sale_return_cost_layers.sale_return_id', '=', 'sale_returns.id')
-                ->where('sale_returns.id', '!=', (int)$saleReturn->id)
                 ->whereNotIn('sale_returns.status', ['Voided', 'Cancelled', 'Draft', 'Pending'])
                 ->where('sale_return_cost_layers.product_id', $productId)
                 ->when(

@@ -1283,6 +1283,26 @@ class PurchaseAccountingService
             }
         }
 
+        // 3. Cash Supplier Opening Balance Payments tied to registers (Operating cash outflows)
+        if ($this->schemaHasTable('supplier_opening_payments')) {
+            foreach (array_chunk($ids, 400) as $chunk) {
+                $openPays = DB::table('supplier_opening_payments')
+                    ->whereIn('cash_register_id', $chunk)
+                    ->where('amount', '>', 0.0001)
+                    ->select(['cash_register_id', 'payment_type', 'amount'])
+                    ->get();
+                foreach ($openPays as $op) {
+                    $rid = (int)$op->cash_register_id;
+                    if (!isset($idSet[$rid])) {
+                        continue;
+                    }
+                    if ($this->isCashPaymentType((string)($op->payment_type ?? 'Cash'))) {
+                        $result[$rid]['cash_purchases_paid'] = round($result[$rid]['cash_purchases_paid'] + (float)$op->amount, 2);
+                    }
+                }
+            }
+        }
+
         return $result;
     }
 
@@ -1321,8 +1341,9 @@ class PurchaseAccountingService
                 $lineRegId = array_key_exists('cash_register_id', $p)
                     ? ($p['cash_register_id'] !== null && $p['cash_register_id'] !== '' ? (int)$p['cash_register_id'] : null)
                     : $headerRegId;
-                $pType = strtolower(trim((string)($p['payment_type'] ?? ($doc->payment_type ?? ''))));
-                if ($lineRegId !== null && $lineRegId > 0 && (str_contains($pType, 'cash') || $pType === '')) {
+                $pTypeRaw = (string)($p['payment_type'] ?? ($doc->payment_type ?? ''));
+                $pTypeTrim = trim($pTypeRaw);
+                if ($lineRegId !== null && $lineRegId > 0 && ($pTypeTrim === '' || $this->isCashPaymentType($pTypeRaw))) {
                     $amt = round((float)($p['amount'] ?? 0), 2);
                     if ($amt > 0.0) {
                         $byRegister[$lineRegId] = round(($byRegister[$lineRegId] ?? 0.0) + $amt, 2);
@@ -1330,8 +1351,9 @@ class PurchaseAccountingService
                 }
             }
         } elseif ($headerRegId !== null && $headerRegId > 0 && (float)($doc->paid_amount ?? 0) > 0.001) {
-            $pType = strtolower(trim((string)($doc->payment_type ?? ($doc->payment_method ?? 'cash'))));
-            if (str_contains($pType, 'cash') || str_contains($pType, 'split')) {
+            $pTypeRaw = (string)($doc->payment_type ?? ($doc->payment_method ?? 'cash'));
+            $pTypeLower = strtolower(trim($pTypeRaw));
+            if ($this->isCashPaymentType($pTypeRaw) || str_contains($pTypeLower, 'split')) {
                 $byRegister[$headerRegId] = round(($byRegister[$headerRegId] ?? 0.0) + (float)$doc->paid_amount, 2);
             }
         }
@@ -1648,6 +1670,23 @@ class PurchaseAccountingService
             }
         }
 
+        // For historical As-Of dates, add back any supplier opening balance settlements recorded AFTER $asOfEnd
+        // because suppliers.balance_due reflects live settlements while historical As-Of AP must reconstruct past balances.
+        $postCutoffOpenPayBySup = [];
+        if ($asOfEnd !== null && $this->schemaHasTable('supplier_opening_payments')) {
+            $sopQ = DB::table('supplier_opening_payments')
+                ->where('payment_date', '>', $asOfEnd)
+                ->where('amount', '>', 0.0001);
+            if (!empty($supplierIds) && count($supplierIds) <= 200) {
+                $sopQ->whereIn('supplier_id', array_values(array_unique(array_map('intval', $supplierIds))));
+            }
+            foreach ($sopQ->select('supplier_id', DB::raw('COALESCE(SUM(amount), 0) as paid_sum'))
+                ->groupBy('supplier_id')
+                ->get() as $sopRow) {
+                $postCutoffOpenPayBySup[(int)$sopRow->supplier_id] = (float)$sopRow->paid_sum;
+            }
+        }
+
         $result = [];
         foreach ($suppliers as $sup) {
             $sId = (int)$sup->id;
@@ -1663,7 +1702,8 @@ class PurchaseAccountingService
             }
             $allDue = round((float)($poDueBySup[$sId] ?? 0.0), 2);
             $allUnalloc = round((float)($unallocBySup[$sId] ?? 0.0), 2);
-            $rawAdj = round((float)($sup->balance_due ?? 0.0) - ($allDue - $allUnalloc), 2);
+            $postCutoffOpenPaid = round((float)($postCutoffOpenPayBySup[$sId] ?? 0.0), 2);
+            $rawAdj = round((float)($sup->balance_due ?? 0.0) + $postCutoffOpenPaid - ($allDue - $allUnalloc), 2);
             $hasSubledgerDocs = ($allDue > 0.005 || $allUnalloc > 0.005);
             $effAdj = 0.0;
             // Ignore negative adjustments on suppliers with subledger docs so un-synced balance_due stays safe
@@ -1735,6 +1775,7 @@ class PurchaseAccountingService
 
         if (is_array($decoded) && !empty($decoded)) {
             $sum = 0.0;
+            $allLegsSum = 0.0;
             foreach ($decoded as $leg) {
                 if (!is_array($leg)) {
                     continue;
@@ -1743,6 +1784,7 @@ class PurchaseAccountingService
                 if ($amt <= 0) {
                     continue;
                 }
+                $allLegsSum += $amt;
                 $rawDate = trim((string)($leg['payment_date'] ?? $docDate));
                 $pDt = $rawDate !== ''
                     ? $this->normalizeTransactionDate($rawDate, $docDate)
@@ -1751,6 +1793,15 @@ class PurchaseAccountingService
                 $beforeEnd = ($toEnd === null || $pDt === '' || $pDt <= $toEnd);
                 if ($afterStart && $beforeEnd) {
                     $sum += $amt;
+                }
+            }
+            $unlinkedLegacyGap = round(max(0.0, $fallbackPaid - $allLegsSum), 2);
+            if ($unlinkedLegacyGap > 0.005) {
+                $normDocGap = $docDate !== '' ? $this->normalizeTransactionDate($docDate, $docDate) : '';
+                $docAfterStart = ($fromStart === null || $normDocGap === '' || $normDocGap >= $fromStart);
+                $docBeforeEnd = ($toEnd === null || $normDocGap === '' || $normDocGap <= $toEnd);
+                if ($docAfterStart && $docBeforeEnd) {
+                    $sum += $unlinkedLegacyGap;
                 }
             }
             return round($sum, 2);
@@ -1805,6 +1856,7 @@ class PurchaseAccountingService
 
         $inRangeSum = 0.0;
         $asOfSum = 0.0;
+        $allLegsSum = 0.0;
         foreach ($decoded as $leg) {
             if (!is_array($leg)) {
                 continue;
@@ -1813,6 +1865,7 @@ class PurchaseAccountingService
             if ($amt <= 0) {
                 continue;
             }
+            $allLegsSum += $amt;
             $rawDate = trim((string)($leg['payment_date'] ?? ''));
             $pDt = $rawDate !== ''
                 ? $this->normalizeTransactionDate($rawDate, $normDoc)
@@ -1823,6 +1876,16 @@ class PurchaseAccountingService
             }
             if ($pDt === '' || $pDt <= $closingCutoff) {
                 $asOfSum += $amt;
+            }
+        }
+
+        $unlinkedLegacyGap = round(max(0.0, $fallbackPaid - $allLegsSum), 2);
+        if ($unlinkedLegacyGap > 0.005) {
+            if ($docInRange) {
+                $inRangeSum += $unlinkedLegacyGap;
+            }
+            if ($normDoc === '' || $normDoc <= $closingCutoff) {
+                $asOfSum += $unlinkedLegacyGap;
             }
         }
 

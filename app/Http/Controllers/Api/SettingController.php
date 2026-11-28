@@ -4,21 +4,88 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Setting;
-use App\Models\Purchase;
-use App\Models\PurchaseReturn;
-use App\Models\Sale;
-use App\Models\SaleReturn;
-use App\Models\StockAdjustment;
-use App\Models\StockTransfer;
-use App\Models\Expense;
-use App\Models\Quotation;
+use App\Models\User;
+use App\Services\PurchaseAccountingService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 
 class SettingController extends Controller
 {
-    public function getSettings()
+    private const PREFIX_KEYS = [
+        'purchase_prefix',
+        'purchase_return_prefix',
+        'sale_prefix',
+        'sale_return_prefix',
+        'adjustment_prefix',
+        'transfer_prefix',
+        'expense_prefix',
+        'quotation_prefix',
+        'pos_prefix',
+    ];
+
+    private const VOUCHER_KEYS = [
+        'show_voucher_logo',
+        'show_voucher_shop_name',
+        'show_voucher_address',
+        'show_voucher_phone',
+        'show_voucher_email',
+        'show_voucher_footer',
+        'voucher_footer_text',
+        'voucher_paper_size',
+        'default_voucher_paper_size',
+        'show_voucher_tax',
+        'show_voucher_customer',
+        'show_voucher_cashier',
+        'show_voucher_barcode',
+        'voucher_terms_text',
+        'voucher_title_text',
+        'receipt_header',
+        'receipt_footer',
+        'receipt_width',
+    ];
+
+    private const SECURITY_PIN_KEYS = [
+        'delete_security_pin',
+        'manager_pin',
+    ];
+
+    private const GENERAL_KEYS = [
+        'logo_url',
+        'company_name',
+        'default_email',
+        'company_email',
+        'company_phone',
+        'developed_by',
+        'footer',
+        'default_customer',
+        'default_supplier',
+        'default_warehouse',
+        'timezone',
+        'country',
+        'state',
+        'city',
+        'postal_code',
+        'date_format',
+        'address',
+        'company_address',
+        'default_currency',
+        'currency_symbol',
+        'currency_position',
+        'default_language',
+        'tax_rate',
+        'tax_type',
+        'default_tax_type',
+        'default_tax_value',
+        'tax_is_recoverable',
+        'discount_type',
+        'default_discount_type',
+        'default_discount_value',
+        'barcode_symbology',
+        'pos_hide_out_of_stock',
+        'product_image_compression_mode',
+        'pricing_mode',
+    ];
+
+    public function getSettings(Request $request)
     {
         $defaults = [
             'logo_url' => '',
@@ -55,7 +122,7 @@ class SettingController extends Controller
             'default_discount_value' => '0',
             'barcode_symbology' => 'CODE128',
             'receipt_width' => '80mm',
-            // 🏷️ Transaction Reference Prefixes
+            // Transaction Reference Prefixes
             'purchase_prefix' => 'PO_',
             'purchase_return_prefix' => 'PR_',
             'sale_prefix' => 'SA_',
@@ -67,9 +134,10 @@ class SettingController extends Controller
             'pos_prefix' => 'POS_',
             'pos_hide_out_of_stock' => '0',
             'delete_security_pin' => '',
+            'manager_pin' => '1234',
             'product_image_compression_mode' => 'hd',
             'pricing_mode' => 'retail_and_wholesale',
-            // 🧾 POS Voucher Customization Settings
+            // POS Voucher Customization Settings
             'show_voucher_logo' => '1',
             'show_voucher_shop_name' => '1',
             'show_voucher_address' => '1',
@@ -83,52 +151,233 @@ class SettingController extends Controller
         $settings = Setting::all()->pluck('value', 'key')->toArray();
         $merged = array_merge($defaults, $settings);
 
+        $rawDeletePin = trim((string)($merged['delete_security_pin'] ?? ''));
+        $rawManagerPin = trim((string)($merged['manager_pin'] ?? '1234'));
+        $effectiveManagerPin = $rawManagerPin !== '' ? $rawManagerPin : '1234';
+
+        $merged['has_delete_security_pin'] = $rawDeletePin !== '';
+        $merged['has_manager_pin'] = $effectiveManagerPin !== '';
+        $merged['manager_pin_length'] = strlen($effectiveManagerPin);
+
+        // Mask plaintext security PINs unless caller holds general_settings.update or Super Admin
+        $caller = User::resolveFromRequest($request);
+        $canReadPinSecrets = $caller !== null
+            && ($caller->isSuperAdmin() || $caller->hasPermission('general_settings.update'));
+
+        if (!$canReadPinSecrets) {
+            $merged['delete_security_pin'] = '';
+            $merged['manager_pin'] = '';
+        }
+
         return response()->json([
             'status' => 'success',
             'data' => $merged,
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    }
+
+    /**
+     * Lightweight non-secret security policy endpoint accessible to any authenticated user
+     * so staff without general_settings.view still know when PIN verification is required.
+     */
+    public function getSecurityPolicy(Request $request)
+    {
+        $rawDeletePin = trim((string) Setting::get('delete_security_pin', ''));
+        $rawManagerPin = trim((string) Setting::get('manager_pin', '1234'));
+        $effectiveManagerPin = $rawManagerPin !== '' ? $rawManagerPin : '1234';
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'has_delete_security_pin' => $rawDeletePin !== '',
+                'has_manager_pin' => $effectiveManagerPin !== '',
+                'manager_pin_length' => strlen($effectiveManagerPin),
+            ],
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    }
+
+    /**
+     * Server-side verification of Super Level Delete Security PIN (never requires exposing plaintext PIN to non-admins).
+     */
+    public function verifyDeletePin(Request $request)
+    {
+        $validated = $request->validate([
+            'pin' => 'nullable|string|max:64',
         ]);
+
+        $expected = trim((string) Setting::get('delete_security_pin', ''));
+        if ($expected === '') {
+            return response()->json([
+                'status' => 'success',
+                'verified' => true,
+            ]);
+        }
+
+        $entered = trim((string) ($validated['pin'] ?? ''));
+        if ($entered !== '' && hash_equals($expected, $entered)) {
+            return response()->json([
+                'status' => 'success',
+                'verified' => true,
+            ]);
+        }
+
+        return response()->json([
+            'status' => 'error',
+            'verified' => false,
+            'message' => 'Incorrect Super Level Security PIN.',
+        ], 422);
+    }
+
+    /**
+     * Server-side verification of Supervisor / Manager Authorization PIN.
+     */
+    public function verifyManagerPin(Request $request, PurchaseAccountingService $accounting)
+    {
+        $validated = $request->validate([
+            'pin' => 'required|string|max:64',
+        ]);
+
+        if ($accounting->verifyManagerPin(trim((string) $validated['pin']))) {
+            return response()->json([
+                'status' => 'success',
+                'verified' => true,
+            ]);
+        }
+
+        return response()->json([
+            'status' => 'error',
+            'verified' => false,
+            'message' => 'Invalid Supervisor PIN.',
+        ], 422);
     }
 
     public function updateSettings(Request $request)
     {
         $data = $request->all();
+        if (!is_array($data) || empty($data)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'No settings payload provided.',
+            ], 422);
+        }
 
-        $prefixModelMap = [
-            'purchase_prefix' => Purchase::class,
-            'purchase_return_prefix' => PurchaseReturn::class,
-            'sale_prefix' => Sale::class,
-            'sale_return_prefix' => SaleReturn::class,
-            'adjustment_prefix' => StockAdjustment::class,
-            'transfer_prefix' => StockTransfer::class,
-            'expense_prefix' => Expense::class,
-            'quotation_prefix' => Quotation::class,
-        ];
+        $caller = User::resolveFromRequest($request);
+        $isSuper = $caller !== null && $caller->isSuperAdmin();
+        $canGeneral = $isSuper || ($caller !== null && $caller->hasPermission('general_settings.update'));
+        $canVoucher = $isSuper || ($caller !== null && $caller->hasPermission('voucher_settings.update'));
+        $canPrefix = $isSuper || ($caller !== null && $caller->hasPermission('prefix_settings.update'));
 
-        $defaultPrefixes = [
-            'purchase_prefix' => 'PO_',
-            'purchase_return_prefix' => 'PR_',
-            'sale_prefix' => 'SA_',
-            'sale_return_prefix' => 'SR_',
-            'adjustment_prefix' => 'AD_',
-            'transfer_prefix' => 'TR_',
-            'expense_prefix' => 'EXP_',
-            'quotation_prefix' => 'QUO_',
-            'pos_prefix' => 'POS_',
-        ];
+        $prefixSet = array_flip(self::PREFIX_KEYS);
+        $voucherSet = array_flip(self::VOUCHER_KEYS);
+        $pinSet = array_flip(self::SECURITY_PIN_KEYS);
+        $generalSet = array_flip(self::GENERAL_KEYS);
 
+        // 1. Validate allowlist + per-tab RBAC before writing ANY key
+        $unknownKeys = [];
+        $unauthorizedKeys = [];
+        foreach (array_keys($data) as $key) {
+            if (!is_string($key)) {
+                continue;
+            }
+            if (isset($prefixSet[$key])) {
+                if (!$canPrefix) {
+                    $unauthorizedKeys[] = $key;
+                }
+            } elseif (isset($voucherSet[$key])) {
+                if (!$canVoucher) {
+                    $unauthorizedKeys[] = $key;
+                }
+            } elseif (isset($pinSet[$key]) || isset($generalSet[$key])) {
+                if (!$canGeneral) {
+                    $unauthorizedKeys[] = $key;
+                }
+            } else {
+                $unknownKeys[] = $key;
+            }
+        }
+
+        if (!empty($unknownKeys)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Unsupported setting key(s): ' . implode(', ', $unknownKeys),
+            ], 422);
+        }
+
+        if (!empty($unauthorizedKeys)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Access Denied: You do not have permission to modify setting(s): ' . implode(', ', $unauthorizedKeys),
+            ], 403);
+        }
+
+        // 2. Field-level validation BEFORE mutating settings
+        if (array_key_exists('timezone', $data)) {
+            $tz = trim((string) $data['timezone']);
+            if ($tz === '' || !in_array($tz, timezone_identifiers_list(), true)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid timezone identifier.',
+                ], 422);
+            }
+        }
+
+        if (array_key_exists('manager_pin', $data)) {
+            $mPin = trim((string) $data['manager_pin']);
+            if ($mPin !== '' && !preg_match('/^\d{4,8}$/', $mPin)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Manager PIN must be 4 to 8 numeric digits.',
+                ], 422);
+            }
+        }
+
+        if (array_key_exists('delete_security_pin', $data)) {
+            $dPin = trim((string) $data['delete_security_pin']);
+            if ($dPin !== '' && (strlen($dPin) < 4 || strlen($dPin) > 20)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Delete Security PIN must be between 4 and 20 characters (or empty to disable).',
+                ], 422);
+            }
+        }
+
+        $taxType = strtolower(trim((string) ($data['default_tax_type'] ?? $data['tax_type'] ?? Setting::get('default_tax_type', 'percentage'))));
+        foreach (['tax_rate', 'default_tax_value'] as $taxKey) {
+            if (array_key_exists($taxKey, $data)) {
+                $rawTax = $data[$taxKey];
+                if ($rawTax === '' || $rawTax === null) {
+                    $data[$taxKey] = '0';
+                } elseif (!is_numeric($rawTax) || (float) $rawTax < 0 || ($taxType === 'percentage' && (float) $rawTax > 100)) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => "Invalid value for {$taxKey}.",
+                    ], 422);
+                }
+            }
+        }
+
+        $discountType = strtolower(trim((string) ($data['default_discount_type'] ?? $data['discount_type'] ?? Setting::get('default_discount_type', 'fixed'))));
+        if (array_key_exists('default_discount_value', $data)) {
+            $rawDisc = $data['default_discount_value'];
+            if ($rawDisc === '' || $rawDisc === null) {
+                $data['default_discount_value'] = '0';
+            } elseif (!is_numeric($rawDisc) || (float) $rawDisc < 0 || ($discountType === 'percentage' && (float) $rawDisc > 100)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid value for default_discount_value.',
+                ], 422);
+            }
+        }
+
+        // 3. Persist validated settings
         foreach ($data as $key => $value) {
-            $strVal = is_array($value) ? json_encode($value) : (string)$value;
+            $strVal = is_array($value) ? json_encode($value) : (string) $value;
 
-            // If default_language changed, validate and normalize supported language codes ('my', 'en')
             if ($key === 'default_language') {
                 $strVal = in_array(strtolower($strVal), ['my', 'en'], true) ? strtolower($strVal) : 'my';
-            }
-
-            // Check if prefix actually changed before updating setting
-            $hasPrefixChanged = false;
-            if (isset($prefixModelMap[$key])) {
-                $currentVal = Setting::get($key, $defaultPrefixes[$key] ?? '');
-                $hasPrefixChanged = (trim((string) $currentVal) !== trim($strVal));
+            } elseif ($key === 'manager_pin' || $key === 'delete_security_pin') {
+                $strVal = trim($strVal);
+            } elseif ($key === 'timezone') {
+                $strVal = trim($strVal);
             }
 
             Setting::set($key, $strVal);
@@ -136,8 +385,7 @@ class SettingController extends Controller
             // Historical posted voucher reference numbers are immutable accounting audit trail identifiers.
             // Updating prefix settings applies to future sequential documents only.
 
-            // If timezone changed, dynamically set PHP and Laravel timezone immediately
-            if ($key === 'timezone' && !empty($strVal) && in_array($strVal, timezone_identifiers_list(), true)) {
+            if ($key === 'timezone' && $strVal !== '') {
                 date_default_timezone_set($strVal);
                 config(['app.timezone' => $strVal]);
             }

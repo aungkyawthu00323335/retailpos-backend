@@ -1696,6 +1696,7 @@ class PurchaseController extends Controller
                     $newLineCost > 0 ? $newLineCost : null,
                     $receivedDate
                 );
+                $overdraftAbsorbed = $unitService->consumeLastOverdraftAbsorbed();
                 $fifoService->recordBatch(
                     warehouseId: (int)$warehouseId,
                     productId: (int)$product->id,
@@ -1706,7 +1707,8 @@ class PurchaseController extends Controller
                     sourceReference: (string)$purchase->reference_no,
                     receivedDate: $receivedDate,
                     purchaseItemId: (int)$newItem->id,
-                    notes: "Purchase #{$purchase->reference_no} added line"
+                    notes: "Purchase #{$purchase->reference_no} added line",
+                    overdraftAbsorbedQty: $overdraftAbsorbed
                 );
             }
         }
@@ -1766,6 +1768,7 @@ class PurchaseController extends Controller
             $landedBaseUnitCost > 0.0001 ? $landedBaseUnitCost : (float)$baseUnitCost,
             $receivedDate
         );
+        $overdraftAbsorbed = $unitService->consumeLastOverdraftAbsorbed();
 
         if ($landedBaseUnitCost > 0.0001 || $baseUnitCost > 0.0001) {
             $hasNewerBatch = \App\Models\InventoryBatch::where('product_id', $product->id)
@@ -1792,7 +1795,8 @@ class PurchaseController extends Controller
             sourceReference: (string)$purchase->reference_no,
             receivedDate: $receivedDate,
             purchaseItemId: $purchaseItemId,
-            notes: $batchNote
+            notes: $batchNote,
+            overdraftAbsorbedQty: $overdraftAbsorbed
         );
     }
 

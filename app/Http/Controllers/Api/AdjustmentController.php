@@ -3050,31 +3050,38 @@ class AdjustmentController extends Controller
                 // Fall back safely below if unitLinks cannot be loaded
             }
 
-            // Explicit base unit check
+            // Explicit base unit check (including canonical singular base-unit aliases 'pcs' <-> 'piece' <-> 'pc' <-> 'unit')
+            $singularBaseAliases = ['piece', 'pieces', 'pcs', 'pc', 'unit'];
             if ($unitName !== '' && $baseUnitName !== '' && $unitName === $baseUnitName) {
+                return 1.0;
+            }
+            if ($unitName !== ''
+                && in_array($unitName, $singularBaseAliases, true)
+                && ($baseUnitName === '' || in_array($baseUnitName, $singularBaseAliases, true))
+            ) {
                 return 1.0;
             }
             if ($unitId !== null && $product->base_unit_id !== null && $unitId === (int)$product->base_unit_id && $unitName === '') {
                 return 1.0;
             }
 
-            if ($cRate <= 0.0001) {
-                try {
-                    $conversionService = app(\App\Services\ProductUnitConversionService::class);
-                    $resolved = $conversionService->resolve(
-                        product: $product,
-                        type: in_array($unitType, ['base', 'purchase', 'sale'], true) ? $unitType : 'sale',
-                        unitId: $unitId,
-                        unitName: $itemData['unit_name'] ?? null,
-                        variantId: $variantId
-                    );
-                    if (!empty($resolved['conversion_rate']) && (float)$resolved['conversion_rate'] > 0) {
-                        return (float)$resolved['conversion_rate'];
-                    }
-                } catch (\Throwable $e) {
-                    // fallback below
-                }
+            if ($unitId === null && $unitName === '' && ($cRate <= 0.0001 || abs($cRate - 1.0) <= 0.0001)) {
+                return 1.0;
             }
+
+            // Strictly reject unrecognized unit or forged client conversion_rate so arbitrary rates (e.g. 1000x) cannot corrupt stock balances.
+            $unitLabel = $unitName !== '' ? "'{$itemData['unit_name']}'" : ($unitId !== null ? "ID #{$unitId}" : 'default');
+            $msg = "Unrecognized unit {$unitLabel} or invalid conversion_rate for product '{$product->name}'; arbitrary conversion_rate is not allowed.";
+            $val = \Illuminate\Support\Facades\Validator::make([], []);
+            $val->errors()->add('items', $msg);
+            throw new \Illuminate\Validation\ValidationException(
+                validator: $val,
+                response: response()->json([
+                    'status' => 'error',
+                    'message' => $msg,
+                    'errors' => ['items' => [$msg]],
+                ], 422)
+            );
         }
 
         return $cRate > 0.0001 ? $cRate : 1.0;
