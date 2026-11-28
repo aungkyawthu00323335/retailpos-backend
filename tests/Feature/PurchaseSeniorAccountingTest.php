@@ -2674,9 +2674,9 @@ class PurchaseSeniorAccountingTest extends TestCase
             ->assertStatus(200)
             ->json('data.0');
 
-        // Expected Cash = Opening(500) + CashSales(300) + FloatIn(100) + PRRefund(40) - Drop(50) - POPaid(120) = 770.0
-        $this->assertEqualsWithDelta(770.0, (float)$zRes['expected_cash'], 0.01);
-        $this->assertEqualsWithDelta(770.0, (float)$zRes['closing_cash'], 0.01);
+        // Expected Cash (Safe Drop / Float In decommissioned & ignored) = Opening(500) + CashSales(300) + PRRefund(40) - POPaid(120) = 720.0
+        $this->assertEqualsWithDelta(720.0, (float)$zRes['expected_cash'], 0.01);
+        $this->assertEqualsWithDelta(720.0, (float)$zRes['closing_cash'], 0.01);
         $this->assertEqualsWithDelta(120.0, (float)$zRes['cash_purchases_paid'], 0.01);
         $this->assertEqualsWithDelta(40.0, (float)$zRes['cash_purchase_refunds'], 0.01);
     }

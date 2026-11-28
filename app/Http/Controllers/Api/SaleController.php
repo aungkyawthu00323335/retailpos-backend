@@ -224,7 +224,6 @@ class SaleController extends Controller
                     'amount' => round($cashAmount, 2),
                     'reason' => 'Cross-shift void cash refund for Sale #' . ($sale?->reference_no ?? ''),
                     'authorized_by' => $sale?->voided_by ?? (auth()->user()?->name ?? 'Manager'),
-                    'manager_pin_verified' => true,
                 ]);
             }
         }
@@ -360,8 +359,7 @@ class SaleController extends Controller
                                 'amount' => round($legCashAmount, 2),
                                 'reason' => 'Cross-shift void cash refund for Sale #' . ($sale->reference_no ?? ''),
                                 'authorized_by' => $sale->voided_by ?? ($actor?->name ?? auth()->user()?->name ?? 'Manager'),
-                                'manager_pin_verified' => true,
-                            ]);
+                                        ]);
                         }
                         if ($hasPreservedCol) {
                             if (!empty($paymentIdsByReg[$regId])) {
@@ -1679,18 +1677,12 @@ class SaleController extends Controller
             }
             unset($itRef);
 
-            // 🛡️ Below-Cost Selling Guard: prevent selling below cost price without supervisor/manager authorization
+            // 🛡️ Below-Cost Selling Guard: prevent selling below cost price without Admin/Manager role authorization
             $authRole = $authUser
                 ? ($authUser->roleModel?->name ?? ($authUser->role ?? 'Cashier'))
                 : (!empty($userRole) ? $userRole : 'Cashier');
             $isManagerAuthorized = in_array(strtolower((string)$authRole), ['super admin', 'admin', 'manager'], true)
                 || ($authUser?->isSuperAdmin() ?? false);
-            if (!$isManagerAuthorized) {
-                $managerPin = $validated['manager_pin'] ?? request()?->input('manager_pin');
-                if (!empty($managerPin) && $accounting->verifyManagerPin((string)$managerPin)) {
-                    $isManagerAuthorized = true;
-                }
-            }
 
             if (!$isManagerAuthorized) {
                 $totalEstimatedBaseCost = 0.0;
@@ -1725,7 +1717,7 @@ class SaleController extends Controller
                                 'notes' => trim(($sale->notes ?? '') . " [Offline Sync Below Cost: {$pName} sold at {$priceStr}, cost was {$costStr}]"),
                             ]);
                         } else {
-                            $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                            $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                             $val = \Illuminate\Support\Facades\Validator::make([], []);
                             $val->errors()->add('items', $msg);
                             throw new \Illuminate\Validation\ValidationException(
@@ -1751,7 +1743,7 @@ class SaleController extends Controller
                             'notes' => trim(($sale->notes ?? '') . " [Offline Sync Order Below Cost: net revenue was {$revStr}, cost was {$costStr}]"),
                         ]);
                     } else {
-                        $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                        $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                         $val = \Illuminate\Support\Facades\Validator::make([], []);
                         $val->errors()->add('discount', $msg);
                         throw new \Illuminate\Validation\ValidationException(
@@ -2287,7 +2279,6 @@ class SaleController extends Controller
             'user_id' => 'nullable|integer',
             'user_name' => 'nullable|string|max:255',
             'user_role' => 'nullable|string|max:100',
-            'manager_pin' => 'nullable|string|max:50',
             'items' => 'required|array|min:1',
             'items.*.id' => 'nullable|integer',
             'items.*.product_id' => 'nullable|integer',
@@ -2793,7 +2784,6 @@ class SaleController extends Controller
             'user_id'         => 'nullable|integer',
             'user_name'       => 'nullable|string|max:255',
             'user_role'       => 'nullable|string|max:100',
-            'manager_pin'     => 'nullable|string|max:50',
             'is_offline_sync' => 'nullable|boolean',
             'items'           => 'nullable|array',
             'items.*.id' => 'nullable|integer',
@@ -2949,13 +2939,12 @@ class SaleController extends Controller
             $isFinalizingToCompleted = ($prevStatus !== 'Completed' && $targetStatus === 'Completed');
 
             $accountingService = app(\App\Services\PurchaseAccountingService::class);
-            $managerPin = $validated['manager_pin'] ?? request()?->input('manager_pin');
             $authUser = User::resolveFromRequest($request) ?? $request->user() ?? auth()->user();
             $authRole = $authUser
                 ? ($authUser->roleModel?->name ?? ($authUser->role ?? 'Cashier'))
                 : ($validated['user_role'] ?? ($sale->user_role ?? 'Cashier'));
-            $isManagerAuthorized = in_array(strtolower((string)$authRole), ['super admin', 'admin', 'manager'])
-                || $accountingService->verifyManagerPin($managerPin);
+            $isManagerAuthorized = in_array(strtolower((string)$authRole), ['super admin', 'admin', 'manager'], true)
+                || ($authUser?->isSuperAdmin() ?? false);
 
             // 🛡️ Below-Cost Selling Guard on header-only edit or Draft/Pending -> Completed transition
             if (!isset($validated['items']) && ($monetaryFactorsChanged || $isFinalizingToCompleted) && !$isManagerAuthorized) {
@@ -2983,7 +2972,7 @@ class SaleController extends Controller
                             $costStr = number_format($itemCost, 2);
                             $priceStr = number_format($effBasePrice, 2);
                             $pName = $sItem->product_name ?? ($prod?->name ?? 'Item');
-                            $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချထားသဖြင့် Completed သို့ ပြောင်းလဲခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                            $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချထားသဖြင့် Completed သို့ ပြောင်းလဲခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                             DB::rollBack();
                             return response()->json([
                                 'status'  => 'error',
@@ -2999,7 +2988,7 @@ class SaleController extends Controller
                 if ($totalEstimatedBaseCost > 0 && $orderNetRevenue < ($totalEstimatedBaseCost - 0.01)) {
                     $costStr = number_format($totalEstimatedBaseCost, 2);
                     $revStr = number_format($orderNetRevenue, 2);
-                    $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                    $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                     DB::rollBack();
                     return response()->json([
                         'status'  => 'error',
@@ -3195,7 +3184,7 @@ class SaleController extends Controller
                             DB::rollBack();
                             return response()->json([
                                 'status'  => 'error',
-                                'message' => "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။",
+                                'message' => "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။",
                                 'errors'  => ['items' => ["ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။"], 'below_cost' => ["ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။"]],
                             ], 422);
                         }
@@ -3207,7 +3196,7 @@ class SaleController extends Controller
                     if ($totalEstimatedBaseCost > 0 && $orderNetRevenue < ($totalEstimatedBaseCost - 0.01)) {
                         $costStr = number_format($totalEstimatedBaseCost, 2);
                         $revStr = number_format($orderNetRevenue, 2);
-                        $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                        $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းတန်ဖိုး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                         DB::rollBack();
                         return response()->json([
                             'status'  => 'error',
@@ -4320,11 +4309,9 @@ class SaleController extends Controller
     {
         $validated = $request->validate([
             'reason' => 'required|string|min:3|max:255',
-            'pin'    => 'nullable|string',
-            'manager_pin' => 'nullable|string',
         ]);
 
-        // Authorization check: User must be Admin / Super Admin OR provide valid manager PIN
+        // Authorization check: RBAC sales.void permission or Admin/Manager role (Manager PIN decommissioned)
         $accountingService = app(\App\Services\PurchaseAccountingService::class);
         $authUser = User::resolveFromRequest($request) ?? $request->user() ?? auth()->user();
         $isAuthorized = false;
@@ -4340,18 +4327,10 @@ class SaleController extends Controller
             $voidedBy = $authUser->name . ' (' . ($authRole ?? 'Admin') . ')';
         }
 
-        $pinProvided = $validated['pin'] ?? ($validated['manager_pin'] ?? null);
-        if (!$isAuthorized && !empty($pinProvided)) {
-            if ($accountingService->verifyManagerPin($pinProvided)) {
-                $isAuthorized = true;
-                $voidedBy = ($authUser?->name ?: 'Cashier') . ' (Authorized via Manager PIN)';
-            }
-        }
-
         if (!$isAuthorized) {
             return response()->json([
                 'status'  => 'error',
-                'message' => 'Unauthorized: Valid Manager PIN or Admin credentials required to void a sale.',
+                'message' => 'Unauthorized: sales.void permission or Admin/Manager credentials required to void a sale.',
             ], 403);
         }
 

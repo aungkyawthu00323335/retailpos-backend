@@ -783,7 +783,6 @@ class SaleEnterpriseTest extends TestCase
         // Void the pending sale
         $voidRes = $this->actingAs($this->user)->postJson("/api/sales/{$saleId}/void", [
             'reason' => 'Customer cancelled pending order',
-            'manager_pin' => '1234',
         ]);
         $voidRes->assertStatus(200);
 
@@ -1522,15 +1521,17 @@ class SaleEnterpriseTest extends TestCase
     }
 
     /**
-     * 26. Security: Hardcoded PIN backdoors (1234/9999) are rejected when manager_pin setting is customized.
+     * 26. Security: Manager PIN is decommissioned — below-cost selling is strictly RBAC/Role-controlled (no PIN bypass).
      */
     public function test_cashier_cannot_use_hardcoded_pin_when_manager_pin_is_customized(): void
     {
-        \App\Models\Setting::set('manager_pin', '7788');
-
         $cashier = User::factory()->create([
             'name' => 'Junior Cashier',
             'role' => 'Cashier',
+        ]);
+        $manager = User::factory()->create([
+            'name' => 'Store Manager',
+            'role' => 'Manager',
         ]);
 
         $payload = [
@@ -1546,7 +1547,7 @@ class SaleEnterpriseTest extends TestCase
             'paid_amount' => 8000.0,
             'payment_status' => 'Paid',
             'payment_type' => 'Cash',
-            'manager_pin' => '1234', // Old hardcoded default should fail!
+            'manager_pin' => '1234', // Decommissioned: PIN must never authorize below-cost for Cashier
             'items' => [
                 [
                     'product_id' => $this->product->id,
@@ -1560,27 +1561,29 @@ class SaleEnterpriseTest extends TestCase
             'payments' => [['payment_type' => 'Cash', 'amount' => 8000.0]],
         ];
 
-        // Old hardcoded PIN 1234 fails
+        // Cashier is blocked even if sending manager_pin
         $res1 = $this->actingAs($cashier)->postJson('/api/sales', $payload);
         $res1->assertStatus(422);
 
-        // Configured manager PIN 7788 succeeds
-        $payload['manager_pin'] = '7788';
+        // Authorized Manager role succeeds without any PIN
+        unset($payload['manager_pin']);
         $payload['reference_no'] = 'SA-PIN-TEST-02';
-        $res2 = $this->actingAs($cashier)->postJson('/api/sales', $payload);
+        $res2 = $this->actingAs($manager)->postJson('/api/sales', $payload);
         $res2->assertStatus(201);
     }
 
     /**
-     * 27. Accounting: Order-level discount below cost loophole is caught and blocked without PIN.
+     * 27. Accounting: Order-level discount below cost loophole is blocked for Cashier and allowed only for Manager/Admin role.
      */
     public function test_order_level_discount_below_cost_blocks_without_manager_pin(): void
     {
-        \App\Models\Setting::set('manager_pin', '7788');
-
         $cashier = User::factory()->create([
             'name' => 'Junior Cashier',
             'role' => 'Cashier',
+        ]);
+        $manager = User::factory()->create([
+            'name' => 'Store Manager',
+            'role' => 'Manager',
         ]);
 
         $payload = [
@@ -1610,15 +1613,14 @@ class SaleEnterpriseTest extends TestCase
             'payments' => [['payment_type' => 'Cash', 'amount' => 4000.0]],
         ];
 
-        // Attempt without PIN fails
+        // Cashier fails even if supplying manager_pin
         $res1 = $this->actingAs($cashier)->postJson('/api/sales', $payload);
         $res1->assertStatus(422);
         $this->assertStringContainsString('အသားတင်ရောင်းရငွေ', $res1->json('message'));
 
-        // Attempt with authorized PIN succeeds
-        $payload['manager_pin'] = '7788';
+        // Authorized Manager role succeeds
         $payload['reference_no'] = 'SA-ORDERDISC-02';
-        $res2 = $this->actingAs($cashier)->postJson('/api/sales', $payload);
+        $res2 = $this->actingAs($manager)->postJson('/api/sales', $payload);
         $res2->assertStatus(201);
     }
 
@@ -1915,28 +1917,29 @@ class SaleEnterpriseTest extends TestCase
         $createRes->assertStatus(201);
         $saleId = $createRes->json('data.id');
 
-        // 2. Non-manager attempts to finalize Draft -> Completed without manager PIN
+        // 2. Non-manager attempts to finalize Draft -> Completed (even with legacy manager_pin) -> blocked (422)
         $cashierUser = \App\Models\User::factory()->create(['role' => 'Cashier']);
         $updatePayload = [
             'status' => 'Completed',
+            'manager_pin' => '1234',
         ];
 
         $updateRes = $this->actingAs($cashierUser)->putJson("/api/sales/{$saleId}", $updatePayload);
         $updateRes->assertStatus(422);
         $this->assertStringContainsString('အရင်းဈေး', $updateRes->json('message'));
 
-        // 3. Finalize with valid Manager PIN and settle payment for unregistered Draft customer
-        $updateWithPinPayload = [
+        // 3. Finalize as authorized Manager role and settle payment for unregistered Draft customer
+        $managerUser = \App\Models\User::factory()->create(['role' => 'Manager']);
+        $updateWithManagerPayload = [
             'status' => 'Completed',
-            'manager_pin' => '1234',
             'payment_status' => 'Paid',
             'payment_type' => 'Cash',
             'paid_amount' => 5000.0,
         ];
 
-        $updateWithPinRes = $this->actingAs($cashierUser)->putJson("/api/sales/{$saleId}", $updateWithPinPayload);
-        $updateWithPinRes->assertStatus(200);
-        $this->assertEquals('Completed', $updateWithPinRes->json('data.status'));
+        $updateWithManagerRes = $this->actingAs($managerUser)->putJson("/api/sales/{$saleId}", $updateWithManagerPayload);
+        $updateWithManagerRes->assertStatus(200);
+        $this->assertEquals('Completed', $updateWithManagerRes->json('data.status'));
     }
 
     /**

@@ -311,10 +311,9 @@ class AccountingReportsIntegrityTest extends TestCase
 
         \App\Models\CashRegisterTransaction::create([
             'cash_register_id' => $register->id,
-            'user_id' => $admin->id,
-            'type' => 'drop',
+            'type' => 'void_refund',
             'amount' => 300.0,
-            'reason' => 'Supplier cash payout exceeding opening float',
+            'reason' => 'Cross-shift void cash refund exceeding opening float',
         ]);
 
         // Unclamped expected_cash surfaces negative till shortage (-200.0) instead of hiding at 0.0

@@ -1041,14 +1041,13 @@ class Phase1AuthRbacSecurityTest extends TestCase
             'api_token_created_at' => now(),
         ]);
 
-        // 1. Super Admin configures Delete PIN and Manager PIN
+        // 1. Super Admin configures Delete Security PIN & timezone (Manager PIN is decommissioned)
         $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
             'delete_security_pin' => '98765',
-            'manager_pin' => '554433',
             'timezone' => 'Asia/Yangon',
         ])->assertStatus(200);
 
-        // 2. Rejects unknown setting keys (422) and invalid timezone / manager_pin (422)
+        // 2. Rejects unknown / decommissioned setting keys (422) and invalid timezone (422)
         $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
             'evil_injected_key' => 'hacked',
         ])->assertStatus(422);
@@ -1058,10 +1057,10 @@ class Phase1AuthRbacSecurityTest extends TestCase
         ])->assertStatus(422);
 
         $this->withToken($this->superAdmin->api_token)->postJson('/api/settings', [
-            'manager_pin' => '12ab',
+            'manager_pin' => '554433',
         ])->assertStatus(422);
 
-        // 3. Per-tab RBAC: prefix_settings.update CAN update prefixes, CANNOT modify delete_security_pin / manager_pin / tax_rate
+        // 3. Per-tab RBAC: prefix_settings.update CAN update prefixes, CANNOT modify delete_security_pin / tax_rate
         $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
             'sale_prefix' => 'INV_',
         ])->assertStatus(200);
@@ -1071,32 +1070,28 @@ class Phase1AuthRbacSecurityTest extends TestCase
         ])->assertStatus(403);
 
         $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
-            'manager_pin' => '9999',
-        ])->assertStatus(403);
-
-        $this->withToken($prefixUser->api_token)->postJson('/api/settings', [
             'tax_rate' => '0',
         ])->assertStatus(403);
 
-        // 4. GET /api/settings hides plaintext PINs from prefix_settings.view user while exposing boolean flags
+        // 4. GET /api/settings hides plaintext Delete PIN from prefix_settings.view user and never exposes manager_pin
         $prefixGet = $this->withToken($prefixUser->api_token)->getJson('/api/settings');
         $prefixGet->assertStatus(200)
             ->assertJsonPath('data.delete_security_pin', '')
-            ->assertJsonPath('data.manager_pin', '')
             ->assertJsonPath('data.has_delete_security_pin', true)
-            ->assertJsonPath('data.has_manager_pin', true)
-            ->assertJsonPath('data.manager_pin_length', 6);
+            ->assertJsonMissingPath('data.manager_pin')
+            ->assertJsonMissingPath('data.has_manager_pin')
+            ->assertJsonMissingPath('data.manager_pin_length');
 
-        // 5. Cashier (no settings.view) gets non-secret security policy + server-side PIN verification
+        // 5. Cashier (no settings.view) gets non-secret security policy + server-side Delete PIN verification
         $this->withToken($this->cashier->api_token)->getJson('/api/settings')->assertStatus(403);
 
         $this->withToken($this->cashier->api_token)->getJson('/api/settings/security-policy')
             ->assertStatus(200)
             ->assertJsonPath('data.has_delete_security_pin', true)
-            ->assertJsonPath('data.has_manager_pin', true)
-            ->assertJsonPath('data.manager_pin_length', 6)
             ->assertJsonMissingPath('data.delete_security_pin')
-            ->assertJsonMissingPath('data.manager_pin');
+            ->assertJsonMissingPath('data.manager_pin')
+            ->assertJsonMissingPath('data.has_manager_pin')
+            ->assertJsonMissingPath('data.manager_pin_length');
 
         $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-delete-pin', [
             'pin' => '00000',
@@ -1106,13 +1101,11 @@ class Phase1AuthRbacSecurityTest extends TestCase
             'pin' => '98765',
         ])->assertStatus(200)->assertJsonPath('verified', true);
 
-        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-manager-pin', [
+        // Decommissioned verify-manager-pin route returns 404/405
+        $mgrPinRes = $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-manager-pin', [
             'pin' => '1234',
-        ])->assertStatus(422)->assertJsonPath('verified', false);
-
-        $this->withToken($this->cashier->api_token)->postJson('/api/settings/verify-manager-pin', [
-            'pin' => '554433',
-        ])->assertStatus(200)->assertJsonPath('verified', true);
+        ]);
+        $this->assertContains($mgrPinRes->status(), [404, 405]);
     }
 
     public function test_r1_7_telegram_multi_outlet_isolation_idor_guard_and_authenticated_scheduler(): void

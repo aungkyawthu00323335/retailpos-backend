@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Setting;
 use App\Models\User;
-use App\Services\PurchaseAccountingService;
 use Illuminate\Http\Request;
 
 class SettingController extends Controller
@@ -45,7 +44,6 @@ class SettingController extends Controller
 
     private const SECURITY_PIN_KEYS = [
         'delete_security_pin',
-        'manager_pin',
     ];
 
     private const GENERAL_KEYS = [
@@ -134,7 +132,6 @@ class SettingController extends Controller
             'pos_prefix' => 'POS_',
             'pos_hide_out_of_stock' => '0',
             'delete_security_pin' => '',
-            'manager_pin' => '1234',
             'product_image_compression_mode' => 'hd',
             'pricing_mode' => 'retail_and_wholesale',
             // POS Voucher Customization Settings
@@ -151,22 +148,19 @@ class SettingController extends Controller
         $settings = Setting::all()->pluck('value', 'key')->toArray();
         $merged = array_merge($defaults, $settings);
 
+        // Manager PIN module decommissioned: never expose any legacy manager_pin row
+        unset($merged['manager_pin'], $merged['has_manager_pin'], $merged['manager_pin_length']);
+
         $rawDeletePin = trim((string)($merged['delete_security_pin'] ?? ''));
-        $rawManagerPin = trim((string)($merged['manager_pin'] ?? '1234'));
-        $effectiveManagerPin = $rawManagerPin !== '' ? $rawManagerPin : '1234';
-
         $merged['has_delete_security_pin'] = $rawDeletePin !== '';
-        $merged['has_manager_pin'] = $effectiveManagerPin !== '';
-        $merged['manager_pin_length'] = strlen($effectiveManagerPin);
 
-        // Mask plaintext security PINs unless caller holds general_settings.update or Super Admin
+        // Mask plaintext security PIN unless caller holds general_settings.update or Super Admin
         $caller = User::resolveFromRequest($request);
         $canReadPinSecrets = $caller !== null
             && ($caller->isSuperAdmin() || $caller->hasPermission('general_settings.update'));
 
         if (!$canReadPinSecrets) {
             $merged['delete_security_pin'] = '';
-            $merged['manager_pin'] = '';
         }
 
         return response()->json([
@@ -182,15 +176,11 @@ class SettingController extends Controller
     public function getSecurityPolicy(Request $request)
     {
         $rawDeletePin = trim((string) Setting::get('delete_security_pin', ''));
-        $rawManagerPin = trim((string) Setting::get('manager_pin', '1234'));
-        $effectiveManagerPin = $rawManagerPin !== '' ? $rawManagerPin : '1234';
 
         return response()->json([
             'status' => 'success',
             'data' => [
                 'has_delete_security_pin' => $rawDeletePin !== '',
-                'has_manager_pin' => $effectiveManagerPin !== '',
-                'manager_pin_length' => strlen($effectiveManagerPin),
             ],
         ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     }
@@ -224,29 +214,6 @@ class SettingController extends Controller
             'status' => 'error',
             'verified' => false,
             'message' => 'Incorrect Super Level Security PIN.',
-        ], 422);
-    }
-
-    /**
-     * Server-side verification of Supervisor / Manager Authorization PIN.
-     */
-    public function verifyManagerPin(Request $request, PurchaseAccountingService $accounting)
-    {
-        $validated = $request->validate([
-            'pin' => 'required|string|max:64',
-        ]);
-
-        if ($accounting->verifyManagerPin(trim((string) $validated['pin']))) {
-            return response()->json([
-                'status' => 'success',
-                'verified' => true,
-            ]);
-        }
-
-        return response()->json([
-            'status' => 'error',
-            'verified' => false,
-            'message' => 'Invalid Supervisor PIN.',
         ], 422);
     }
 
@@ -320,16 +287,6 @@ class SettingController extends Controller
             }
         }
 
-        if (array_key_exists('manager_pin', $data)) {
-            $mPin = trim((string) $data['manager_pin']);
-            if ($mPin !== '' && !preg_match('/^\d{4,8}$/', $mPin)) {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Manager PIN must be 4 to 8 numeric digits.',
-                ], 422);
-            }
-        }
-
         if (array_key_exists('delete_security_pin', $data)) {
             $dPin = trim((string) $data['delete_security_pin']);
             if ($dPin !== '' && (strlen($dPin) < 4 || strlen($dPin) > 20)) {
@@ -374,7 +331,7 @@ class SettingController extends Controller
 
             if ($key === 'default_language') {
                 $strVal = in_array(strtolower($strVal), ['my', 'en'], true) ? strtolower($strVal) : 'my';
-            } elseif ($key === 'manager_pin' || $key === 'delete_security_pin') {
+            } elseif ($key === 'delete_security_pin') {
                 $strVal = trim($strVal);
             } elseif ($key === 'timezone') {
                 $strVal = trim($strVal);

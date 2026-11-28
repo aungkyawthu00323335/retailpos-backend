@@ -19,10 +19,9 @@ class Phase6SupplyChainAndCashDropTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        Setting::set('manager_pin', '1234');
     }
 
-    public function test_cash_register_safe_drop_with_valid_pin_reduces_expected_cash(): void
+    public function test_cash_register_safe_drop_and_float_in_endpoint_is_decommissioned(): void
     {
         $outlet = Outlet::create(['name' => 'Main Outlet', 'code' => 'OUT-01']);
 
@@ -38,93 +37,36 @@ class Phase6SupplyChainAndCashDropTest extends TestCase
         $register = CashRegister::where('status', 'open')->first();
         $this->assertNotNull($register);
 
-        // Perform Safe Drop of 40,000 Ks
+        // Decommissioned endpoint returns 404/405
         $dropResponse = $this->postJson('/api/cash-register/transaction', [
             'cash_register_id' => $register->id,
             'type' => 'drop',
             'amount' => 40000.0,
             'reason' => 'Mid-day drop to store safe',
-            'manager_pin' => '1234',
         ]);
-        $dropResponse->assertStatus(200)
-            ->assertJsonPath('status', 'success');
-        $this->assertEquals(60000.0, (float)$dropResponse->json('register.expected_cash'));
-        $this->assertEquals(40000.0, (float)$dropResponse->json('register.cash_drops'));
+        $this->assertContains($dropResponse->status(), [404, 405]);
 
-        $this->assertDatabaseHas('cash_register_transactions', [
+        // Even if legacy drop/float_in rows exist, expected cash ignores them
+        CashRegisterTransaction::create([
             'cash_register_id' => $register->id,
             'type' => 'drop',
             'amount' => 40000.0,
-            'manager_pin_verified' => true,
+            'reason' => 'Legacy drop row',
         ]);
-
-        // Close register with 60,000 Ks -> variance should be exactly 0
-        $closeResponse = $this->postJson("/api/cash-register/close/{$register->id}", [
-            'closing_cash' => 60000.0,
-        ]);
-        $closeResponse->assertStatus(200);
-        $this->assertEquals(0.0, (float)$closeResponse->json('register.difference'));
-    }
-
-    public function test_cash_register_float_in_with_valid_pin_increases_expected_cash(): void
-    {
-        $outlet = Outlet::create(['name' => 'Main Outlet', 'code' => 'OUT-01']);
-
-        $this->postJson('/api/cash-register/open', [
-            'opening_cash' => 50000.0,
-            'warehouse_id' => $outlet->id,
-            'warehouse_name' => $outlet->name,
-            'register_name' => 'Register 01',
-            'user_name' => 'Cashier Ko Ko',
-        ])->assertStatus(200);
-
-        $register = CashRegister::where('status', 'open')->first();
-
-        // Perform Float In of 25,000 Ks
-        $floatResponse = $this->postJson('/api/cash-register/transaction', [
+        CashRegisterTransaction::create([
             'cash_register_id' => $register->id,
             'type' => 'float_in',
-            'amount' => 25000.0,
-            'reason' => 'Banknote change replenishment',
-            'manager_pin' => '1234',
+            'amount' => 15000.0,
+            'reason' => 'Legacy float row',
         ]);
-        $floatResponse->assertStatus(200)
-            ->assertJsonPath('status', 'success');
-        $this->assertEquals(75000.0, (float)$floatResponse->json('register.expected_cash'));
-        $this->assertEquals(25000.0, (float)$floatResponse->json('register.floats_in'));
-    }
 
-    public function test_cash_register_safe_drop_fails_with_invalid_pin_or_excess_amount(): void
-    {
-        $outlet = Outlet::create(['name' => 'Main Outlet', 'code' => 'OUT-01']);
-
-        $this->postJson('/api/cash-register/open', [
-            'opening_cash' => 30000.0,
-            'warehouse_id' => $outlet->id,
-            'warehouse_name' => $outlet->name,
-            'register_name' => 'Register 01',
-            'user_name' => 'Cashier Su Su',
-        ])->assertStatus(200);
-
-        $register = CashRegister::where('status', 'open')->first();
-
-        // 1. Wrong PIN -> 403 Forbidden
-        $this->postJson('/api/cash-register/transaction', [
-            'cash_register_id' => $register->id,
-            'type' => 'drop',
-            'amount' => 10000.0,
-            'reason' => 'Test invalid pin',
-            'manager_pin' => '0000',
-        ])->assertStatus(403);
-
-        // 2. Drop amount exceeding current till cash -> 422 Unprocessable
-        $this->postJson('/api/cash-register/transaction', [
-            'cash_register_id' => $register->id,
-            'type' => 'drop',
-            'amount' => 50000.0,
-            'reason' => 'Test excess drop',
-            'manager_pin' => '1234',
-        ])->assertStatus(422);
+        // Close register with opening 100,000 Ks -> variance is 0
+        $closeResponse = $this->postJson("/api/cash-register/close/{$register->id}", [
+            'closing_cash' => 100000.0,
+        ]);
+        $closeResponse->assertStatus(200);
+        $this->assertEquals(100000.0, (float)$closeResponse->json('register.expected_cash'));
+        $this->assertEquals(0.0, (float)$closeResponse->json('register.difference'));
     }
 
     public function test_two_step_inter_branch_transfer_dispatch_and_in_transit_receipt(): void

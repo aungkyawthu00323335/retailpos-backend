@@ -189,7 +189,7 @@ class RoleController extends Controller
                 'actions' => ['view', 'create'],
                 'special_actions' => [
                     ['key' => 'checkout', 'label' => 'POS Checkout', 'description' => 'Process point of sale checkout & submit transactions'],
-                    ['key' => 'discount', 'label' => 'Discount & Price Override', 'description' => 'Apply discounts and override unit prices above cashier threshold without manager PIN'],
+                    ['key' => 'discount', 'label' => 'Discount & Price Override', 'description' => 'Apply discounts and override unit prices in POS'],
                 ],
             ],
             [
@@ -199,7 +199,6 @@ class RoleController extends Controller
                 'actions' => ['view'],
                 'special_actions' => [
                     ['key' => 'open_close', 'label' => 'Open & Close Shift', 'description' => 'Start shift & submit till closing counts'],
-                    ['key' => 'safe_drop', 'label' => 'Safe Drop / Cash Drop', 'description' => 'Drop excess cash into store safe during shift'],
                     ['key' => 'view_expected', 'label' => 'View Expected Cash', 'description' => 'Show expected cash amount at shift close'],
                 ],
             ],

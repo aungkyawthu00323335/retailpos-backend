@@ -23,7 +23,6 @@ class Phase5EnterpriseFeaturesTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        Setting::set('manager_pin', '1234');
     }
 
     public function test_sale_voiding_restores_stock_and_reconciles_drawer_cash(): void

@@ -10364,18 +10364,15 @@ class ReportController extends Controller
             foreach (array_chunk($allRegIds, 400) as $idChunk) {
                 $txAggRows = DB::table('cash_register_transactions')
                     ->whereIn('cash_register_id', $idChunk)
+                    ->where('type', 'void_refund')
                     ->selectRaw("
                         cash_register_id,
-                        COALESCE(SUM(CASE WHEN type = 'float_in' THEN amount ELSE 0 END), 0) as float_in_total,
-                        COALESCE(SUM(CASE WHEN type IN ('drop', 'safe_drop') THEN amount ELSE 0 END), 0) as drop_total,
-                        COALESCE(SUM(CASE WHEN type = 'void_refund' THEN amount ELSE 0 END), 0) as void_refund_total
+                        COALESCE(SUM(amount), 0) as void_refund_total
                     ")
                     ->groupBy('cash_register_id')
                     ->get();
                 foreach ($txAggRows as $txAgg) {
                     $regTxByReg[(int)$txAgg->cash_register_id] = [
-                        'float_in' => (float)($txAgg->float_in_total ?? 0.0),
-                        'drop' => (float)($txAgg->drop_total ?? 0.0),
                         'void_refund' => (float)($txAgg->void_refund_total ?? 0.0),
                     ];
                 }
@@ -10693,8 +10690,6 @@ class ReportController extends Controller
             $branchCashRefunds = $ret ? (float)$ret->cash_refunds : 0.0;
             $branchCashPayouts = $exp ? (float)($exp->cash_expenses ?? 0.0) : 0.0;
             $cashPayouts = $branchCashPayouts;
-            $floatsIn = 0.0;
-            $cashDrops = 0.0;
             $voidRefunds = 0.0;
             $linkedCashPurchasesPaid = 0.0;
             $linkedCashPurchaseRefunds = 0.0;
@@ -10703,8 +10698,6 @@ class ReportController extends Controller
             $linkedCashPayouts = 0.0;
 
             foreach ($regIds as $rid) {
-                $floatsIn += (float)($regTxByReg[$rid]['float_in'] ?? 0.0);
-                $cashDrops += (float)($regTxByReg[$rid]['drop'] ?? 0.0);
                 $voidRefunds += (float)($regTxByReg[$rid]['void_refund'] ?? 0.0);
                 $linkedCashPurchasesPaid += (float)($regPurchaseCashMap[$rid]['cash_purchases_paid'] ?? 0.0);
                 $linkedCashPurchaseRefunds += (float)($regPurchaseCashMap[$rid]['cash_purchase_refunds'] ?? 0.0);
@@ -10732,8 +10725,8 @@ class ReportController extends Controller
                 $closingCash = round((float)$regSessions->sum(function ($r) {
                     return $r->closing_cash !== null ? (float)$r->closing_cash : (float)$r->expected_cash;
                 }), 2);
-                $linkedFormula = round($openingCash + $linkedCashSales + $floatsIn + $linkedCashPurchaseRefunds - $cashDrops - $linkedCashRefunds - $linkedCashPayouts - $linkedCashPurchasesPaid, 2);
-                $branchFormula = round($openingCash + $branchCashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $branchCashRefunds - $branchCashPayouts - $cashPurchasesPaid, 2);
+                $linkedFormula = round($openingCash + $linkedCashSales + $linkedCashPurchaseRefunds - $linkedCashRefunds - $linkedCashPayouts - $linkedCashPurchasesPaid, 2);
+                $branchFormula = round($openingCash + $branchCashSales + $cashPurchaseRefunds - $branchCashRefunds - $branchCashPayouts - $cashPurchasesPaid, 2);
                 $unlinkedCashPayouts = round(max(0.0, $branchCashPayouts - $linkedCashPayouts), 2);
                 $backOfficeCashNet = round($unlinkedCashPurchaseRefunds - $unlinkedCashPayouts - $unlinkedCashPurchasesPaid, 2);
                 // Keep Z-Report drawer columns 100% arithmetically consistent with frozen closed-shift expected_cash
@@ -10745,7 +10738,7 @@ class ReportController extends Controller
                     $cashPurchaseRefunds = round($linkedCashPurchaseRefunds, 2);
                 }
             } elseif ($regSessions->isNotEmpty()) {
-                $expectedCash = round($openingCash + $cashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $cashRefunds - $cashPayouts - $cashPurchasesPaid, 2);
+                $expectedCash = round($openingCash + $cashSales + $cashPurchaseRefunds - $cashRefunds - $cashPayouts - $cashPurchasesPaid, 2);
                 $closedVariance = (float)$regSessions
                     ->filter(fn($r) => strtolower((string)($r->status ?? '')) === 'closed' && $r->closing_cash !== null && $r->expected_cash !== null)
                     ->sum(fn($r) => (float)$r->closing_cash - (float)$r->expected_cash);
@@ -10852,8 +10845,6 @@ class ReportController extends Controller
                 'cash_sales' => round($cashSales, 2),
                 'cash_refunds' => round($cashRefunds, 2),
                 'cash_payouts' => round($cashPayouts, 2),
-                'floats_in' => round($floatsIn, 2),
-                'cash_drops' => round($cashDrops, 2),
                 'cash_purchases_paid' => round($cashPurchasesPaid, 2),
                 'cash_purchase_refunds' => round($cashPurchaseRefunds, 2),
                 'has_register_session' => $hasRegisterSession,
@@ -11091,25 +11082,22 @@ class ReportController extends Controller
             if (!$realRegs->isEmpty()) {
             $hasRegTxTable = $accounting->schemaHasTable('cash_register_transactions');
 
-            // Pre-fetch drawer transactions (float_in, drop, void_refund) in SQL SUM per chunk
+            // Pre-fetch cross-shift void_refund drawer transactions (Safe Drop / Float In decommissioned)
             $regTxAgg = [];
             if ($hasRegTxTable && !empty($realRegIds)) {
                 foreach (array_chunk($realRegIds, 400) as $idChunk) {
                     $txAggRows = DB::table('cash_register_transactions')
                         ->whereIn('cash_register_id', $idChunk)
+                        ->where('type', 'void_refund')
                         ->selectRaw("
                             cash_register_id,
-                            COALESCE(SUM(CASE WHEN type = 'float_in' THEN amount ELSE 0 END), 0) as float_in,
-                            COALESCE(SUM(CASE WHEN type IN ('drop', 'safe_drop') THEN amount ELSE 0 END), 0) as drop_amt,
-                            COALESCE(SUM(CASE WHEN type = 'void_refund' THEN amount ELSE 0 END), 0) as void_refund
+                            COALESCE(SUM(amount), 0) as void_refund
                         ")
                         ->groupBy('cash_register_id')
                         ->get();
                     foreach ($txAggRows as $tx) {
                         $rid = (int)$tx->cash_register_id;
                         $regTxAgg[$rid] = [
-                            'float_in' => (float)$tx->float_in,
-                            'drop' => (float)$tx->drop_amt,
                             'void_refund' => (float)$tx->void_refund,
                         ];
                     }
@@ -11519,9 +11507,6 @@ class ReportController extends Controller
                     }
                 }
 
-                $floatsIn = (float)($regTxAgg[$rid]['float_in'] ?? 0.0);
-                $cashDrops = (float)($regTxAgg[$rid]['drop'] ?? 0.0);
-
                 // Count strictly ACTUAL paid expenses attributed to this shift (never unpaid accrued amounts)
                 $shiftExpenses = $shiftExpensesByReg[$rid] ?? [];
                 $totalExpenses = 0.0;
@@ -11611,7 +11596,7 @@ class ReportController extends Controller
                     $closingCash = (float)($r->closing_cash ?? $expectedCash);
                     $variance = $r->cash_difference !== null ? (float)$r->cash_difference : round($closingCash - $expectedCash, 2);
                 } else {
-                    $expectedCash = round($openingCash + $cashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $cashRefunds - $cashExpenses - $cashPurchasesPaid, 2);
+                    $expectedCash = round($openingCash + $cashSales + $cashPurchaseRefunds - $cashRefunds - $cashExpenses - $cashPurchasesPaid, 2);
                     $closingCash = $r->closing_cash !== null ? (float)$r->closing_cash : $expectedCash;
                     $variance = $r->cash_difference !== null ? (float)$r->cash_difference : round($closingCash - $expectedCash, 2);
                 }
@@ -11683,8 +11668,6 @@ class ReportController extends Controller
                     'total_expenses' => round($totalExpenses, 2),
                     'cash_expenses' => round($cashExpenses, 2),
                     'digital_expenses' => round($totalExpenses - $cashExpenses, 2),
-                    'floats_in' => round($floatsIn, 2),
-                    'cash_drops' => round($cashDrops, 2),
                     'cash_purchases_paid' => round($cashPurchasesPaid, 2),
                     'cash_purchase_refunds' => round($cashPurchaseRefunds, 2),
                     'expected_cash' => round($expectedCash, 2),
@@ -12068,8 +12051,6 @@ class ReportController extends Controller
                 'total_expenses' => 0.0,
                 'cash_expenses' => 0.0,
                 'digital_expenses' => 0.0,
-                'floats_in' => 0.0,
-                'cash_drops' => 0.0,
                 'cash_purchases_paid' => 0.0,
                 'cash_purchase_refunds' => 0.0,
                 'expected_cash' => round($expCash, 2),
@@ -12100,8 +12081,6 @@ class ReportController extends Controller
         $totalCashRefundsSum = 0.0;
         $totalExpensesSum = 0.0;
         $totalCashExpensesSum = 0.0;
-        $totalFloatsInSum = 0.0;
-        $totalCashDropsSum = 0.0;
         $totalCashPurchasesPaidSum = 0.0;
         $totalCashPurchaseRefundsSum = 0.0;
         $totalExpectedCash = 0.0;
@@ -12123,8 +12102,6 @@ class ReportController extends Controller
             &$totalCashRefundsSum,
             &$totalExpensesSum,
             &$totalCashExpensesSum,
-            &$totalFloatsInSum,
-            &$totalCashDropsSum,
             &$totalCashPurchasesPaidSum,
             &$totalCashPurchaseRefundsSum,
             &$totalExpectedCash,
@@ -12144,8 +12121,6 @@ class ReportController extends Controller
             $totalCashRefundsSum += (float)($item['cash_refunds'] ?? 0.0);
             $totalExpensesSum += (float)$item['total_expenses'];
             $totalCashExpensesSum += (float)($item['cash_expenses'] ?? 0.0);
-            $totalFloatsInSum += (float)($item['floats_in'] ?? 0.0);
-            $totalCashDropsSum += (float)($item['cash_drops'] ?? 0.0);
             $totalCashPurchasesPaidSum += (float)($item['cash_purchases_paid'] ?? 0.0);
             $totalCashPurchaseRefundsSum += (float)($item['cash_purchase_refunds'] ?? 0.0);
             $totalExpectedCash += (float)$item['expected_cash'];
@@ -12705,14 +12680,12 @@ class ReportController extends Controller
             'cost_masked' => !$canViewCost,
             'total_opening_float' => $canViewCost ? round($totalOpeningCash, 2) : 0.0,
             'total_cash_sales' => round($totalCashSales, 2),
-            'total_floats_in' => round($totalFloatsInSum, 2),
-            'total_cash_drops' => round($totalCashDropsSum, 2),
             'total_cash_refunds' => round($totalCashRefundsSum, 2),
             'total_cash_expenses' => round($totalCashExpensesSum, 2),
             'total_cash_purchases_paid' => $canViewCost ? round($totalCashPurchasesPaidSum, 2) : 0.0,
             'total_cash_purchase_refunds' => $canViewCost ? round($totalCashPurchaseRefundsSum, 2) : 0.0,
             'net_cash_movement' => $canViewCost
-                ? round($totalCashSales + $totalFloatsInSum + $totalCashPurchaseRefundsSum - $totalCashDropsSum - $totalCashRefundsSum - $totalCashExpensesSum - $totalCashPurchasesPaidSum, 2)
+                ? round($totalCashSales + $totalCashPurchaseRefundsSum - $totalCashRefundsSum - $totalCashExpensesSum - $totalCashPurchasesPaidSum, 2)
                 : 0.0,
             'expected_cash' => $canViewCost ? round($totalExpectedCash, 2) : 0.0,
             'closing_cash' => $canViewCost ? round($totalClosingCash, 2) : 0.0,
@@ -13903,51 +13876,37 @@ class ReportController extends Controller
         $includeExpenses = true;
         $includePurchaseReturns = true;
         $includeSaleReturns = true;
-        $includeFloatIn = true;
-        $includeDrops = true;
         $includeVoidRefunds = true;
         if ($actLow === 'operating inflow' || $actLow === 'inflow') {
             $includePurchases = false;
             $includeExpenses = false;
             $includeSaleReturns = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
             $includeVoidRefunds = false;
         } elseif ($actLow === 'operating outflow' || $actLow === 'outflow') {
             $includeSales = false;
             $includePurchaseReturns = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
         } elseif ($actLow === 'sales' || $actLow === 'sale') {
             $includePurchases = false;
             $includeExpenses = false;
             $includePurchaseReturns = false;
             $includeSaleReturns = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
             $includeVoidRefunds = false;
         } elseif ($actLow === 'purchases' || $actLow === 'purchase') {
             $includeSales = false;
             $includeExpenses = false;
             $includePurchaseReturns = false;
             $includeSaleReturns = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
             $includeVoidRefunds = false;
         } elseif ($actLow === 'expenses' || $actLow === 'expense') {
             $includeSales = false;
             $includePurchases = false;
             $includePurchaseReturns = false;
             $includeSaleReturns = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
             $includeVoidRefunds = false;
         } elseif ($actLow === 'refunds' || $actLow === 'refund' || $actLow === 'operating flow refund') {
             $includeSales = false;
             $includePurchases = false;
             $includeExpenses = false;
-            $includeFloatIn = false;
-            $includeDrops = false;
         } elseif (in_array($actLow, ['financing', 'financing capital', 'financing & capital', 'capital', 'investing'], true)) {
             $includeSales = false;
             $includePurchases = false;
@@ -14817,7 +14776,7 @@ class ReportController extends Controller
             $scanPayloadDocs($retQuery, 'sale_return', false, 'refund_tender', true, $includeSaleReturns);
         }
 
-        // 3b. Cash Register Drawer Flows (float_in, drop/safe_drop -> Financing; void_refund -> Operating Refund)
+        // 3b. Cross-Shift Void Cash Refunds (Operating Refund Outflow — Safe Drop / Float In decommissioned and excluded from business Cash Flow)
         if ($accounting->schemaHasTable('cash_register_transactions') && $accounting->schemaHasTable('cash_registers') && ($pmLower === null || $pmLower === 'cash')) {
             $hasCrtUserId = $accounting->schemaHasColumn('cash_register_transactions', 'user_id');
             $hasCrtAuthorizedBy = $accounting->schemaHasColumn('cash_register_transactions', 'authorized_by');
@@ -14831,11 +14790,11 @@ class ReportController extends Controller
                 : ($hasCrtAuthorizedBy
                     ? "COALESCE(NULLIF(TRIM(crt.authorized_by), ''), cr.user_name, 'Super Admin')"
                     : "COALESCE(cr.user_name, 'Super Admin')");
-            $buildCrtQ = function (bool $isPrior, array $types) use ($applyWh, $applyUserSql, $applySearchSql, $priorStartDateTime, $startDt, $endDt, $hasCrtUserId, $crtUserCols) {
+            $buildCrtQ = function (bool $isPrior) use ($applyWh, $applyUserSql, $applySearchSql, $priorStartDateTime, $startDt, $endDt, $hasCrtUserId, $crtUserCols) {
                 $q = DB::table('cash_register_transactions as crt')
                     ->join('cash_registers as cr', 'crt.cash_register_id', '=', 'cr.id')
                     ->where('crt.amount', '>', 0.0001)
-                    ->whereIn('crt.type', $types);
+                    ->where('crt.type', 'void_refund');
                 if ($hasCrtUserId) {
                     $q->leftJoin('users as u', 'crt.user_id', '=', 'u.id');
                 }
@@ -14852,56 +14811,27 @@ class ReportController extends Controller
             };
 
             if (!$fastPageOnly && $priorStartDateTime !== null) {
-                $priorCrt = $buildCrtQ(true, ['float_in', 'drop', 'safe_drop', 'void_refund'])
-                    ->selectRaw("
-                        COALESCE(SUM(CASE WHEN crt.type = 'float_in' THEN crt.amount ELSE 0 END), 0) as fin_in,
-                        COALESCE(SUM(CASE WHEN crt.type IN ('drop', 'safe_drop', 'void_refund') THEN crt.amount ELSE 0 END), 0) as fin_out
-                    ")->first();
-                $openingBalance += ((float)($priorCrt->fin_in ?? 0) - (float)($priorCrt->fin_out ?? 0));
+                $priorVoidRef = (float)($buildCrtQ(true)->sum('crt.amount') ?? 0);
+                $openingBalance -= $priorVoidRef;
             }
 
-            $activeCrtTypes = [];
-            if ($includeFloatIn) $activeCrtTypes[] = 'float_in';
-            if ($includeDrops) {
-                $activeCrtTypes[] = 'drop';
-                $activeCrtTypes[] = 'safe_drop';
-            }
-            if ($includeVoidRefunds) $activeCrtTypes[] = 'void_refund';
-
-            if (!empty($activeCrtTypes)) {
-                $crtPeriodQ = $buildCrtQ(false, $activeCrtTypes);
+            if ($includeVoidRefunds) {
+                $crtPeriodQ = $buildCrtQ(false);
                 if (!$fastPageOnly) {
                     if (!$skipSummary) {
                         foreach ((clone $crtPeriodQ)
-                            ->selectRaw("crt.type, SUBSTRING(crt.created_at, 1, 10) as day_date, SUM(crt.amount) as amt, COUNT(*) as cnt")
-                            ->groupBy('crt.type', DB::raw("SUBSTRING(crt.created_at, 1, 10)"))
+                            ->selectRaw("SUBSTRING(crt.created_at, 1, 10) as day_date, SUM(crt.amount) as amt, COUNT(*) as cnt")
+                            ->groupBy(DB::raw("SUBSTRING(crt.created_at, 1, 10)"))
                             ->get() as $crtRow) {
                             $amt = (float)$crtRow->amt;
                             $cnt = (int)$crtRow->cnt;
                             $dKey = (string)$crtRow->day_date;
                             $precomputedSqlCount += $cnt;
-                            if ($crtRow->type === 'float_in') {
-                                $financingInflows += $amt;
-                                $dailyFinInArr[$dKey] = ($dailyFinInArr[$dKey] ?? 0.0) + $amt;
-                                $tenderTotalsMap['Cash'] = ($tenderTotalsMap['Cash'] ?? 0.0) + $amt;
-                                $tenderCountsMap['Cash'] = ($tenderCountsMap['Cash'] ?? 0) + $cnt;
-                            } elseif ($crtRow->type === 'void_refund') {
-                                $refundsPaid += $amt;
-                                $dailyRefundsArr[$dKey] = ($dailyRefundsArr[$dKey] ?? 0.0) + $amt;
-                            } else {
-                                $financingOutflows += $amt;
-                                $dailyFinOutArr[$dKey] = ($dailyFinOutArr[$dKey] ?? 0.0) + $amt;
-                            }
+                            $refundsPaid += $amt;
+                            $dailyRefundsArr[$dKey] = ($dailyRefundsArr[$dKey] ?? 0.0) + $amt;
                         }
                     } else {
-                        $crtAgg = (clone $crtPeriodQ)->selectRaw("
-                            COALESCE(SUM(CASE WHEN crt.type = 'float_in' THEN crt.amount ELSE 0 END), 0) as fin_in,
-                            COALESCE(SUM(CASE WHEN crt.type IN ('drop', 'safe_drop') THEN crt.amount ELSE 0 END), 0) as fin_out,
-                            COALESCE(SUM(CASE WHEN crt.type = 'void_refund' THEN crt.amount ELSE 0 END), 0) as v_ref
-                        ")->first();
-                        $financingInflows += (float)($crtAgg->fin_in ?? 0);
-                        $financingOutflows += (float)($crtAgg->fin_out ?? 0);
-                        $refundsPaid += (float)($crtAgg->v_ref ?? 0);
+                        $refundsPaid += (float)((clone $crtPeriodQ)->sum('crt.amount') ?? 0);
                     }
                 }
 
@@ -14910,14 +14840,14 @@ class ReportController extends Controller
                         'crt.id',
                         DB::raw("COALESCE(cr.reference_no, 'CR-TXN') as reference_no"),
                         'crt.created_at as date',
-                        DB::raw("CASE WHEN crt.type = 'void_refund' THEN 'sale_return' ELSE 'capital' END as type"),
-                        DB::raw("CASE WHEN crt.type = 'float_in' THEN 'Cash Float In' WHEN crt.type = 'void_refund' THEN 'Void Cash Refund' ELSE 'Cash / Safe Drop' END as type_label"),
-                        DB::raw("CASE WHEN crt.type = 'void_refund' THEN 'Operating' ELSE 'Financing' END as activity"),
+                        DB::raw("'sale_return' as type"),
+                        DB::raw("'Void Cash Refund' as type_label"),
+                        DB::raw("'Operating' as activity"),
                         DB::raw("COALESCE(NULLIF(TRIM(crt.reason), ''), cr.register_name, 'Cash Drawer') as party_name"),
                         'cr.warehouse_name',
                         DB::raw("'Cash' as payment_method"),
-                        DB::raw("CASE WHEN crt.type = 'float_in' THEN crt.amount ELSE 0 END as amount_in"),
-                        DB::raw("CASE WHEN crt.type = 'float_in' THEN 0 ELSE crt.amount END as amount_out"),
+                        DB::raw("0 as amount_in"),
+                        'crt.amount as amount_out',
                         DB::raw("{$crtCreatedByExpr} as created_by"),
                         DB::raw("'Cashier' as user_role"),
                         DB::raw("'Completed' as status"),
@@ -18865,16 +18795,15 @@ class ReportController extends Controller
                 foreach (array_chunk($allOpenRegIds, 400) as $idChunk) {
                     foreach (DB::table('cash_register_transactions')
                         ->whereIn('cash_register_id', $idChunk)
+                        ->where('type', 'void_refund')
                         ->selectRaw("
                             cash_register_id,
-                            COALESCE(SUM(CASE WHEN type = 'float_in' THEN amount ELSE 0 END), 0) as fi,
-                            COALESCE(SUM(CASE WHEN type IN ('drop', 'safe_drop', 'void_refund') THEN amount ELSE 0 END), 0) as dr
+                            COALESCE(SUM(amount), 0) as vr
                         ")
                         ->groupBy('cash_register_id')
                         ->get() as $txAgg) {
                         $openRegTxByReg[(int)$txAgg->cash_register_id] = [
-                            'fi' => (float)($txAgg->fi ?? 0.0),
-                            'dr' => (float)($txAgg->dr ?? 0.0),
+                            'vr' => (float)($txAgg->vr ?? 0.0),
                         ];
                     }
                 }
@@ -19004,27 +18933,25 @@ class ReportController extends Controller
                 $openExpected = 0.0;
                 if ($openCount > 0) {
                     $openRegIds = $openRegIdsByKey[$key] ?? [];
-                    $floatsIn = 0.0;
-                    $cashDrops = 0.0;
+                    $openVoidRefunds = 0.0;
                     $openCashExpenses = 0.0;
                     $openRegCashDirect = 0.0;
                     $openCashRefundsDirect = 0.0;
                     $openCashPoPaid = 0.0;
                     $openCashPrRefund = 0.0;
                     foreach ($openRegIds as $orid) {
-                        $floatsIn += (float)($openRegTxByReg[$orid]['fi'] ?? 0.0);
-                        $cashDrops += (float)($openRegTxByReg[$orid]['dr'] ?? 0.0);
+                        $openVoidRefunds += (float)($openRegTxByReg[$orid]['vr'] ?? 0.0);
                         $openCashExpenses += (float)($openRegExpByReg[$orid] ?? 0.0);
                         $openRegCashDirect += (float)($openRegCashSalesByReg[$orid] ?? 0.0);
                         $openCashRefundsDirect += (float)($openCashRefundsByReg[$orid] ?? 0.0);
                         $openCashPoPaid += (float)($openRegPurchCashMap[$orid]['cash_purchases_paid'] ?? 0.0);
                         $openCashPrRefund += (float)($openRegPurchCashMap[$orid]['cash_purchase_refunds'] ?? 0.0);
                     }
-                    $openCashRefunds = $openCashRefundsDirect + (float)($openCashRefundsByKey[$key] ?? 0.0);
+                    $openCashRefunds = $openCashRefundsDirect + $openVoidRefunds + (float)($openCashRefundsByKey[$key] ?? 0.0);
                     $openCashBase = $openRegCashDirect > 0.0001
                         ? $openRegCashDirect
                         : ($closedCount === 0 ? $grossCash : 0.0);
-                    $openExpected = round((float)$reg->open_opening_cash + $openCashBase + $floatsIn + $openCashPrRefund - $cashDrops - $openCashRefunds - $openCashExpenses - $openCashPoPaid, 2);
+                    $openExpected = round((float)$reg->open_opening_cash + $openCashBase + $openCashPrRefund - $openCashRefunds - $openCashExpenses - $openCashPoPaid, 2);
                 }
 
                 if ($closedCount > 0 && $openCount > 0) {

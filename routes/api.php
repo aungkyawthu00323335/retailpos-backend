@@ -277,12 +277,10 @@ Route::get('cash-register/status', [CashRegisterController::class, 'status'])->m
 Route::post('cash-register/open', [CashRegisterController::class, 'open'])->middleware('permission:cash_register.open_close');
 Route::get('cash-register/details/{id?}', [CashRegisterController::class, 'details'])->middleware('permission:cash_register.view');
 Route::post('cash-register/close/{id?}', [CashRegisterController::class, 'close'])->middleware('permission:cash_register.open_close');
-Route::post('cash-register/transaction', [CashRegisterController::class, 'recordTransaction'])->middleware('permission:cash_register.safe_drop');
 
 // General Settings, Multi-Currency, Voucher & Prefix Settings
 Route::get('settings/security-policy', [SettingController::class, 'getSecurityPolicy'])->middleware('permission');
 Route::post('settings/verify-delete-pin', [SettingController::class, 'verifyDeletePin'])->middleware(['permission', 'throttle:10,1']);
-Route::post('settings/verify-manager-pin', [SettingController::class, 'verifyManagerPin'])->middleware(['permission', 'throttle:10,1']);
 Route::get('settings', [SettingController::class, 'getSettings'])->middleware('permission:general_settings.view,voucher_settings.view,prefix_settings.view');
 Route::post('settings', [SettingController::class, 'updateSettings'])->middleware('permission:general_settings.update,voucher_settings.update,prefix_settings.update');
 Route::post('currencies/{id}/set-default', [CurrencyController::class, 'setDefault'])->middleware('permission:currencies.update');

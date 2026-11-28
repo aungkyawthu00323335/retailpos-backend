@@ -17,12 +17,10 @@ class CashRegisterTransaction extends Model
         'amount',
         'reason',
         'authorized_by',
-        'manager_pin_verified',
     ];
 
     protected $casts = [
         'amount' => 'float',
-        'manager_pin_verified' => 'boolean',
     ];
 
     public function cashRegister()

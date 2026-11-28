@@ -370,114 +370,6 @@ class CashRegisterController extends Controller
         return $response;
     }
 
-    public function recordTransaction(Request $request)
-    {
-        $validated = $request->validate([
-            'cash_register_id' => 'nullable|integer',
-            'type' => 'required|string|in:drop,float_in',
-            'amount' => 'required|numeric|min:0.01',
-            'reason' => 'required|string|min:3|max:255',
-            'manager_pin' => 'required|string',
-        ]);
-
-        if (!app(PurchaseAccountingService::class)->verifyManagerPin($validated['manager_pin'])) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Invalid Manager PIN. Authorization failed.',
-            ], 403);
-        }
-
-        $user = $this->resolveAuthUser($request);
-        $authorizerName = $user?->name ?? 'Store Manager';
-
-        return DB::transaction(function () use ($request, $validated, $user, $authorizerName) {
-            $register = null;
-            if (!empty($validated['cash_register_id'])) {
-                $register = CashRegister::lockForUpdate()->find($validated['cash_register_id']);
-                if ($register) {
-                    $this->assertRegisterAccess($request, $user, $register);
-                }
-            }
-
-            if (!$register) {
-                $query = CashRegister::whereIn('status', self::OPEN_STATUSES);
-                $this->applyRegisterScopeFilter($query, $request, $user, true);
-                $register = $query->orderBy('id', 'desc')->lockForUpdate()->first();
-            }
-
-            if (!$register || !in_array(strtolower(trim((string)$register->status)), ['open', 'opened'], true)) {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Active open cash register not found.',
-                ], 404);
-            }
-
-            // Single-pass shift computation (avoids running buildRegisterDetailsPayload twice under lockForUpdate)
-            $currentPayload = $this->buildRegisterDetailsPayload($register, $user, true);
-            $currentExpectedCash = (float)($currentPayload['expected_cash'] ?? 0);
-            $txAmount = round((float)$validated['amount'], 2);
-            $canViewExpected = $user ? $user->hasPermission('cash_register.view_expected') : false;
-
-            if ($validated['type'] === 'drop' && $txAmount > $currentExpectedCash + 0.005) {
-                $dropErrMsg = $canViewExpected
-                    ? ('Safe drop amount (' . number_format($txAmount) . ' Ks) cannot exceed current drawer cash (' . number_format($currentExpectedCash) . ' Ks).')
-                    : 'Safe drop amount exceeds available drawer cash.';
-                return response()->json([
-                    'status' => 'error',
-                    'message' => $dropErrMsg,
-                ], 422);
-            }
-
-            $tx = CashRegisterTransaction::create([
-                'cash_register_id' => $register->id,
-                'type' => $validated['type'],
-                'amount' => $txAmount,
-                'reason' => $validated['reason'],
-                'authorized_by' => $authorizerName,
-                'manager_pin_verified' => true,
-            ]);
-
-            $delta = $validated['type'] === 'float_in' ? $txAmount : -$txAmount;
-            $newExpectedCash = round($currentExpectedCash + $delta, 2);
-            $register->update(['expected_cash' => $newExpectedCash]);
-
-            // Update payload in memory instead of re-querying all shift tables a second time
-            if ($validated['type'] === 'float_in') {
-                $currentPayload['floats_in'] = round((float)($currentPayload['floats_in'] ?? 0) + $txAmount, 2);
-            } else {
-                $newDrops = round((float)($currentPayload['cash_drops'] ?? 0) + $txAmount, 2);
-                $currentPayload['cash_drops'] = $newDrops;
-                $currentPayload['safe_drops'] = $newDrops;
-            }
-            $currentPayload['expected_cash'] = $newExpectedCash;
-            $currentPayload['closing_cash'] = $newExpectedCash;
-            $currentPayload['difference'] = 0.0;
-            if (!$canViewExpected) {
-                $currentPayload = $this->applyBlindCountMask($currentPayload, true);
-            }
-            $existingTxList = is_iterable($currentPayload['register_transactions'] ?? null)
-                ? collect($currentPayload['register_transactions'])->all()
-                : [];
-            array_unshift($existingTxList, [
-                'id' => (int)$tx->id,
-                'type' => $tx->type,
-                'amount' => (float)$tx->amount,
-                'reason' => $tx->reason ?? '',
-                'authorized_by' => $tx->authorized_by ?? '',
-                'manager_pin_verified' => (bool)$tx->manager_pin_verified,
-                'created_at' => (string)$tx->created_at,
-            ]);
-            $currentPayload['register_transactions'] = $existingTxList;
-
-            return $this->noStoreJson([
-                'status' => 'success',
-                'message' => ($validated['type'] === 'drop' ? 'Safe drop' : 'Float addition') . ' recorded successfully',
-                'transaction' => $tx,
-                'register' => $currentPayload,
-            ]);
-        });
-    }
-
     /**
      * Normalize payment method names to eliminate generic "Digital / Mobile"
      * and accurately show individual tender types (KBZPay, WavePay, KPay, Card, Cash, etc.)
@@ -545,9 +437,6 @@ class CashRegisterController extends Controller
             'total_expenses' => 0.0,
             'cash_expenses' => 0.0,
             'digital_expenses' => 0.0,
-            'floats_in' => 0.0,
-            'cash_drops' => 0.0,
-            'safe_drops' => 0.0,
             'expected_cash' => $hideExpected ? null : $openingCash,
             'closing_cash' => $hideExpected ? null : $openingCash,
             'difference' => $hideExpected ? null : 0.0,
@@ -990,24 +879,17 @@ class CashRegisterController extends Controller
             }
         }
 
-        // 5. Query till safe drops & float additions for this register
+        // 5. Query cross-shift void_refund drawer transactions (Safe Drop / Float In module decommissioned)
         $registerTxList = DB::table('cash_register_transactions')
             ->where('cash_register_id', $register->id)
+            ->where('type', 'void_refund')
             ->orderBy('id', 'desc')
             ->get();
 
-        $floatsIn = 0.0;
-        $cashDrops = 0.0;
         foreach ($registerTxList as $rtx) {
             $amt = (float)($rtx->amount ?? 0);
-            if ($rtx->type === 'float_in') {
-                $floatsIn += $amt;
-            } elseif ($rtx->type === 'drop' || $rtx->type === 'safe_drop') {
-                $cashDrops += $amt;
-            } elseif ($rtx->type === 'void_refund') {
-                $cashRefunds += $amt;
-                $totalRefunds += $amt;
-            }
+            $cashRefunds += $amt;
+            $totalRefunds += $amt;
         }
 
         // 5b. Query linked Cash Purchases Paid (outflow) & Cash Purchase Return Refunds (inflow) on this register
@@ -1016,10 +898,10 @@ class CashRegisterController extends Controller
         $cashPurchaseRefunds = $purchaseCashFlow['cash_purchase_refunds'];
 
         $openingCash = (float)$register->opening_cash;
-        // Accurate GAAP/IFRS Till Reconciliation Formula:
-        // Expected Cash = Opening Cash + Net Cash Sales + Floats In + Cash Purchase Refunds - Safe Drops - Cash Refunds - Cash Expenses - Cash Purchases Paid
+        // Accurate GAAP/IFRS Till Reconciliation Formula (Safe Drop / Float In decommissioned):
+        // Expected Cash = Opening Cash + Net Cash Sales + Cash Purchase Refunds - Cash Refunds - Cash Expenses - Cash Purchases Paid
         $isClosedReg = !in_array(strtolower(trim((string)$register->status)), ['open', 'opened'], true);
-        $recomputedExpected = round($openingCash + $cashSales + $floatsIn + $cashPurchaseRefunds - $cashDrops - $cashRefunds - $cashExpenses - $cashPurchasesPaid, 2);
+        $recomputedExpected = round($openingCash + $cashSales + $cashPurchaseRefunds - $cashRefunds - $cashExpenses - $cashPurchasesPaid, 2);
         // Closed shift expected_cash stays frozen at closing snapshot (prevents retroactive mutation)
         $expectedCash = ($isClosedReg && $register->expected_cash !== null)
             ? (float)$register->expected_cash
@@ -1093,9 +975,6 @@ class CashRegisterController extends Controller
             'total_expenses' => $hideExpected ? null : round($totalExpenses, 2),
             'cash_expenses' => $hideExpected ? null : round($cashExpenses, 2),
             'digital_expenses' => round($digitalExpenses, 2),
-            'floats_in' => $hideExpected ? null : round($floatsIn, 2),
-            'cash_drops' => $hideExpected ? null : round($cashDrops, 2),
-            'safe_drops' => $hideExpected ? null : round($cashDrops, 2),
             'expected_cash' => $hideExpected ? null : round($expectedCash, 2),
             'closing_cash' => $hideExpected ? null : round($closingCash, 2),
             'difference' => $hideExpected ? null : round($difference, 2),
@@ -1129,7 +1008,6 @@ class CashRegisterController extends Controller
                     'amount' => (float)$rtx->amount,
                     'reason' => $rtx->reason ?? '',
                     'authorized_by' => $rtx->authorized_by ?? '',
-                    'manager_pin_verified' => (bool)$rtx->manager_pin_verified,
                     'created_at' => (string)$rtx->created_at,
                 ];
             })->values(),
@@ -1152,9 +1030,6 @@ class CashRegisterController extends Controller
             'cash_purchase_refunds',
             'total_expenses',
             'cash_expenses',
-            'floats_in',
-            'cash_drops',
-            'safe_drops',
             'expected_cash',
             'difference',
         ];

@@ -1380,18 +1380,6 @@ class PurchaseAccountingService
     }
 
     /**
-     * Verify manager authorization PIN against configured Setting::get('manager_pin').
-     */
-    public function verifyManagerPin(?string $pin): bool
-    {
-        if ($pin === null || $pin === '') {
-            return false;
-        }
-        $expected = (string)Setting::get('manager_pin', '1234');
-        return hash_equals($expected, (string)$pin);
-    }
-
-    /**
      * Reject document mutations or deletions that would retroactively alter any closed CashRegister's cash balance.
      *
      * @param array<int, float> $beforeCashByReg

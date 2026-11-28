@@ -1467,12 +1467,11 @@ class SaleReturnController extends Controller
                 && $totals['paid_amount'] > 0.001
                 && !$authUser->hasPermission('sale_returns.pay')
                 && !$authUser->hasPermission('sales.refund')
-                && !$accountingService->verifyManagerPin($request->input('manager_pin'))
             ) {
                 DB::rollBack();
                 return response()->json([
                     'status' => 'error',
-                    'message' => 'Unauthorized. Issuing a sale return refund requires sale_returns.pay, sales.refund, or Manager PIN.',
+                    'message' => 'Unauthorized. Issuing a sale return refund requires sale_returns.pay or sales.refund permission.',
                 ], 403);
             }
             $userId = $validated['user_id'] ?? $authUser?->id;
@@ -1742,12 +1741,11 @@ class SaleReturnController extends Controller
                     && !$authUser->hasPermission('sale_returns.void')
                     && !$authUser->hasPermission('sale_returns.delete')
                     && !$authUser->hasPermission('sales.void')
-                    && !$accountingService->verifyManagerPin($request->input('manager_pin'))
                 ) {
                     DB::rollBack();
                     return response()->json([
                         'status' => 'error',
-                        'message' => 'Unauthorized. Voiding a sale return requires void/delete permission or Manager PIN.',
+                        'message' => 'Unauthorized. Voiding a sale return requires sale_returns.void, sale_returns.delete, or sales.void permission.',
                     ], 403);
                 }
 
@@ -1804,12 +1802,11 @@ class SaleReturnController extends Controller
                 && !(method_exists($authUser, 'isSuperAdmin') && $authUser->isSuperAdmin())
                 && !$authUser->hasPermission('sale_returns.pay')
                 && !$authUser->hasPermission('sales.refund')
-                && !$accountingService->verifyManagerPin($request->input('manager_pin'))
             ) {
                 DB::rollBack();
                 return response()->json([
                     'status' => 'error',
-                    'message' => 'Unauthorized. Issuing or modifying sale return refunds requires sale_returns.pay, sales.refund, or Manager PIN.',
+                    'message' => 'Unauthorized. Issuing or modifying sale return refunds requires sale_returns.pay or sales.refund permission.',
                 ], 403);
             }
 

@@ -1269,7 +1269,6 @@ class QuotationController extends Controller
             'received_amount'            => 'nullable|numeric|min:0',
             'change_amount'              => 'nullable|numeric|min:0',
             'cash_register_id'           => 'nullable|integer|min:1',
-            'manager_pin'                => 'nullable|string|max:50',
             'payments'                   => 'nullable|array',
             'payments.*.amount'          => 'required_with:payments|numeric|min:0.01',
             'payments.*.payment_type'    => 'nullable|string|max:100',
@@ -1632,14 +1631,12 @@ class QuotationController extends Controller
                 }
             }
 
-            // 🛡️ Guard 3: Below-Cost Selling Guard
-            $managerPin = $request->input('manager_pin');
+            // 🛡️ Guard 3: Below-Cost Selling Guard (RBAC/Role only — Manager PIN decommissioned)
             $authRole = $authUser
                 ? ($authUser->roleModel?->name ?? ($authUser->role ?? $currentUserRole))
                 : $currentUserRole;
             $isManagerAuthorized = ($authUser && $authUser->isSuperAdmin())
-                || in_array(strtolower(trim((string)$authRole)), ['super admin', 'admin', 'manager'], true)
-                || $purchaseAccounting->verifyManagerPin($managerPin !== null ? (string)$managerPin : null);
+                || in_array(strtolower(trim((string)$authRole)), ['super admin', 'admin', 'manager'], true);
 
             if (!$isManagerAuthorized) {
                 $totalEstimatedBaseCost = 0.0;
@@ -1669,7 +1666,7 @@ class QuotationController extends Controller
                         $costStr = number_format($costPrice, 2);
                         $priceStr = number_format($effBasePrice, 2);
                         $pName = $it->product_name;
-                        $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                        $msg = "ကုန်ပစ္စည်း '{$pName}' ကို အရင်းဈေး ({$costStr}) အောက် လျှော့ချရောင်းချခွင့်မပြုပါ။ (လက်ရှိရောင်းဈေး: {$priceStr}). Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                         DB::rollBack();
                         return response()->json([
                             'status' => 'error',
@@ -1691,7 +1688,7 @@ class QuotationController extends Controller
                 if ($totalEstimatedBaseCost > 0 && $orderNetRevenue < ($totalEstimatedBaseCost - 0.01)) {
                     $costStr = number_format($totalEstimatedBaseCost, 2);
                     $revStr = number_format($orderNetRevenue, 2);
-                    $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းစရိတ် ({$costStr}) အောက် လျော့နည်းနေပါသည်။ မန်နေဂျာ PIN ခွင့်ပြုချက် လိုအပ်ပါသည်။";
+                    $msg = "ဘောင်ချာတစ်ခုလုံး၏ အသားတင်ရောင်းရငွေ ({$revStr}) သည် စုစုပေါင်းအရင်းစရိတ် ({$costStr}) အောက် လျော့နည်းနေပါသည်။ Admin သို့မဟုတ် Manager အကောင့် ခွင့်ပြုချက် လိုအပ်ပါသည်။";
                     DB::rollBack();
                     return response()->json([
                         'status' => 'error',

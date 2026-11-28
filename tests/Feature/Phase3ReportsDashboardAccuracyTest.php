@@ -778,6 +778,15 @@ class Phase3ReportsDashboardAccuracyTest extends TestCase
             ],
         ]);
 
+        // All-activity Cash Flow must ALSO exclude legacy float_in (300) and safe_drop (200) -> pure treasury inflows (500) & outflows (120)
+        $allCf = $this->withToken($this->admin->api_token)
+            ->getJson("/api/reports/cash-flow?warehouse={$this->wh1->id}&start_date={$day}&end_date={$day}&activity=All")
+            ->assertStatus(200);
+        $this->assertEquals(2, (int)$allCf->json('pagination.total'));
+        $this->assertEqualsWithDelta(500.0, (float)$allCf->json('summary.total_inflow'), 0.01);
+        $this->assertEqualsWithDelta(120.0, (float)$allCf->json('summary.total_outflow'), 0.01);
+        $this->assertEqualsWithDelta(380.0, (float)$allCf->json('summary.net_cash_flow'), 0.01);
+
         // Operating Inflow must return ONLY Sale (500), excluding Float In (300)
         $opIn = $this->withToken($this->admin->api_token)
             ->getJson("/api/reports/cash-flow?warehouse={$this->wh1->id}&start_date={$day}&end_date={$day}&activity=Operating+Inflow")

@@ -1118,12 +1118,10 @@ class FullAccountingRemediationP0P1P2Test extends TestCase
 
     public function test_review_blind_count_masking_on_record_transaction_and_close(): void
     {
-        \App\Models\Setting::set('manager_pin', '9999');
-
         $cashierRole = Role::create([
             'name' => 'Blind Cashier Strict',
             'slug' => 'blind_cashier_strict_' . uniqid(),
-            'permissions' => ['cash_register.view', 'cash_register.open_close', 'cash_register.safe_drop', 'pos.view'],
+            'permissions' => ['cash_register.view', 'cash_register.open_close', 'pos.view'],
             'status' => 'active',
         ]);
         $cashier = User::create([
@@ -1176,34 +1174,27 @@ class FullAccountingRemediationP0P1P2Test extends TestCase
             'change_amount' => 0.0,
         ]);
 
-        // 1. Over-limit drop 422 message MUST NOT leak exact drawer cash (1,250) to blind cashier
-        $overDrop = $this->withToken($cashier->api_token)->postJson('/api/cash-register/transaction', [
+        // 1. Safe drop endpoint is decommissioned (404/405)
+        $txRes = $this->withToken($cashier->api_token)->postJson('/api/cash-register/transaction', [
             'cash_register_id' => $reg->id,
             'type' => 'drop',
-            'amount' => 9999.0,
-            'reason' => 'Attempt over drop',
-            'manager_pin' => '9999',
-        ])->assertStatus(422);
-        $this->assertStringNotContainsString('1,250', (string)$overDrop->json('message'));
-
-        // 2. Float-in response MUST redact closing_cash, expected_cash, cash_sales, floats_in, payment_breakdown[0].amount
-        $floatRes = $this->withToken($cashier->api_token)->postJson('/api/cash-register/transaction', [
-            'cash_register_id' => $reg->id,
-            'type' => 'float_in',
             'amount' => 100.0,
-            'reason' => 'Mid-shift change float',
-            'manager_pin' => '9999',
-        ])->assertStatus(200);
-        $this->assertTrue((bool)$floatRes->json('register.blind_count_masked'));
-        $this->assertNull($floatRes->json('register.expected_cash'));
-        $this->assertNull($floatRes->json('register.closing_cash'));
-        $this->assertNull($floatRes->json('register.difference'));
-        $this->assertNull($floatRes->json('register.cash_sales'));
-        $this->assertNull($floatRes->json('register.floats_in'));
-        $this->assertNull($floatRes->json('register.cash_drops'));
-        $this->assertNull($floatRes->json('register.total_collections'));
-        $this->assertNull($floatRes->json('register.total_payment'));
-        $this->assertNull($floatRes->json('register.payment_breakdown.0.amount'));
+            'reason' => 'Attempt decommissioned safe drop',
+        ]);
+        $this->assertContains($txRes->status(), [404, 405]);
+
+        // 2. Open register status response MUST redact closing_cash, expected_cash, cash_sales, payment_breakdown[0].amount
+        $statusRes = $this->withToken($cashier->api_token)
+            ->getJson("/api/cash-register/status?cash_register_id={$reg->id}")
+            ->assertStatus(200);
+        $this->assertTrue((bool)$statusRes->json('register.blind_count_masked'));
+        $this->assertNull($statusRes->json('register.expected_cash'));
+        $this->assertNull($statusRes->json('register.closing_cash'));
+        $this->assertNull($statusRes->json('register.difference'));
+        $this->assertNull($statusRes->json('register.cash_sales'));
+        $this->assertNull($statusRes->json('register.total_collections'));
+        $this->assertNull($statusRes->json('register.total_payment'));
+        $this->assertNull($statusRes->json('register.payment_breakdown.0.amount'));
 
         // 3. Close response for blind cashier MUST keep user's submitted closing_cash while masking expected_cash, difference & cash scalars
         $closeRes = $this->withToken($cashier->api_token)->postJson("/api/cash-register/close/{$reg->id}", [
@@ -1215,7 +1206,6 @@ class FullAccountingRemediationP0P1P2Test extends TestCase
         $this->assertNull($closeRes->json('register.expected_cash'));
         $this->assertNull($closeRes->json('register.difference'));
         $this->assertNull($closeRes->json('register.cash_sales'));
-        $this->assertNull($closeRes->json('register.floats_in'));
         $this->assertNull($closeRes->json('register.payment_breakdown.0.amount'));
     }
 

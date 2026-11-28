@@ -42,7 +42,7 @@ class RoleAndUserSeeder extends Seeder
             // 6. Sales & POS
             'sales.view', 'sales.create', 'sales.update', 'sales.delete', 'sales.void', 'sales.refund', 'sales.pay', 'sales.export',
             'pos.view', 'pos.create', 'pos.checkout', 'pos.discount',
-            'cash_register.view', 'cash_register.open_close', 'cash_register.safe_drop', 'cash_register.view_expected',
+            'cash_register.view', 'cash_register.open_close', 'cash_register.view_expected',
             'sale_returns.view', 'sale_returns.create', 'sale_returns.update', 'sale_returns.delete', 'sale_returns.pay', 'sale_returns.export',
 
             // 7. Transfers
@@ -137,7 +137,7 @@ class RoleAndUserSeeder extends Seeder
             'purchase_returns.view', 'purchase_returns.create', 'purchase_returns.update', 'purchase_returns.delete', 'purchase_returns.pay', 'purchase_returns.export',
             'sales.view', 'sales.create', 'sales.update', 'sales.delete', 'sales.void', 'sales.refund', 'sales.pay', 'sales.export',
             'pos.view', 'pos.create', 'pos.checkout', 'pos.discount',
-            'cash_register.view', 'cash_register.open_close', 'cash_register.safe_drop', 'cash_register.view_expected',
+            'cash_register.view', 'cash_register.open_close', 'cash_register.view_expected',
             'sale_returns.view', 'sale_returns.create', 'sale_returns.update', 'sale_returns.delete', 'sale_returns.pay', 'sale_returns.export',
             'transfers.view', 'transfers.create', 'transfers.update', 'transfers.delete', 'transfers.receive', 'transfers.pay', 'transfers.export',
             'expenses.view', 'expenses.create', 'expenses.update', 'expenses.pay', 'expenses.export',
@@ -167,7 +167,7 @@ class RoleAndUserSeeder extends Seeder
         $cashierPermissions = [
             'dashboard.view',
             'pos.view', 'pos.create', 'pos.checkout',
-            'cash_register.view', 'cash_register.open_close', 'cash_register.safe_drop',
+            'cash_register.view', 'cash_register.open_close',
             'sales.view', 'sales.create',
             'sale_returns.view', 'sale_returns.create',
             'customers.view', 'customers.create',
