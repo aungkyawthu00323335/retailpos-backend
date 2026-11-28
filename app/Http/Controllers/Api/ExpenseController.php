@@ -188,7 +188,7 @@ class ExpenseController extends Controller
             return $trimmed . ' ' . Carbon::now()->timezone($timezone)->format('H:i:s');
         }
         try {
-            return Carbon::parse($trimmed)->format('Y-m-d H:i:s');
+            return Carbon::parse($trimmed)->timezone($timezone)->format('Y-m-d H:i:s');
         } catch (\Throwable $e) {
             return str_contains($trimmed, ':') ? $trimmed : ($trimmed . ' ' . Carbon::now()->timezone($timezone)->format('H:i:s'));
         }
@@ -850,10 +850,7 @@ class ExpenseController extends Controller
         $accountingService = app(PurchaseAccountingService::class);
 
         $amount = round((float)$validated['amount'], 2);
-        $txDate = trim($validated['date']);
-        if (!str_contains($txDate, ':')) {
-            $txDate .= ' ' . now()->format('H:i:s');
-        }
+        $txDate = $this->normalizeDateTimeString($validated['date']);
 
         $paymentsList = array_values(array_filter(
             $validated['payments'] ?? [],
@@ -1175,6 +1172,50 @@ class ExpenseController extends Controller
             unset($validated['cash_register_id']);
 
             if ($hasPaymentsParam) {
+                // Enforce RBAC for payment mutations inside update() while still permitting unchanged metadata edits
+                $authUser = User::resolveFromRequest($request);
+                if ($authUser && !$authUser->isSuperAdmin()) {
+                    $canonicalizeLegs = static function (array $legs): array {
+                        $rows = [];
+                        foreach ($legs as $l) {
+                            $amt = round((float)($l['amount'] ?? 0), 2);
+                            if ($amt <= 0.0001) {
+                                continue;
+                            }
+                            $rows[] = strtolower(trim((string)($l['payment_type'] ?? 'Cash'))) . '|' . number_format($amt, 2, '.', '');
+                        }
+                        sort($rows);
+                        return $rows;
+                    };
+                    $beforeSig = $canonicalizeLegs($allPayments->map(static fn($p) => [
+                        'payment_type' => $p->payment_type,
+                        'amount' => $p->amount,
+                    ])->all());
+                    $afterSig = $canonicalizeLegs($submittedPayments);
+
+                    if ($beforeSig !== $afterSig) {
+                        $beforePaidTotal = round((float)$allPayments->sum('amount'), 2);
+                        $afterPaidTotal  = round(array_sum(array_map(static fn($p) => round((float)($p['amount'] ?? 0), 2), $submittedPayments)), 2);
+                        $removedAnyLeg   = count($afterSig) < count($beforeSig) || $afterPaidTotal < ($beforePaidTotal - 0.001);
+                        $addedOrChanged  = count($afterSig) > count($beforeSig) || $afterPaidTotal > ($beforePaidTotal + 0.001) || (!$removedAnyLeg && $beforeSig !== $afterSig);
+
+                        if ($removedAnyLeg && !$authUser->hasPermission('expenses.delete')) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status' => 'error',
+                                'message' => 'Access Denied: You do not have permission (expenses.delete) to remove or reduce expense payments.',
+                            ], 403);
+                        }
+                        if ($addedOrChanged && !$authUser->hasPermission('expenses.pay')) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status' => 'error',
+                                'message' => 'Access Denied: You do not have permission (expenses.pay) to record or modify expense payments.',
+                            ], 403);
+                        }
+                    }
+                }
+
                 $beforeCashByReg = $this->extractExpenseCashByRegister($expense);
                 $submittedTotal  = round(array_sum(array_map(static fn($p) => round((float)$p['amount'], 2), $submittedPayments)), 2);
 

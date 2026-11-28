@@ -14,6 +14,7 @@ use App\Services\PurchaseAccountingService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class SupplierController extends Controller
 {
@@ -517,13 +518,24 @@ class SupplierController extends Controller
             'Notes',
         ];
 
-        $formatPhone = function ($phone) {
+        $sanitizeCsvCell = function ($value): string {
+            $str = (string)($value ?? '');
+            if ($str !== '' && preg_match('/^[=+\-@\t\r]/', $str)) {
+                return "'" . $str;
+            }
+            return $str;
+        };
+
+        $formatPhone = function ($phone) use ($sanitizeCsvCell) {
             $phone = trim((string)$phone);
             if ($phone === '') return '';
-            if (str_starts_with($phone, '0') || str_starts_with($phone, '+') || str_contains($phone, ' ')) {
-                return '="' . $phone . '"';
+            if (preg_match('/^[\d\s+\-()]+$/', $phone)) {
+                if (str_starts_with($phone, '0') || str_starts_with($phone, '+') || str_contains($phone, ' ')) {
+                    return "'" . $phone;
+                }
+                return $phone;
             }
-            return $phone;
+            return $sanitizeCsvCell($phone);
         };
 
         $formatNum = function ($num) {
@@ -543,7 +555,7 @@ class SupplierController extends Controller
         ];
 
         $canViewCost = $this->accounting()->canViewCost($request);
-        $callback = function () use ($query, $columns, $formatPhone, $formatNum, $canViewCost) {
+        $callback = function () use ($query, $columns, $formatPhone, $formatNum, $canViewCost, $sanitizeCsvCell) {
             $file = fopen('php://output', 'w');
             // Write UTF-8 BOM for Microsoft Excel on Windows
             fwrite($file, "\xEF\xBB\xBF");
@@ -553,18 +565,18 @@ class SupplierController extends Controller
             foreach ($query->toBase()->cursor() as $supplier) {
                 fputcsv($file, [
                     $supplier->id,
-                    $supplier->name,
-                    $supplier->contact_person ?? '',
+                    $sanitizeCsvCell($supplier->name),
+                    $sanitizeCsvCell($supplier->contact_person ?? ''),
                     $formatPhone($supplier->phone),
-                    $supplier->email ?? '',
-                    $supplier->category ?? 'Retail Electronics',
-                    $supplier->country ?? '',
-                    $supplier->city ?? '',
-                    $supplier->address ?? '',
+                    $sanitizeCsvCell($supplier->email ?? ''),
+                    $sanitizeCsvCell($supplier->category ?? 'Retail Electronics'),
+                    $sanitizeCsvCell($supplier->country ?? ''),
+                    $sanitizeCsvCell($supplier->city ?? ''),
+                    $sanitizeCsvCell($supplier->address ?? ''),
                     $canViewCost ? $formatNum($supplier->balance_due ?? 0) : 'Protected',
-                    $supplier->payment_terms ?? 'Net 30 Days',
-                    $supplier->status ?? 'Active',
-                    $supplier->notes ?? '',
+                    $sanitizeCsvCell($supplier->payment_terms ?? 'Net 30 Days'),
+                    $sanitizeCsvCell($supplier->status ?? 'Active'),
+                    $sanitizeCsvCell($supplier->notes ?? ''),
                 ]);
 
                 $rowCount++;
@@ -987,6 +999,48 @@ class SupplierController extends Controller
         } catch (\Throwable $e) {
             DB::rollBack();
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Parse an uploaded .xlsx / .xls / .csv spreadsheet via PhpSpreadsheet and return RFC-4180 CSV text
+     * so the interactive frontend import preview modal handles Excel workbooks natively.
+     */
+    public function parseSpreadsheet(Request $request)
+    {
+        $request->validate([
+            'file' => 'required|file|mimes:xlsx,xls,csv,txt|max:10240',
+        ]);
+
+        try {
+            $file = $request->file('file');
+            $spreadsheet = IOFactory::load($file->getRealPath());
+            $rows = $spreadsheet->getActiveSheet()->toArray(null, true, true, false);
+
+            $stream = fopen('php://temp', 'r+');
+            $nonEmptyRows = 0;
+            foreach ($rows as $row) {
+                $cells = array_map(static fn($v) => $v === null ? '' : trim((string)$v), (array)$row);
+                if (count(array_filter($cells, static fn($c) => $c !== '')) === 0) {
+                    continue;
+                }
+                fputcsv($stream, $cells);
+                $nonEmptyRows++;
+            }
+            rewind($stream);
+            $csvText = stream_get_contents($stream) ?: '';
+            fclose($stream);
+
+            return response()->json([
+                'status' => 'success',
+                'csv_text' => $csvText,
+                'row_count' => max(0, $nonEmptyRows - 1),
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Failed to parse spreadsheet: ' . $e->getMessage(),
+            ], 422);
         }
     }
 }

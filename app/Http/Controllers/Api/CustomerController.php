@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Models\CustomerGroup;
 use Illuminate\Http\Request;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class CustomerController extends Controller
 {
@@ -262,12 +263,13 @@ class CustomerController extends Controller
             'email' => 'nullable|email|max:255',
             'tier' => 'nullable|string|max:100',
             'credit_limit' => 'nullable|numeric|min:0',
-            'total_spent' => 'nullable|numeric',
-            'total_visits' => 'nullable|integer',
             'avatar' => 'nullable|string',
             'status' => 'nullable|string|in:Active,Inactive',
             'notes' => 'nullable|string',
         ]);
+
+        // Never allow API update calls to tamper with ledger-driven lifetime totals
+        unset($validated['total_spent'], $validated['total_visits']);
 
         $customer->update($validated);
 
@@ -482,13 +484,24 @@ class CustomerController extends Controller
             'Notes',
         ];
 
-        $formatPhone = function ($phone) {
+        $sanitizeCsvCell = function ($value): string {
+            $str = (string)($value ?? '');
+            if ($str !== '' && preg_match('/^[=+\-@\t\r]/', $str)) {
+                return "'" . $str;
+            }
+            return $str;
+        };
+
+        $formatPhone = function ($phone) use ($sanitizeCsvCell) {
             $phone = trim((string)$phone);
             if ($phone === '') return '';
-            if (str_starts_with($phone, '0') || str_starts_with($phone, '+') || str_contains($phone, ' ')) {
-                return '="' . $phone . '"';
+            if (preg_match('/^[\d\s+\-()]+$/', $phone)) {
+                if (str_starts_with($phone, '0') || str_starts_with($phone, '+') || str_contains($phone, ' ')) {
+                    return "'" . $phone;
+                }
+                return $phone;
             }
-            return $phone;
+            return $sanitizeCsvCell($phone);
         };
 
         $formatNum = function ($num) {
@@ -507,7 +520,7 @@ class CustomerController extends Controller
             'X-Accel-Buffering' => 'no',
         ];
 
-        $callback = function () use ($query, $columns, $formatPhone, $formatNum) {
+        $callback = function () use ($query, $columns, $formatPhone, $formatNum, $sanitizeCsvCell) {
             $file = fopen('php://output', 'w');
             // Write UTF-8 BOM for Microsoft Excel on Windows
             fwrite($file, "\xEF\xBB\xBF");
@@ -517,17 +530,17 @@ class CustomerController extends Controller
             foreach ($query->cursor() as $customer) {
                 $totalDue = (float)($customer->total_due ?? 0.0);
                 fputcsv($file, [
-                    $customer->id,
-                    $customer->name,
+                    $sanitizeCsvCell($customer->customer_id ?: $customer->id),
+                    $sanitizeCsvCell($customer->name),
                     $formatPhone($customer->phone),
-                    $customer->email ?? '',
-                    $customer->tier ?? 'Silver Regular',
+                    $sanitizeCsvCell($customer->email ?? ''),
+                    $sanitizeCsvCell($customer->tier ?? 'Silver Regular'),
                     $formatNum($customer->total_spent ?? 0),
                     $formatNum($totalDue),
                     $customer->sales_count ?? 0,
                     $customer->total_visits ?? 0,
-                    $customer->status ?? 'Active',
-                    $customer->notes ?? '',
+                    $sanitizeCsvCell($customer->status ?? 'Active'),
+                    $sanitizeCsvCell($customer->notes ?? ''),
                 ]);
 
                 $rowCount++;
@@ -568,6 +581,24 @@ class CustomerController extends Controller
             return $val;
         };
 
+        $existingIds = Customer::whereNotNull('customer_id')->pluck('customer_id');
+        $maxNum = 0;
+        foreach ($existingIds as $cid) {
+            if (preg_match('/(?:CUST-)?([0-9]+)$/i', (string)$cid, $matches)) {
+                $n = (int)$matches[1];
+                if ($n > $maxNum && $n < 999999) {
+                    $maxNum = $n;
+                }
+            }
+        }
+        $nextCustomerId = function () use (&$maxNum): string {
+            do {
+                $maxNum++;
+                $candidate = 'CUST-' . sprintf('%05d', $maxNum);
+            } while (Customer::where('customer_id', $candidate)->exists());
+            return $candidate;
+        };
+
         $imported = 0;
         $updated = 0;
         $skipped = 0;
@@ -583,6 +614,9 @@ class CustomerController extends Controller
 
             $email = !empty($item['email']) ? trim($item['email']) : null;
             $tier = !empty($item['tier']) ? trim($item['tier']) : (!empty($item['group']) ? trim($item['group']) : 'Silver Regular');
+            $creditLimit = isset($item['credit_limit']) && $item['credit_limit'] !== '' && is_numeric($item['credit_limit']) && (float)$item['credit_limit'] >= 0
+                ? (float)$item['credit_limit']
+                : null;
             $totalSpent = isset($item['total_spent']) ? (float)$item['total_spent'] : 0.00;
             $totalVisits = isset($item['total_visits']) ? (int)$item['total_visits'] : 1;
             $status = !empty($item['status']) && in_array(ucfirst(strtolower(trim($item['status']))), ['Active', 'Inactive'])
@@ -590,11 +624,11 @@ class CustomerController extends Controller
                 : 'Active';
             $notes = !empty($item['notes']) ? trim($item['notes']) : null;
 
-            // Auto-register customer group if not exists
+            // Auto-register customer group if not exists (using correct discount_percentage column)
             if (!empty($tier)) {
                 CustomerGroup::firstOrCreate(
                     ['name' => $tier],
-                    ['percentage' => '0', 'status' => 'Active']
+                    ['discount_percentage' => 0, 'status' => 'Active']
                 );
             }
 
@@ -613,23 +647,36 @@ class CustomerController extends Controller
                 }
 
                 // Update existing customer
-                $existing->update([
+                $updatePayload = [
                     'name' => $name,
                     'phone' => $phone,
                     'email' => $email ?? $existing->email,
                     'tier' => $tier ?: $existing->tier,
-                    'total_spent' => isset($item['total_spent']) ? $totalSpent : $existing->total_spent,
-                    'total_visits' => isset($item['total_visits']) ? $totalVisits : $existing->total_visits,
                     'status' => $status,
                     'notes' => $notes ?? $existing->notes,
-                ]);
+                ];
+                if ($creditLimit !== null) {
+                    $updatePayload['credit_limit'] = $creditLimit;
+                }
+                if (empty($existing->customer_id)) {
+                    $updatePayload['customer_id'] = $nextCustomerId();
+                }
+                $existing->update($updatePayload);
                 $updated++;
             } else {
+                $requestedCustomerId = !empty($item['customer_id']) ? trim((string)$item['customer_id']) : null;
+                if ($requestedCustomerId !== null && Customer::where('customer_id', $requestedCustomerId)->exists()) {
+                    $requestedCustomerId = null;
+                }
+                $assignedCustomerId = $requestedCustomerId ?: $nextCustomerId();
+
                 Customer::create([
+                    'customer_id' => $assignedCustomerId,
                     'name' => $name,
                     'phone' => $phone,
                     'email' => $email,
                     'tier' => $tier,
+                    'credit_limit' => $creditLimit,
                     'total_spent' => $totalSpent,
                     'total_visits' => $totalVisits,
                     'status' => $status,
@@ -649,5 +696,47 @@ class CustomerController extends Controller
                 'skipped' => $skipped,
             ],
         ]);
+    }
+
+    /**
+     * Parse an uploaded .xlsx / .xls / .csv spreadsheet via PhpSpreadsheet and return RFC-4180 CSV text
+     * so the interactive frontend import preview modal handles Excel workbooks natively.
+     */
+    public function parseSpreadsheet(Request $request)
+    {
+        $request->validate([
+            'file' => 'required|file|mimes:xlsx,xls,csv,txt|max:10240',
+        ]);
+
+        try {
+            $file = $request->file('file');
+            $spreadsheet = IOFactory::load($file->getRealPath());
+            $rows = $spreadsheet->getActiveSheet()->toArray(null, true, true, false);
+
+            $stream = fopen('php://temp', 'r+');
+            $nonEmptyRows = 0;
+            foreach ($rows as $row) {
+                $cells = array_map(static fn($v) => $v === null ? '' : trim((string)$v), (array)$row);
+                if (count(array_filter($cells, static fn($c) => $c !== '')) === 0) {
+                    continue;
+                }
+                fputcsv($stream, $cells);
+                $nonEmptyRows++;
+            }
+            rewind($stream);
+            $csvText = stream_get_contents($stream) ?: '';
+            fclose($stream);
+
+            return response()->json([
+                'status' => 'success',
+                'csv_text' => $csvText,
+                'row_count' => max(0, $nonEmptyRows - 1),
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Failed to parse spreadsheet: ' . $e->getMessage(),
+            ], 422);
+        }
     }
 }

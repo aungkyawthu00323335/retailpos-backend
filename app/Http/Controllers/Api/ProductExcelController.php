@@ -198,9 +198,40 @@ class ProductExcelController extends Controller
                 ];
             }
 
-            // Validation Rule 6: Cost Price numeric >= 0
-            $costVal = str_replace(',', '', $rawCost);
-            if (!is_numeric($costVal) || (float)$costVal < 0) {
+            // Helper to parse single numeric price (with valid thousands separators) or multi-tier price lists ("8500, 8000")
+            $parseExcelPrice = static function (string $raw, bool $allowMultiTier): ?array {
+                $trimmed = trim($raw);
+                if ($trimmed === '') {
+                    return [];
+                }
+                // 1. Standard plain number or valid thousands-grouped number (e.g. 8500, 8,500, 1,250,000.50)
+                if (preg_match('/^-?\d+(\.\d+)?$/', $trimmed) || preg_match('/^-?\d{1,3}(,\d{3})+(\.\d+)?$/', $trimmed)) {
+                    $num = (float)str_replace(',', '', $trimmed);
+                    return $num < 0 ? null : [$num];
+                }
+                // 2. Comma-separated multi-tier prices (e.g. "8500,8000" or "8500, 8000, 7500")
+                if ($allowMultiTier && str_contains($trimmed, ',')) {
+                    $parts = array_map('trim', explode(',', $trimmed));
+                    $tiers = [];
+                    foreach ($parts as $part) {
+                        if ($part === '' || !preg_match('/^\d+(\.\d+)?$/', $part)) {
+                            return null;
+                        }
+                        $val = (float)$part;
+                        if ($val < 0) {
+                            return null;
+                        }
+                        $tiers[] = $val;
+                    }
+                    return empty($tiers) ? null : $tiers;
+                }
+                return null;
+            };
+
+            // Validation Rule 6: Cost Price numeric >= 0 (strictly single value; never concatenate "8500,8000")
+            $costParsed = $parseExcelPrice($rawCost, false);
+            $costVal = ($costParsed !== null && !empty($costParsed)) ? $costParsed[0] : null;
+            if ($costVal === null) {
                 $errors[] = [
                     'row' => $rowNumber,
                     'code' => $code,
@@ -209,26 +240,44 @@ class ProductExcelController extends Controller
                 ];
             }
 
-            // Validation Rule 7: Retail Price numeric >= 0
-            $priceVal = str_replace(',', '', $rawPrice);
-            if (!is_numeric($priceVal) || (float)$priceVal < 0) {
+            // Validation Rule 7: Retail Price numeric >= 0 (supports multi-tier comma lists like "8500, 8000")
+            $retailParsed = $parseExcelPrice($rawPrice, true);
+            $priceVal = ($retailParsed !== null && !empty($retailParsed)) ? $retailParsed[0] : null;
+            if ($priceVal === null) {
                 $errors[] = [
                     'row' => $rowNumber,
                     'code' => $code,
                     'field' => 'Retail Price',
-                    'message' => "Row {$rowNumber}: Retail Price must be a valid non-negative number.",
+                    'message' => "Row {$rowNumber}: Retail Price must be a valid non-negative number or comma-separated tier list.",
                 ];
             }
 
-            // Validation Rule 8: Wholesale Price numeric >= 0
-            $wholesaleVal = str_replace(',', '', $rawWholesale);
-            if ($rawWholesale !== '' && (!is_numeric($wholesaleVal) || (float)$wholesaleVal < 0)) {
+            // Validation Rule 8: Wholesale Price numeric >= 0 (optional, supports multi-tier comma lists)
+            $wholesaleParsed = $rawWholesale === '' ? [] : $parseExcelPrice($rawWholesale, true);
+            $wholesaleVal = ($wholesaleParsed !== null && !empty($wholesaleParsed)) ? $wholesaleParsed[0] : 0.0;
+            if ($rawWholesale !== '' && $wholesaleParsed === null) {
                 $errors[] = [
                     'row' => $rowNumber,
                     'code' => $code,
                     'field' => 'Wholesale Price',
-                    'message' => "Row {$rowNumber}: Wholesale Price must be a valid non-negative number.",
+                    'message' => "Row {$rowNumber}: Wholesale Price must be a valid non-negative number or comma-separated tier list.",
                 ];
+            }
+
+            // Validation Rule 8b: Opening Stock numeric >= 0 (reject negative stock)
+            $stockCleaned = str_replace(',', '', trim((string)$rawStock));
+            $stockVal = 0.0;
+            if ($stockCleaned !== '') {
+                if (!is_numeric($stockCleaned) || (float)$stockCleaned < 0) {
+                    $errors[] = [
+                        'row' => $rowNumber,
+                        'code' => $code,
+                        'field' => 'Stock Qty',
+                        'message' => "Row {$rowNumber}: Stock Qty must be a valid non-negative number.",
+                    ];
+                } else {
+                    $stockVal = (float)$stockCleaned;
+                }
             }
 
             $parsedItems[] = [
@@ -246,14 +295,16 @@ class ProductExcelController extends Controller
                 'sale_unit' => $saleUnit,
                 'purchase_unit_links' => $purchLinks,
                 'sale_unit_links' => $saleLinks,
-                'cost_price' => (float)$costVal,
-                'purchase_price' => (float)$costVal,
-                'retail_price' => (float)$priceVal,
-                'selling_price' => (float)$priceVal,
+                'cost_price' => (float)($costVal ?? 0.0),
+                'purchase_price' => (float)($costVal ?? 0.0),
+                'retail_price' => (float)($priceVal ?? 0.0),
+                'selling_price' => (float)($priceVal ?? 0.0),
+                'retail_prices' => $retailParsed ?? [],
                 'wholesale_price' => (float)$wholesaleVal,
-                'alert_quantity' => (float)($rawAlert !== '' && is_numeric($rawAlert) ? $rawAlert : 10),
-                'stock_alert' => (float)($rawAlert !== '' && is_numeric($rawAlert) ? $rawAlert : 10),
-                'stock_quantity' => (float)($rawStock !== '' && is_numeric($rawStock) ? $rawStock : 0),
+                'wholesale_prices' => $wholesaleParsed ?? [],
+                'alert_quantity' => (float)($rawAlert !== '' && is_numeric($rawAlert) ? max(0, (float)$rawAlert) : 10),
+                'stock_alert' => (float)($rawAlert !== '' && is_numeric($rawAlert) ? max(0, (float)$rawAlert) : 10),
+                'stock_quantity' => $stockVal,
                 'status' => strcasecmp($status, 'Inactive') === 0 ? 'Inactive' : 'Active',
                 'is_active' => strcasecmp($status, 'Inactive') !== 0,
                 'var_name' => $varName,
@@ -416,15 +467,22 @@ class ProductExcelController extends Controller
                                 $vSku = $item['code'] . '-' . ($vIdx + 1);
                             }
 
+                            $vRetailTiers = !empty($vRow['retail_prices']) && is_array($vRow['retail_prices'])
+                                ? array_values(array_map('floatval', $vRow['retail_prices']))
+                                : ((float)$vRow['selling_price'] > 0 ? [(float)$vRow['selling_price']] : []);
+                            $vWholesaleTiers = !empty($vRow['wholesale_prices']) && is_array($vRow['wholesale_prices'])
+                                ? array_values(array_map('floatval', $vRow['wholesale_prices']))
+                                : ((float)$vRow['wholesale_price'] > 0 ? [(float)$vRow['wholesale_price']] : []);
+
                             $variants[] = [
                                 'name' => $vDisplayName,
                                 'sku' => $vSku,
                                 'barcode' => $vSku,
                                 'cost_price' => (float)$vRow['cost_price'],
                                 'selling_price' => (float)$vRow['selling_price'],
-                                'retail_prices' => (float)$vRow['selling_price'] > 0 ? [(float)$vRow['selling_price']] : [],
+                                'retail_prices' => $vRetailTiers,
                                 'wholesale_price' => (float)$vRow['wholesale_price'],
-                                'wholesale_prices' => (float)$vRow['wholesale_price'] > 0 ? [(float)$vRow['wholesale_price']] : [],
+                                'wholesale_prices' => $vWholesaleTiers,
                                 'is_active' => (bool)$vRow['is_active'],
                                 'sort_order' => $vIdx,
                                 'attribute_values' => [
@@ -545,6 +603,9 @@ class ProductExcelController extends Controller
             return $val;
         };
 
+        $authUser = \App\Models\User::resolveFromRequest($request);
+        $canViewCost = $authUser ? $authUser->hasPermission('products.view_cost') : false;
+
         $errors = [];
         $updates = [];
         $allCodes = [];
@@ -586,16 +647,25 @@ class ProductExcelController extends Controller
 
             $newCostVal = null;
             if ($hasCostUpdate) {
-                $cleaned = str_replace(',', '', $rawNewCost);
-                if (!is_numeric($cleaned) || (float)$cleaned < 0) {
+                if (!$canViewCost) {
                     $errors[] = [
                         'row' => $rowNumber,
                         'code' => $code,
                         'field' => 'New Cost Price',
-                        'message' => "Row {$rowNumber}: New Cost Price must be a valid non-negative number.",
+                        'message' => "Row {$rowNumber}: Access Denied — you do not have permission (products.view_cost) to modify cost prices.",
                     ];
                 } else {
-                    $newCostVal = (float)$cleaned;
+                    $cleaned = str_replace(',', '', $rawNewCost);
+                    if (!is_numeric($cleaned) || (float)$cleaned < 0) {
+                        $errors[] = [
+                            'row' => $rowNumber,
+                            'code' => $code,
+                            'field' => 'New Cost Price',
+                            'message' => "Row {$rowNumber}: New Cost Price must be a valid non-negative number.",
+                        ];
+                    } else {
+                        $newCostVal = (float)$cleaned;
+                    }
                 }
             }
 
@@ -680,39 +750,49 @@ class ProductExcelController extends Controller
 
         $updatedCount = 0;
 
-        DB::transaction(function () use ($updates, &$updatedCount) {
+        // Preserve secondary multi-tier prices when bulk-updating primary retail/wholesale price
+        $replacePrimaryTier = static function ($existingTiers, float $newPrimary): array {
+            if (is_array($existingTiers) && count($existingTiers) > 1) {
+                $tiers = array_values(array_map('floatval', $existingTiers));
+                $tiers[0] = $newPrimary;
+                return $tiers;
+            }
+            return [$newPrimary];
+        };
+
+        DB::transaction(function () use ($updates, &$updatedCount, $canViewCost, $replacePrimaryTier) {
             foreach ($updates as $u) {
                 $code = $u['code'];
 
                 // 1. Prioritize variant lookup by SKU or Barcode
                 $variant = ProductVariant::where('sku', $code)->orWhere('barcode', $code)->first();
                 if ($variant) {
-                    if ($u['new_cost'] !== null) $variant->cost_price = $u['new_cost'];
+                    if ($canViewCost && $u['new_cost'] !== null) $variant->cost_price = $u['new_cost'];
                     if ($u['new_retail'] !== null) {
                         $variant->selling_price = $u['new_retail'];
-                        $variant->retail_prices = [$u['new_retail']];
+                        $variant->retail_prices = $replacePrimaryTier($variant->retail_prices, (float)$u['new_retail']);
                     }
                     if ($u['new_wholesale'] !== null) {
                         $variant->wholesale_price = $u['new_wholesale'];
-                        $variant->wholesale_prices = [$u['new_wholesale']];
+                        $variant->wholesale_prices = $replacePrimaryTier($variant->wholesale_prices, (float)$u['new_wholesale']);
                     }
                     $variant->save();
 
                     // If parent product exists and this is its only variant or matches parent code, sync parent too
                     $parent = Product::find($variant->product_id);
                     if ($parent && (!$parent->has_variants || $parent->code === $code || $parent->sku === $code)) {
-                        if ($u['new_cost'] !== null) {
+                        if ($canViewCost && $u['new_cost'] !== null) {
                             $parent->cost_price = $u['new_cost'];
                             $parent->purchase_price = $u['new_cost'];
                         }
                         if ($u['new_retail'] !== null) {
                             $parent->retail_price = $u['new_retail'];
                             $parent->selling_price = $u['new_retail'];
-                            $parent->retail_prices = [$u['new_retail']];
+                            $parent->retail_prices = $replacePrimaryTier($parent->retail_prices, (float)$u['new_retail']);
                         }
                         if ($u['new_wholesale'] !== null) {
                             $parent->wholesale_price = $u['new_wholesale'];
-                            $parent->wholesale_prices = [$u['new_wholesale']];
+                            $parent->wholesale_prices = $replacePrimaryTier($parent->wholesale_prices, (float)$u['new_wholesale']);
                         }
                         $parent->save();
                     }
@@ -721,32 +801,32 @@ class ProductExcelController extends Controller
                     // 2. Fallback to Product code or SKU lookup
                     $product = Product::where('code', $code)->orWhere('sku', $code)->first();
                     if ($product) {
-                        if ($u['new_cost'] !== null) {
+                        if ($canViewCost && $u['new_cost'] !== null) {
                             $product->cost_price = $u['new_cost'];
                             $product->purchase_price = $u['new_cost'];
                         }
                         if ($u['new_retail'] !== null) {
                             $product->retail_price = $u['new_retail'];
                             $product->selling_price = $u['new_retail'];
-                            $product->retail_prices = [$u['new_retail']];
+                            $product->retail_prices = $replacePrimaryTier($product->retail_prices, (float)$u['new_retail']);
                         }
                         if ($u['new_wholesale'] !== null) {
                             $product->wholesale_price = $u['new_wholesale'];
-                            $product->wholesale_prices = [$u['new_wholesale']];
+                            $product->wholesale_prices = $replacePrimaryTier($product->wholesale_prices, (float)$u['new_wholesale']);
                         }
                         $product->save();
 
                         // If has variants and user updated by parent product code, update child variants
                         if ($product->has_variants) {
-                            ProductVariant::where('product_id', $product->id)->each(function ($v) use ($u) {
-                                if ($u['new_cost'] !== null) $v->cost_price = $u['new_cost'];
+                            ProductVariant::where('product_id', $product->id)->each(function ($v) use ($u, $canViewCost, $replacePrimaryTier) {
+                                if ($canViewCost && $u['new_cost'] !== null) $v->cost_price = $u['new_cost'];
                                 if ($u['new_retail'] !== null) {
                                     $v->selling_price = $u['new_retail'];
-                                    $v->retail_prices = [$u['new_retail']];
+                                    $v->retail_prices = $replacePrimaryTier($v->retail_prices, (float)$u['new_retail']);
                                 }
                                 if ($u['new_wholesale'] !== null) {
                                     $v->wholesale_price = $u['new_wholesale'];
-                                    $v->wholesale_prices = [$u['new_wholesale']];
+                                    $v->wholesale_prices = $replacePrimaryTier($v->wholesale_prices, (float)$u['new_wholesale']);
                                 }
                                 $v->save();
                             });
@@ -829,6 +909,23 @@ class ProductExcelController extends Controller
         $authUser = \App\Models\User::resolveFromRequest($request);
         $canViewCost = $authUser ? $authUser->hasPermission('products.view_cost') : false;
 
+        // Pre-aggregate actual variant stock from stock_balances (product_variants has no stock_quantity column)
+        $allVariantIds = $products
+            ->flatMap(static fn($p) => $p->variants ? $p->variants->pluck('id') : collect())
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+        $variantStockMap = [];
+        if (!empty($allVariantIds)) {
+            $variantStockMap = DB::table('stock_balances')
+                ->whereIn('product_variant_id', $allVariantIds)
+                ->selectRaw('product_variant_id, COALESCE(SUM(quantity), 0) as total_qty')
+                ->groupBy('product_variant_id')
+                ->pluck('total_qty', 'product_variant_id')
+                ->toArray();
+        }
+
         $currentRow = 2;
 
         foreach ($products as $p) {
@@ -884,7 +981,7 @@ class ProductExcelController extends Controller
                     $sheet->setCellValue("P{$currentRow}", $varName);
                     $sheet->setCellValue("Q{$currentRow}", $varType);
                     $sheet->setCellValueExplicit("R{$currentRow}", (string)$vCode, DataType::TYPE_STRING);
-                    $sheet->setCellValue("S{$currentRow}", (float)$v->stock_quantity);
+                    $sheet->setCellValue("S{$currentRow}", (float)($variantStockMap[$v->id] ?? 0));
                     $sheet->setCellValue("T{$currentRow}", $v->is_active ? $status : 'Inactive');
 
                     $currentRow++;
@@ -958,8 +1055,10 @@ class ProductExcelController extends Controller
             if ($format === 'csv') {
                 $fileName = 'product_price_change_template.csv';
                 $prefill = $request->boolean('prefill', true);
+                $authUser = \App\Models\User::resolveFromRequest($request);
+                $canViewCost = $authUser ? $authUser->hasPermission('products.view_cost') : false;
 
-                return new StreamedResponse(function () use ($headers, $prefill) {
+                return new StreamedResponse(function () use ($headers, $prefill, $canViewCost) {
                     $handle = fopen('php://output', 'w');
                     // UTF-8 BOM (\xEF\xBB\xBF) ensures Microsoft Excel on Windows parses Myanmar Unicode without mojibake
                     fwrite($handle, "\xEF\xBB\xBF");
@@ -991,8 +1090,8 @@ class ProductExcelController extends Controller
                                         $p->name,
                                         $varName,
                                         $varType,
-                                        $vCost,
-                                        $vCost,
+                                        $canViewCost ? $vCost : '',
+                                        $canViewCost ? $vCost : '',
                                         $vRetail,
                                         $vRetail,
                                         $vWholesale,
@@ -1008,8 +1107,8 @@ class ProductExcelController extends Controller
                                     $p->name,
                                     '-',
                                     '-',
-                                    $cost,
-                                    $cost,
+                                    $canViewCost ? $cost : '',
+                                    $canViewCost ? $cost : '',
                                     $retail,
                                     $retail,
                                     $wholesale,
@@ -1024,8 +1123,8 @@ class ProductExcelController extends Controller
                             'Classic Cheeseburger Deluxe',
                             '-',
                             '-',
-                            4500,
-                            4800,
+                            $canViewCost ? 4500 : '',
+                            $canViewCost ? 4800 : '',
                             8500,
                             9000,
                             7500,

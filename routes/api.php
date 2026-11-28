@@ -203,6 +203,7 @@ $customerReadPerms = 'pos.view,pos.checkout,sales.view,sales.create,sales.update
 Route::get('customers/generate-id', [CustomerController::class, 'generateCustomerId'])->middleware('permission:customers.create,customers.view');
 Route::get('customers/template', [CustomerController::class, 'downloadTemplate'])->middleware('permission:customers.import');
 Route::get('customers/export', [CustomerController::class, 'export'])->middleware('permission:customers.export');
+Route::post('customers/parse-spreadsheet', [CustomerController::class, 'parseSpreadsheet'])->middleware('permission:customers.import');
 Route::post('customers/bulk-import', [CustomerController::class, 'bulkImport'])->middleware('permission:customers.import');
 Route::patch('customers/{id}/toggle-status', [CustomerController::class, 'toggleStatus'])->middleware('permission:customers.update');
 $crudResource('customers', CustomerController::class, 'customers', $customerReadPerms);
@@ -213,6 +214,7 @@ $crudResource('customer-groups', CustomerGroupController::class, 'customer_group
 $supplierReadPerms = 'purchases.view,purchases.create,purchases.update,purchase_returns.view,purchase_returns.create,products.create,products.update,report_supplier.view,report_ap_aging.view,reports.view';
 Route::get('suppliers/template', [SupplierController::class, 'downloadTemplate'])->middleware('permission:suppliers.import');
 Route::get('suppliers/export', [SupplierController::class, 'export'])->middleware('permission:suppliers.export');
+Route::post('suppliers/parse-spreadsheet', [SupplierController::class, 'parseSpreadsheet'])->middleware('permission:suppliers.import');
 Route::post('suppliers/bulk-import', [SupplierController::class, 'bulkImport'])->middleware('permission:suppliers.import');
 Route::patch('suppliers/{id}/toggle-status', [SupplierController::class, 'toggleStatus'])->middleware('permission:suppliers.update');
 Route::get('suppliers/{id}/opening-payments', [SupplierController::class, 'openingPayments'])->middleware('permission:suppliers.view,purchases.view,report_supplier.view,report_ap_aging.view');

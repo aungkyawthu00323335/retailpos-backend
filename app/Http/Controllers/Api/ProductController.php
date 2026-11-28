@@ -1466,6 +1466,23 @@ class ProductController extends Controller
             $query->orderBy('id', 'asc')->chunk(500, function ($products) use (
                 &$rowCount, $file, $formatBarcode, $formatNum, $formatPriceList, $canViewCost
             ) {
+                // Pre-aggregate actual variant stock from stock_balances (product_variants has no stock_quantity column)
+                $variantIds = $products
+                    ->flatMap(static fn($p) => $p->variants ? $p->variants->pluck('id') : collect())
+                    ->filter()
+                    ->unique()
+                    ->values()
+                    ->all();
+                $variantStockMap = [];
+                if (!empty($variantIds)) {
+                    $variantStockMap = DB::table('stock_balances')
+                        ->whereIn('product_variant_id', $variantIds)
+                        ->selectRaw('product_variant_id, COALESCE(SUM(quantity), 0) as total_qty')
+                        ->groupBy('product_variant_id')
+                        ->pluck('total_qty', 'product_variant_id')
+                        ->toArray();
+                }
+
                 foreach ($products as $product) {
                 $baseUnit = $product->unit_name ?: 'Piece';
                 $purchUnit = $product->purchase_unit ?: $baseUnit;
@@ -1522,7 +1539,8 @@ class ProductController extends Controller
                         }
 
                         $vCode = $variant->sku ?: ($variant->barcode ?: $product->code);
-                        $vStockStr = $formatNum($variant->stock_quantity);
+                        $vActualStock = (float)($variantStockMap[$variant->id] ?? 0);
+                        $vStockStr = $formatNum($vActualStock);
                         $vCodeFormatted = $formatBarcode($vCode);
 
                         fputcsv($file, [

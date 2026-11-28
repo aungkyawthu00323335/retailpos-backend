@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Supplier;
 use App\Models\SupplierCategory;
+use App\Services\PurchaseAccountingService;
 use Illuminate\Http\Request;
 
 class SupplierCategoryController extends Controller
@@ -14,6 +15,7 @@ class SupplierCategoryController extends Controller
      */
     public function index(Request $request)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $query = SupplierCategory::query();
 
         if ($request->filled('search')) {
@@ -37,10 +39,15 @@ class SupplierCategoryController extends Controller
             ->get()
             ->keyBy('category');
 
-        $mapped = $categories->map(function ($cat) use ($supplierStats) {
+        $mapped = $categories->map(function ($cat) use ($supplierStats, $canViewCost) {
             $stat = $supplierStats->get($cat->name);
             $cat->suppliers_count = $stat ? (int)$stat->count : 0;
-            $cat->total_due = $stat ? (float)$stat->total_due : 0.00;
+            if ($canViewCost) {
+                $cat->total_due = $stat ? (float)$stat->total_due : 0.00;
+            } else {
+                $cat->total_due = null;
+                $cat->cost_masked = true;
+            }
             return $cat;
         });
 
@@ -49,7 +56,7 @@ class SupplierCategoryController extends Controller
             SUM(CASE WHEN status = 'Active' THEN 1 ELSE 0 END) as active_categories
         ")->first();
 
-        $totalApDue = (float) Supplier::sum('balance_due');
+        $totalApDue = $canViewCost ? (float) Supplier::sum('balance_due') : null;
 
         return response()->json([
             'status' => 'success',
@@ -58,6 +65,7 @@ class SupplierCategoryController extends Controller
                 'active_categories' => (int)($summaryData->active_categories ?? 0),
                 'total_suppliers' => Supplier::count(),
                 'total_ap_due' => $totalApDue,
+                'cost_masked' => !$canViewCost,
             ],
             'data' => $mapped,
         ]);
@@ -68,6 +76,7 @@ class SupplierCategoryController extends Controller
      */
     public function store(Request $request)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $validated = $request->validate([
             'name' => 'required|string|max:255|unique:supplier_categories,name',
             'color' => 'nullable|string|max:20',
@@ -85,7 +94,12 @@ class SupplierCategoryController extends Controller
         ]);
 
         $category->suppliers_count = 0;
-        $category->total_due = 0.00;
+        if ($canViewCost) {
+            $category->total_due = 0.00;
+        } else {
+            $category->total_due = null;
+            $category->cost_masked = true;
+        }
 
         return response()->json([
             'status' => 'success',
@@ -97,8 +111,9 @@ class SupplierCategoryController extends Controller
     /**
      * Display the specified supplier category.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $category = SupplierCategory::find($id);
 
         if (!$category) {
@@ -112,7 +127,12 @@ class SupplierCategoryController extends Controller
             ->selectRaw('count(*) as count, coalesce(sum(balance_due), 0) as total_due')
             ->first();
         $category->suppliers_count = (int)($supplierStat->count ?? 0);
-        $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        if ($canViewCost) {
+            $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        } else {
+            $category->total_due = null;
+            $category->cost_masked = true;
+        }
 
         return response()->json([
             'status' => 'success',
@@ -125,6 +145,7 @@ class SupplierCategoryController extends Controller
      */
     public function update(Request $request, $id)
     {
+        $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
         $category = SupplierCategory::find($id);
 
         if (!$category) {
@@ -155,7 +176,12 @@ class SupplierCategoryController extends Controller
             ->selectRaw('count(*) as count, coalesce(sum(balance_due), 0) as total_due')
             ->first();
         $category->suppliers_count = (int)($supplierStat->count ?? 0);
-        $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        if ($canViewCost) {
+            $category->total_due = (float)($supplierStat->total_due ?? 0.00);
+        } else {
+            $category->total_due = null;
+            $category->cost_masked = true;
+        }
 
         return response()->json([
             'status' => 'success',

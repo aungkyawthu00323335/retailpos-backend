@@ -131,7 +131,13 @@ class CustomerGroupController extends Controller
             'status' => 'nullable|string|in:Active,Inactive',
         ]);
 
+        $oldName = $group->name;
         $group->update($validated);
+
+        if (isset($validated['name']) && $validated['name'] !== $oldName) {
+            Customer::where('tier', $oldName)->update(['tier' => $validated['name']]);
+        }
+
         $group->members_count = Customer::where('tier', $group->name)->count();
 
         return response()->json([

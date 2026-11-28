@@ -31,10 +31,10 @@ class SupplierCategory extends Model
         return 0;
     }
 
-    public function getTotalDueAttribute(): float
+    public function getTotalDueAttribute(): ?float
     {
         if (array_key_exists('total_due', $this->attributes)) {
-            return (float) $this->attributes['total_due'];
+            return $this->attributes['total_due'] === null ? null : (float) $this->attributes['total_due'];
         }
         return 0.0;
     }
