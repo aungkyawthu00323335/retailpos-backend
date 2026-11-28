@@ -249,7 +249,7 @@ class SaleReturnController extends Controller
                 $this->throwValidationError("items.{$idx}.product_id", "Product '{$product->name}' was not part of linked Sale #{$linkedSale->reference_no}.");
             }
 
-            // Strict unit conversion resolution
+            // Strict unit conversion resolution (BUG-012 / C-08: never trust client conversion_rate when no unit links exist)
             $linkedUnit = $unitService->resolve(
                 $product,
                 'sale',
@@ -257,12 +257,13 @@ class SaleReturnController extends Controller
                 $it['unit_name'] ?? null,
                 $variantId
             );
-            if (($linkedUnit['id'] ?? null) === null && !empty($it['conversion_rate']) && (float)$it['conversion_rate'] > 0) {
-                $hasActiveLinks = $product->relationLoaded('unitLinks')
-                    ? $product->unitLinks->contains(fn ($ul) => (bool)$ul->is_active && $ul->unit_type === 'sale')
-                    : $product->unitLinks()->where('is_active', true)->where('unit_type', 'sale')->exists();
-                if (!$hasActiveLinks) {
-                    $linkedUnit['conversion_rate'] = (float)$it['conversion_rate'];
+            if (($linkedUnit['id'] ?? null) === null && isset($it['conversion_rate']) && $it['conversion_rate'] !== '' && $it['conversion_rate'] !== null) {
+                $requestedRate = (float)$it['conversion_rate'];
+                if ($requestedRate <= 0 || abs($requestedRate - 1.0) > 0.0001) {
+                    $this->throwValidationError(
+                        "items.{$idx}.conversion_rate",
+                        "Custom conversion_rate ({$requestedRate}) is not permitted for '{$product->name}' without an active configured unit link."
+                    );
                 }
             }
             $convRate = max(0.0001, (float)($linkedUnit['conversion_rate'] ?? 1.0));
@@ -1025,6 +1026,34 @@ class SaleReturnController extends Controller
         $dueAmount = max(0.0, round($netCashRefundable - $paidAmount, 2));
         $paymentStatus = $dueAmount <= 0.001 ? 'Paid' : ($paidAmount > 0.001 ? 'Partial' : 'Unpaid');
 
+        // BUG-010 / C-07: Walk-in / unregistered customers cannot hold open unpaid return credit balances
+        if ($targetStatus === 'Completed' && ($dueAmount > 0.01 || in_array($paymentStatus, ['Unpaid', 'Partial'], true))) {
+            $retCustId = $validated['customer_id'] ?? $linkedSale->customer_id;
+            $retCustName = strtolower(trim((string)($validated['customer_name'] ?? $linkedSale->customer_name ?? '')));
+            $isWalkInReturn = empty($retCustId)
+                || str_contains($retCustName, 'walk-in')
+                || str_contains($retCustName, 'walk in')
+                || str_contains($retCustName, 'walkin')
+                || $retCustName === 'guest';
+            if (!$isWalkInReturn && $retCustId) {
+                $retCustObj = Customer::find($retCustId);
+                if (!$retCustObj) {
+                    $isWalkInReturn = true;
+                } else {
+                    $dbName = strtolower(trim((string)$retCustObj->name));
+                    if (str_contains($dbName, 'walk-in') || str_contains($dbName, 'walk in') || str_contains($dbName, 'walkin') || $dbName === 'guest') {
+                        $isWalkInReturn = true;
+                    }
+                }
+            }
+            if ($isWalkInReturn) {
+                $this->throwValidationError(
+                    'payment_status',
+                    'Walk-in Customer Sale Return များအတွက် Unpaid / Partial (ငွေပြန်မအမ်းဘဲ ကျန်ရှိခြင်း) ခွင့်မပြုပါ။ ငွေအပြည့် (Paid) ပြန်အမ်းပေးရပါမည်။'
+                );
+            }
+        }
+
         return [
             'subtotal'              => $computedSubtotal,
             'discount'              => $orderDiscount,
@@ -1210,14 +1239,17 @@ class SaleReturnController extends Controller
                 movementDate:   (string)($return->date ?? now())
             );
 
+            $overdraftAbsorbed = $unitService->consumeLastOverdraftAbsorbed();
+
             $fifoRes = $fifoService->restoreForSaleReturn(
-                warehouseId:         $warehouseId,
-                productId:           (int)$product->id,
-                variantId:           $variantId,
-                baseQty:             $baseQty,
-                saleReturn:          $return,
-                linkedSale:          $linkedSale,
-                productFallbackCost: $fallbackBaseCost
+                warehouseId:          $warehouseId,
+                productId:            (int)$product->id,
+                variantId:            $variantId,
+                baseQty:              $baseQty,
+                saleReturn:           $return,
+                linkedSale:           $linkedSale,
+                productFallbackCost:  $fallbackBaseCost,
+                overdraftAbsorbedQty: $overdraftAbsorbed
             );
 
             $avgBaseCost = (float)$fifoRes['avg_unit_cost'];
@@ -2289,6 +2321,27 @@ class SaleReturnController extends Controller
             $newPaid = round((float)collect($remainingPayments)->sum('amount'), 2);
             $newDue = max(0.0, round($netRefundCeiling - $newPaid, 2));
             $newStatus = $newPaid <= 0.001 ? ($netRefundCeiling <= 0.001 ? 'Paid' : 'Unpaid') : ($newDue <= 0.001 ? 'Paid' : 'Partial');
+
+            if ($return->status === 'Completed' && ($newDue > 0.01 || in_array($newStatus, ['Unpaid', 'Partial'], true))) {
+                $retCustName = strtolower(trim((string)($return->customer_name ?? '')));
+                $isWalkInReturn = empty($return->customer_id)
+                    || str_contains($retCustName, 'walk-in')
+                    || str_contains($retCustName, 'walk in')
+                    || str_contains($retCustName, 'walkin')
+                    || $retCustName === 'guest';
+                if (!$isWalkInReturn && $return->customer_id) {
+                    $retCustObj = Customer::find($return->customer_id);
+                    if (!$retCustObj || str_contains(strtolower((string)$retCustObj->name), 'walk-in') || str_contains(strtolower((string)$retCustObj->name), 'walk in')) {
+                        $isWalkInReturn = true;
+                    }
+                }
+                if ($isWalkInReturn) {
+                    $this->throwValidationError(
+                        'payment_status',
+                        'Walk-in Customer Sale Return များအတွက် ငွေပြန်အမ်းမှတ်တမ်း ဖျက်၍ Unpaid / Partial ထားရှိခွင့်မပြုပါ။'
+                    );
+                }
+            }
 
             $uniqueTypes = collect($remainingPayments)->pluck('payment_type')->filter()->unique();
             $newPaymentType = $uniqueTypes->count() > 1

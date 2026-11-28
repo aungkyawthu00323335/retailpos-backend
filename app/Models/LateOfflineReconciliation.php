@@ -29,6 +29,10 @@ class LateOfflineReconciliation extends Model
         'payment_type',
         'reason',
         'status',
+        'resolution_action',
+        'resolved_by',
+        'resolved_by_name',
+        'resolved_at',
         'notes',
     ];
 
@@ -38,8 +42,10 @@ class LateOfflineReconciliation extends Model
         'original_cash_register_id' => 'integer',
         'syncing_open_register_id' => 'integer',
         'user_id' => 'integer',
+        'resolved_by' => 'integer',
         'sale_date' => 'datetime',
         'synced_at' => 'datetime',
+        'resolved_at' => 'datetime',
         'sale_grand_total' => 'float',
         'cash_amount' => 'float',
         'non_cash_amount' => 'float',

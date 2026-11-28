@@ -1235,6 +1235,10 @@ class PurchaseController extends Controller
                 $purchase->update(['payments_payload' => json_encode([$initialPayment])]);
             }
 
+            // BUG-009 / C-06: Keep open CashRegister expected_cash DB column synced on Cash Purchases (outflow = -1)
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($purchase->fresh(), ['Received', 'Completed']);
+            $accounting->syncOpenRegisterCashDeltas([], $afterCashByReg, -1);
+
             DB::commit();
             $this->clearPurchaseRelatedCaches();
 
@@ -2394,6 +2398,7 @@ class PurchaseController extends Controller
                 DB::rollBack();
                 return response()->json(['status' => 'error', 'message' => $regDeltaErr], 422);
             }
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, -1);
 
             $netAdjustment = $isTaxRecoverable
                 ? ($shipping - $discount)
@@ -2780,6 +2785,8 @@ class PurchaseController extends Controller
                 );
             }
 
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, [], -1);
+
             $purchase->items()->delete();
             $purchase->delete();
 
@@ -2980,7 +2987,10 @@ class PurchaseController extends Controller
             if ($purchase->cash_register_id === null && $defaultRegisterId !== null) {
                 $purchaseUpdate['cash_register_id'] = $defaultRegisterId;
             }
+            $beforeCashByReg = $accounting->extractDocumentCashByRegister($purchase, ['Received', 'Completed']);
             $purchase->update($purchaseUpdate);
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($purchase->fresh(), ['Received', 'Completed']);
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, -1);
 
             // Reconcile Supplier balance_due under lock (only Received/Completed POs carry AP)
             if (in_array($purchase->status, ['Received', 'Completed'], true)) {
@@ -3144,6 +3154,7 @@ class PurchaseController extends Controller
                 ? 'N/A'
                 : $this->resolveDerivedPaymentType($remainingPayments, $purchase->payment_type ?: 'Cash');
 
+            $beforeCashByReg = $accounting->extractDocumentCashByRegister($purchase, ['Received', 'Completed']);
             $purchase->update([
                 'payments_payload' => json_encode(array_values($remainingPayments)),
                 'paid_amount'      => $newPaid,
@@ -3151,6 +3162,8 @@ class PurchaseController extends Controller
                 'payment_status'   => $newStatus,
                 'payment_type'     => $newPaymentType,
             ]);
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($purchase->fresh(), ['Received', 'Completed']);
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, -1);
 
             // Restore Supplier balance_due atomically under lock (only Received/Completed POs carry AP)
             if (in_array($purchase->status, ['Received', 'Completed'], true)) {

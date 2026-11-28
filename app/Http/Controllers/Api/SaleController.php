@@ -392,8 +392,47 @@ class SaleController extends Controller
                 }
             }
 
-            // Back-office cash payment (no register attached): reconcile only if sale owner/actor has an open shift
-            $this->reconcileRegisterCash($sale, $legCashAmount, 'decrement', null, null, false);
+            // Back-office cash payment (no register attached): reconcile against actor/owner's active open shift
+            // with an explicit void_refund audit row so cash_registers.expected_cash, Z-Report, and Cash Flow stay 100% aligned (BUG-009).
+            $openReg = $findFallbackOpenRegister();
+            if ($openReg) {
+                $curExpected = $openReg->expected_cash !== null ? (float)$openReg->expected_cash : (float)$openReg->opening_cash;
+                $openReg->update(['expected_cash' => round($curExpected - $legCashAmount, 2)]);
+                if ($hasTxTable) {
+                    \App\Models\CashRegisterTransaction::create([
+                        'cash_register_id' => $openReg->id,
+                        'type' => 'void_refund',
+                        'amount' => round($legCashAmount, 2),
+                        'reason' => 'Back-office void cash refund for Sale #' . ($sale->reference_no ?? ''),
+                        'authorized_by' => $sale->voided_by ?? ($actor?->name ?? auth()->user()?->name ?? 'Manager'),
+                    ]);
+                }
+                if ($hasPreservedCol) {
+                    if (!empty($paymentIdsByReg[0])) {
+                        foreach ($paymentIdsByReg[0] as $pid) {
+                            $preservedPayments[$pid] = 0;
+                        }
+                    } else {
+                        $histPay = SalePayment::create([
+                            'sale_id' => $sale->id,
+                            'cash_register_id' => null,
+                            'reference_no' => 'PAY-HIST-' . $sale->id . '-' . strtoupper(\Illuminate\Support\Str::random(6)),
+                            'payment_date' => $this->normalizeSaleDateTime((string)($sale->date ?? now())),
+                            'payment_type' => $sale->payment_type ?: 'Cash',
+                            'amount' => round($legCashAmount, 2),
+                            'received_amount' => round($legCashAmount, 2),
+                            'change_amount' => 0.0,
+                            'notes' => 'Historical back-office cash receipt preserved on void refund',
+                            'created_by' => $sale->created_by,
+                            'user_id' => $sale->user_id,
+                            'user_name' => $sale->user_name ?? $sale->created_by,
+                            'user_role' => $sale->user_role ?? 'Cashier',
+                            'preserved_on_void' => true,
+                        ]);
+                        $preservedPayments[(int)$histPay->id] = 0;
+                    }
+                }
+            }
         }
 
         return $preservedPayments;
@@ -1317,6 +1356,7 @@ class SaleController extends Controller
                 : ($validated['payment_type'] ?? 'Cash');
 
             // Non-posted sales (Draft / Pending / Ordered) must never record payments or Cash Register cash
+            $hasCashComponent = false;
             if ($targetStatus !== 'Completed') {
                 $paidAmount = 0.0;
                 $dueAmount = $grandTotal;
@@ -1517,6 +1557,27 @@ class SaleController extends Controller
                         $isLateOfflineReconciliation = true;
                         $cashRegisterId = (int)$matchedClosed->id;
                     }
+                } elseif ($targetStatus === 'Completed') {
+                    // BUG-009 / C-06: Strictly enforce open cash register shift on backend for all POS checkouts
+                    // (explicit pos_flag=true OR POS-only cashiers who lack back-office sales.create, even if they spoof pos_flag=false).
+                    $isExplicitPos = array_key_exists('pos_flag', $validated) && (bool)$validated['pos_flag'] === true;
+                    $isCashierOnly = $authUser !== null
+                        && !$authUser->isSuperAdmin()
+                        && !$authUser->hasPermission('sales.create')
+                        && $authUser->hasPermission('pos.checkout');
+                    if ($isExplicitPos || $isCashierOnly) {
+                        $msg = 'An open cash register shift is required for POS/cash checkout. Please open a cash register first.';
+                        $val = \Illuminate\Support\Facades\Validator::make([], []);
+                        $val->errors()->add('cash_register_id', $msg);
+                        throw new \Illuminate\Validation\ValidationException(
+                            validator: $val,
+                            response: response()->json([
+                                'status' => 'error',
+                                'message' => $msg,
+                                'errors' => ['cash_register_id' => [$msg]],
+                            ], 422)
+                        );
+                    }
                 }
             }
 
@@ -1547,8 +1608,25 @@ class SaleController extends Controller
                     ], 422)
                 );
             }
+            // BUG-010 / C-07: Offline POS checkouts cannot verify real-time customer AR & credit limits; forbid offline credit sales.
+            if ($isOffline && $targetStatus === 'Completed' && ($paymentStatus === 'Unpaid' || $paymentStatus === 'Partial' || $dueAmount > 0.01)) {
+                $msg = 'Offline POS mode တွင် အကြွေး (Unpaid / Partial) ဖြင့် ရောင်းချခွင့်မပြုပါ။ ငွေအပြည့် (Paid) ကောက်ခံပြီးမှသာ ရောင်းချပါ။';
+                $val = \Illuminate\Support\Facades\Validator::make([], []);
+                $val->errors()->add('payment_status', $msg);
+                throw new \Illuminate\Validation\ValidationException(
+                    validator: $val,
+                    response: response()->json([
+                        'status' => 'error',
+                        'message' => $msg,
+                        'errors' => [
+                            'payment_status' => [$msg],
+                        ],
+                    ], 422)
+                );
+            }
             if (!$isWalkIn && $lockedCustomer && $targetStatus === 'Completed' && $dueAmount > 0.01) {
-                if ($lockedCustomer->credit_limit !== null && (float)$lockedCustomer->credit_limit > 0) {
+                // BUG-010 / C-07: credit_limit = 0 enforces Cash-Only (zero credit); only NULL grants unlimited credit.
+                if ($lockedCustomer->credit_limit !== null && (float)$lockedCustomer->credit_limit >= 0) {
                     $existingDueQuery = Sale::where('customer_id', $lockedCustomer->id);
                     Customer::applyReceivableScope($existingDueQuery);
                     $grossOutstanding = (float)$existingDueQuery->sum('due_amount');
@@ -2687,7 +2765,7 @@ class SaleController extends Controller
 
                 if ($sale->customer_id) {
                     $custObj = Customer::where('id', $sale->customer_id)->lockForUpdate()->first();
-                    if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit > 0) {
+                    if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit >= 0) {
                         $existingDueQuery = Sale::where('customer_id', $custObj->id)->where('id', '!=', $sale->id);
                         Customer::applyReceivableScope($existingDueQuery);
                         $grossOutstanding = (float)$existingDueQuery->sum('due_amount');
@@ -3865,10 +3943,10 @@ class SaleController extends Controller
                 );
             }
 
-            // 🛡️ Customer Credit Limit Guard on update (for non-walk-in credit sales)
+            // 🛡️ Customer Credit Limit Guard on update (BUG-010 / C-07: credit_limit = 0 enforces Cash-Only; only NULL = unlimited)
             if (!$isWalkIn && $cId && $targetStatus === 'Completed' && $dueAmount > 0.01) {
                 $custObj = Customer::where('id', $cId)->lockForUpdate()->first();
-                if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit > 0) {
+                if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit >= 0) {
                     $existingDueQuery = Sale::where('customer_id', $custObj->id)->where('id', '!=', $sale->id);
                     Customer::applyReceivableScope($existingDueQuery);
                     $grossOutstanding = (float)$existingDueQuery->sum('due_amount');
@@ -3902,6 +3980,13 @@ class SaleController extends Controller
             $oldRegisterId = $sale->cash_register_id;
             $beforeCashByReg = [];
             $priorSalePayments = $sale->payments()->get();
+            $beforeTendersByReg = $accountingService->extractDocumentTendersByRegister((object)[
+                'status' => $prevStatus,
+                'cash_register_id' => $oldRegisterId,
+                'payment_type' => $sale->payment_type,
+                'paid_amount' => $sale->paid_amount,
+                'payments' => $priorSalePayments,
+            ], ['Completed']);
             if ($prevStatus === 'Completed') {
                 if ($priorSalePayments->isNotEmpty()) {
                     foreach ($priorSalePayments as $ep) {
@@ -4163,10 +4248,17 @@ class SaleController extends Controller
                 $sale->payments()->update(['cash_register_id' => $effectiveRegId]);
             }
 
-            // Synchronize cash registers per payment leg's actual register ID (never mutating closed shifts)
+            // Synchronize cash registers per payment leg's actual register ID (never mutating closed shifts across ANY tender)
             $afterCashByReg = [];
+            $updatedPayments = $targetStatus === 'Completed' ? $sale->payments()->get() : collect();
+            $afterTendersByReg = $accountingService->extractDocumentTendersByRegister((object)[
+                'status' => $targetStatus,
+                'cash_register_id' => $newPaymentRegId ?: $effectiveRegId,
+                'payment_type' => $validated['payment_type'] ?? $sale->payment_type,
+                'paid_amount' => $paidAmount,
+                'payments' => $updatedPayments,
+            ], ['Completed']);
             if ($targetStatus === 'Completed') {
-                $updatedPayments = $sale->payments()->get();
                 if ($updatedPayments->isNotEmpty()) {
                     foreach ($updatedPayments as $up) {
                         if ($accountingService->isCashPaymentType($up->payment_type) && (float)$up->amount > 0.001) {
@@ -4181,6 +4273,10 @@ class SaleController extends Controller
                 }
             }
 
+            if ($errMsg = $accountingService->assertRegisterTendersMutable($beforeTendersByReg, $afterTendersByReg)) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => $errMsg], 422);
+            }
             if ($errMsg = $accountingService->assertCashRegisterDeltaMutable($beforeCashByReg, $afterCashByReg)) {
                 DB::rollBack();
                 return response()->json(['status' => 'error', 'message' => $errMsg], 422);
@@ -4443,9 +4539,35 @@ class SaleController extends Controller
                 }
             }
 
-            // 4. Till Cash Register Deduction if cash was received
+            // 4. Closed-shift immutability (ALL tenders: Cash + Card + Digital) & Till Cash Register Deduction
             $cashPaid = 0.0;
             $existingSalePayments = $sale->payments()->get();
+            if (\Illuminate\Support\Facades\Schema::hasTable('cash_registers')) {
+                $nonCashRegIds = collect();
+                if ($existingSalePayments->isNotEmpty()) {
+                    $nonCashRegIds = $existingSalePayments
+                        ->filter(fn($p) => !$accountingService->isCashPaymentType($p->payment_type) && (float)$p->amount > 0.001)
+                        ->map(fn($p) => (int)($p->cash_register_id ?: ($sale->cash_register_id ?: 0)))
+                        ->filter(fn($rid) => $rid > 0)
+                        ->unique()
+                        ->values();
+                } elseif (!empty($sale->cash_register_id) && !$accountingService->isCashPaymentType($sale->payment_type) && (float)$sale->paid_amount > 0.001) {
+                    $nonCashRegIds = collect([(int)$sale->cash_register_id]);
+                }
+                if ($nonCashRegIds->isNotEmpty()) {
+                    $closedNonCashReg = \App\Models\CashRegister::whereIn('id', $nonCashRegIds->all())
+                        ->whereRaw('LOWER(status) NOT IN (?, ?)', ['open', 'opened'])
+                        ->first();
+                    if ($closedNonCashReg) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => 'error',
+                            'message' => "Cannot void sale: non-cash payment belongs to closed cash register #{$closedNonCashReg->reference_no}. Closed shift tender totals are immutable; please process a Sale Return / Refund instead.",
+                        ], 422);
+                    }
+                }
+            }
+
             if ($existingSalePayments->isNotEmpty()) {
                 $cashPaid = round((float) $existingSalePayments->filter(
                     fn($p) => $accountingService->isCashPaymentType($p->payment_type)
@@ -4477,13 +4599,14 @@ class SaleController extends Controller
                 }
             }
 
-            // 6. Remove active payment records while preserving closed-shift Cash legs that posted a cross-shift void_refund
+            // 6. Remove active payment records while preserving closed-shift / back-office Cash legs that posted a void_refund
             if (!empty($preservedClosedVoidPayments)) {
                 foreach ($preservedClosedVoidPayments as $preservedPid => $closedRegId) {
-                    SalePayment::where('id', $preservedPid)->update([
-                        'preserved_on_void' => true,
-                        'cash_register_id' => $closedRegId,
-                    ]);
+                    $preserveCols = ['preserved_on_void' => true];
+                    if ($closedRegId > 0) {
+                        $preserveCols['cash_register_id'] = $closedRegId;
+                    }
+                    SalePayment::where('id', $preservedPid)->update($preserveCols);
                 }
                 $sale->payments()->whereNotIn('id', array_keys($preservedClosedVoidPayments))->delete();
             } else {

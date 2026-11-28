@@ -1468,10 +1468,10 @@ class QuotationController extends Controller
                 ], 422);
             }
 
-            // 🛡️ Guard 2: Customer Credit Limit Guard (locked; deducts active return credit notes to match AR ledger)
+            // 🛡️ Guard 2: Customer Credit Limit Guard (BUG-010 / C-07: credit_limit = 0 enforces Cash-Only; only null = unlimited)
             if (!$isWalkIn && $cId && $dueAmount > 0.01) {
                 $custObj = Customer::where('id', $cId)->lockForUpdate()->first();
-                if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit > 0) {
+                if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit >= 0) {
                     $existingDueQuery = Sale::where('customer_id', $custObj->id);
                     Customer::applyReceivableScope($existingDueQuery);
                     $openReturnCreditQuery = \App\Models\SaleReturn::where('customer_id', $custObj->id);

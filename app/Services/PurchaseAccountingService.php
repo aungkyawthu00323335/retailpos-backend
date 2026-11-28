@@ -1387,6 +1387,120 @@ class PurchaseAccountingService
     }
 
     /**
+     * Atomically sync open CashRegister expected_cash columns from before/after per-register cash maps.
+     *
+     * @param array<int, float> $beforeCashByReg
+     * @param array<int, float> $afterCashByReg
+     * @param int $direction +1 for cash inflows (Sales, Purchase Returns), -1 for cash outflows (Purchases, Sale Returns, Expenses)
+     */
+    public function syncOpenRegisterCashDeltas(array $beforeCashByReg, array $afterCashByReg, int $direction = 1): void
+    {
+        $allRegIds = array_unique(array_merge(array_keys($beforeCashByReg), array_keys($afterCashByReg)));
+        foreach ($allRegIds as $regId) {
+            $delta = round((($afterCashByReg[$regId] ?? 0.0) - ($beforeCashByReg[$regId] ?? 0.0)) * $direction, 2);
+            if (abs($delta) > 0.001) {
+                $this->adjustOpenRegisterExpectedCash((int)$regId, $delta);
+            }
+        }
+    }
+
+    /**
+     * Extract ALL tender totals (Cash + Card + Digital + Bank + Other) grouped by CashRegister ID and tender bucket
+     * so closed-shift immutability is enforced across EVERY payment method (BUG-009 / C-06).
+     *
+     * @return array<int, array<string, float>>
+     */
+    public function extractDocumentTendersByRegister(object $doc, array $recognizedStatuses): array
+    {
+        $status = (string)($doc->status ?? '');
+        if (!empty($recognizedStatuses) && !in_array($status, $recognizedStatuses, true)) {
+            return [];
+        }
+
+        $byRegister = [];
+        $rawPayload = $doc->payments_payload ?? null;
+        $lines = is_array($rawPayload)
+            ? $rawPayload
+            : (!empty($rawPayload) ? json_decode((string)$rawPayload, true) : null);
+
+        if ((!is_array($lines) || empty($lines)) && isset($doc->payments) && is_iterable($doc->payments)) {
+            $lines = [];
+            foreach ($doc->payments as $pRow) {
+                $lines[] = is_array($pRow) ? $pRow : $pRow->toArray();
+            }
+        }
+
+        $headerRegId = !empty($doc->cash_register_id) ? (int)$doc->cash_register_id : null;
+        if (is_array($lines) && !empty($lines)) {
+            foreach ($lines as $p) {
+                if (!is_array($p)) {
+                    continue;
+                }
+                $lineRegId = array_key_exists('cash_register_id', $p)
+                    ? ($p['cash_register_id'] !== null && $p['cash_register_id'] !== '' ? (int)$p['cash_register_id'] : null)
+                    : $headerRegId;
+                if ($lineRegId === null || $lineRegId <= 0) {
+                    continue;
+                }
+                $amt = round((float)($p['amount'] ?? 0), 2);
+                if ($amt <= 0.0) {
+                    continue;
+                }
+                $pTypeRaw = trim((string)($p['payment_type'] ?? ($doc->payment_type ?? 'Cash')));
+                $bucket = $this->isCashPaymentType($pTypeRaw)
+                    ? 'cash'
+                    : ('non_cash:' . strtolower($pTypeRaw !== '' ? $pTypeRaw : 'other'));
+                $byRegister[$lineRegId][$bucket] = round(($byRegister[$lineRegId][$bucket] ?? 0.0) + $amt, 2);
+            }
+        } elseif ($headerRegId !== null && $headerRegId > 0 && (float)($doc->paid_amount ?? 0) > 0.001) {
+            $pTypeRaw = trim((string)($doc->payment_type ?? ($doc->payment_method ?? 'Cash')));
+            $bucket = $this->isCashPaymentType($pTypeRaw)
+                ? 'cash'
+                : ('non_cash:' . strtolower($pTypeRaw !== '' ? $pTypeRaw : 'other'));
+            $byRegister[$headerRegId][$bucket] = round(($byRegister[$headerRegId][$bucket] ?? 0.0) + (float)$doc->paid_amount, 2);
+        }
+
+        return $byRegister;
+    }
+
+    /**
+     * Reject document mutations/deletions that would retroactively alter ANY tender (Cash, Card, Digital, Bank)
+     * belonging to an already-closed CashRegister shift (BUG-009 / C-06).
+     *
+     * @param array<int, array<string, float>> $beforeByReg
+     * @param array<int, array<string, float>> $afterByReg
+     */
+    public function assertRegisterTendersMutable(array $beforeByReg, array $afterByReg): ?string
+    {
+        if (!Schema::hasTable('cash_registers')) {
+            return null;
+        }
+
+        $allRegIds = array_unique(array_merge(array_keys($beforeByReg), array_keys($afterByReg)));
+        foreach ($allRegIds as $regId) {
+            $beforeMap = $beforeByReg[$regId] ?? [];
+            $afterMap = $afterByReg[$regId] ?? [];
+            $allBuckets = array_unique(array_merge(array_keys($beforeMap), array_keys($afterMap)));
+            $changed = false;
+            foreach ($allBuckets as $bucket) {
+                if (abs((float)($beforeMap[$bucket] ?? 0.0) - (float)($afterMap[$bucket] ?? 0.0)) > 0.005) {
+                    $changed = true;
+                    break;
+                }
+            }
+            if (!$changed) {
+                continue;
+            }
+            $register = CashRegister::find((int)$regId);
+            if ($register && !in_array(strtolower(trim((string)$register->status)), ['open', 'opened'], true)) {
+                return "Cash register #{$register->reference_no} is closed and its historical shift tender totals (cash and non-cash) cannot be altered or deleted.";
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Reject document mutations or deletions that would retroactively alter any closed CashRegister's cash balance.
      *
      * @param array<int, float> $beforeCashByReg
@@ -1415,7 +1529,7 @@ class PurchaseAccountingService
     }
 
     /**
-     * Reject deleting a specific payment leg tied to an already-closed CashRegister.
+     * Reject deleting ANY payment leg (Cash, Card, Digital, Bank) tied to an already-closed CashRegister (BUG-009 / C-06).
      */
     public function assertPaymentLegRegisterMutable(?int $legRegisterId, ?int $fallbackDocRegisterId, ?string $paymentType): ?string
     {
@@ -1427,11 +1541,6 @@ class PurchaseAccountingService
             ? $legRegisterId
             : (($fallbackDocRegisterId !== null && $fallbackDocRegisterId > 0) ? $fallbackDocRegisterId : null);
         if ($regId === null) {
-            return null;
-        }
-
-        $pType = strtolower(trim((string)$paymentType));
-        if (!str_contains($pType, 'cash') && !str_contains($pType, 'split') && $pType !== '') {
             return null;
         }
 

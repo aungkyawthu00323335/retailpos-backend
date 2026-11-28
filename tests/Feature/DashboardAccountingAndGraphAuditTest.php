@@ -129,14 +129,15 @@ class DashboardAccountingAndGraphAuditTest extends TestCase
             'return_cost_total' => 3000.0,
         ]);
 
-        // Expected Today figures (tax & shipping excluded):
+        // Expected Today figures (Option A / BUG-008: product revenue ex-shipping; net shipping income added to Net Profit):
         // Gross Sales ex-tax/ex-shipping = 50,000 + 10,000 = 60,000
         // Sale Returns ex-tax = 5,000
         // Net Sales = 55,000
         // COGS = 30,000 + 6,000 (fallback!) - 3,000 (returned) = 33,000
         // Gross Profit = 22,000
+        // Shipping Income = 1,000
         // Expenses = 4,000
-        // Net Profit = 18,000
+        // Net Profit = 22,000 + 1,000 - 4,000 = 19,000
         $dashRes = $this->getJson("/api/reports/dashboard-summary?date_filter=today&year={$year}&compact=1");
         $dashRes->assertStatus(200)
             ->assertJsonPath('data.total_sales', 60000)
@@ -145,11 +146,12 @@ class DashboardAccountingAndGraphAuditTest extends TestCase
             ->assertJsonPath('data.cogs', 33000)
             ->assertJsonPath('data.total_expenses', 4000)
             ->assertJsonPath('data.gross_profit', 22000)
-            ->assertJsonPath('data.net_profit', 18000)
+            ->assertJsonPath('data.shipping_income', 1000)
+            ->assertJsonPath('data.net_profit', 19000)
             ->assertJsonPath('data.today_sales', 55000)
             ->assertJsonPath('data.today_expenses', 4000)
             ->assertJsonPath('data.today_cogs', 33000)
-            ->assertJsonPath('data.today_profit', 18000);
+            ->assertJsonPath('data.today_profit', 19000);
 
         // Must match Profit & Loss Report to the exact kyat!
         $pnlRes = $this->getJson('/api/reports/profit-loss?date_filter=today');

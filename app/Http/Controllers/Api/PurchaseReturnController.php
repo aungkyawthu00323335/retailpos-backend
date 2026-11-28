@@ -2117,6 +2117,10 @@ class PurchaseReturnController extends Controller
                 }
             }
 
+            // BUG-009 / C-06: Keep open CashRegister expected_cash DB column synced on Cash Purchase Returns (inflow = +1)
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($return->fresh(), ['Completed', 'Received']);
+            $accounting->syncOpenRegisterCashDeltas([], $afterCashByReg, 1);
+
             DB::commit();
             $this->clearPurchaseReturnCache();
 
@@ -2450,6 +2454,7 @@ class PurchaseReturnController extends Controller
                 DB::rollBack();
                 return response()->json(['status' => 'error', 'message' => $regDeltaErr], 422);
             }
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, 1);
 
             $newItemsSig = collect(is_array($newItems) ? $newItems : [])->map(function ($it) {
                 $qty = round((float)($it['quantity'] ?? 0), 4);
@@ -2598,6 +2603,8 @@ class PurchaseReturnController extends Controller
                 $this->revertReturnStockAndBatches($return);
                 $this->revertLedgerAndPurchaseOffset($return);
             }
+
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, [], 1);
 
             $return->delete();
 
@@ -2818,7 +2825,10 @@ class PurchaseReturnController extends Controller
             if (empty($return->cash_register_id) && $defaultRegisterId !== null) {
                 $updateFields['cash_register_id'] = $defaultRegisterId;
             }
+            $beforeCashByReg = $accounting->extractDocumentCashByRegister($return, ['Completed', 'Received']);
             $return->update($updateFields);
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($return->fresh(), ['Completed', 'Received']);
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, 1);
 
             // Restore Supplier AP (locked) and release PurchaseReturnAllocation credit offsets when refund cash arrives
             $applied = round(min($priorDue, $totalIncomingPayment), 2);
@@ -3079,6 +3089,7 @@ class PurchaseReturnController extends Controller
                     : 'N/A';
             }
 
+            $beforeCashByReg = $accounting->extractDocumentCashByRegister($return, ['Completed', 'Received']);
             $return->update([
                 'payments_payload' => json_encode(array_values($remainingPayments)),
                 'paid_amount'      => $newPaid,
@@ -3086,6 +3097,8 @@ class PurchaseReturnController extends Controller
                 'payment_status'   => $newStatus,
                 'payment_type'     => $newPaymentType,
             ]);
+            $afterCashByReg = $accounting->extractDocumentCashByRegister($return->fresh(), ['Completed', 'Received']);
+            $accounting->syncOpenRegisterCashDeltas($beforeCashByReg, $afterCashByReg, 1);
 
             // When refund payment is deleted on a Completed return, due_amount goes back up, reducing Supplier AP and allocating credit offset to linked PO
             $reversedDue = round(max(0.0, $newDue - $priorDue), 2);

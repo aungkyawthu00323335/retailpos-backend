@@ -228,6 +228,7 @@ class ReportController extends Controller
         $result = [
             'returns_total' => 0.0,
             'returns_tax' => 0.0,
+            'returns_shipping' => 0.0,
             'returned_cogs' => 0.0,
             'by_month_warehouse' => [],
             'by_month' => [],
@@ -411,6 +412,7 @@ class ReportController extends Controller
 
             $result['returns_total'] += $rowNetRev;
             $result['returns_tax'] += $rowTax;
+            $result['returns_shipping'] += $shipping;
             $result['returned_cogs'] += $rowCogs;
 
             if ($groupByMonthWarehouse) {
@@ -424,11 +426,13 @@ class ReportController extends Controller
                             'w_name' => $wName,
                             'returns_total' => 0.0,
                             'returns_tax' => 0.0,
+                            'returns_shipping' => 0.0,
                             'returned_cogs' => 0.0,
                         ];
                     }
                     $result['by_month_warehouse'][$mKey]['returns_total'] += $rowNetRev;
                     $result['by_month_warehouse'][$mKey]['returns_tax'] += $rowTax;
+                    $result['by_month_warehouse'][$mKey]['returns_shipping'] += $shipping;
                     $result['by_month_warehouse'][$mKey]['returned_cogs'] += $rowCogs;
                 }
             }
@@ -440,11 +444,13 @@ class ReportController extends Controller
                         $result['by_month'][$mIdx] = [
                             'returns_total' => 0.0,
                             'returns_tax' => 0.0,
+                            'returns_shipping' => 0.0,
                             'returned_cogs' => 0.0,
                         ];
                     }
                     $result['by_month'][$mIdx]['returns_total'] += $rowNetRev;
                     $result['by_month'][$mIdx]['returns_tax'] += $rowTax;
+                    $result['by_month'][$mIdx]['returns_shipping'] += $shipping;
                     $result['by_month'][$mIdx]['returned_cogs'] += $rowCogs;
                 }
             }
@@ -1228,6 +1234,7 @@ class ReportController extends Controller
             COALESCE(SUM({$plNetSaleSql}), 0) as total_sales,
             COALESCE(SUM(sales.grand_total), 0) as gross_invoiced_sales,
             COALESCE(SUM(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0)), 0) as tax_collected,
+            COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as sales_shipping,
             COALESCE(SUM(sales.paid_amount), 0) as paid_amount,
             COALESCE(SUM(sales.due_amount), 0) as due_amount,
             COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs,
@@ -1238,6 +1245,7 @@ class ReportController extends Controller
         $totalSales = round((float)($periodSalesAgg->total_sales ?? 0), 2);
         $grossInvoicedSales = round((float)($periodSalesAgg->gross_invoiced_sales ?? 0), 2);
         $taxCollected = round((float)($periodSalesAgg->tax_collected ?? 0), 2);
+        $periodSalesShipping = round((float)($periodSalesAgg->sales_shipping ?? 0), 2);
         $periodPaid = round((float)($periodSalesAgg->paid_amount ?? 0), 2);
         $periodDue = round((float)($periodSalesAgg->due_amount ?? 0), 2);
         $ordersCount = (int)($periodSalesAgg->orders_count ?? 0);
@@ -1254,10 +1262,12 @@ class ReportController extends Controller
             ->selectRaw("
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN {$plNetSaleSql} ELSE 0 END), 0) as today_sales,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN 1 ELSE 0 END), 0) as today_sales_count,
+                COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN COALESCE(sales.shipping, 0) ELSE 0 END), 0) as today_shipping,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? AND sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as today_cogs,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? AND (sales.total_cogs IS NULL OR sales.total_cogs <= 0) THEN 1 ELSE 0 END), 0) as today_missing_cogs,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN {$plNetSaleSql} ELSE 0 END), 0) as yesterday_sales
             ", [
+                $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
@@ -1267,6 +1277,7 @@ class ReportController extends Controller
 
         $todayGrossSales = round((float)($pulseSalesAgg->today_sales ?? 0), 2);
         $todaySalesCount = (int)($pulseSalesAgg->today_sales_count ?? 0);
+        $todaySalesShipping = round((float)($pulseSalesAgg->today_shipping ?? 0), 2);
         $todayCogs = (float)($pulseSalesAgg->today_cogs ?? 0);
         $todayMissingCogsCount = (int)($pulseSalesAgg->today_missing_cogs ?? 0);
         $yesterdaySales = round((float)($pulseSalesAgg->yesterday_sales ?? 0), 2);
@@ -1274,22 +1285,29 @@ class ReportController extends Controller
         // Sales Returns & Returned-Goods COGS (Tax-Exclusive & Ex-Shipping matching P&L, with unlayered catalog COGS + line-tax support)
         $totalSaleReturns = 0.0;
         $totalReturnedCogs = 0.0;
+        $periodReturnShipping = 0.0;
         $todaySaleReturns = 0.0;
         $todayReturnedCogs = 0.0;
+        $todayReturnShipping = 0.0;
         $yesterdaySaleReturns = 0.0;
         try {
             $srPeriod = $this->computeSaleReturnAdjustments($startDate, $endDate, $warehouse, $warehouseId, $allowedOutlets);
             $totalSaleReturns = $srPeriod['returns_total'];
             $taxCollected = round(max(0.0, $taxCollected - $srPeriod['returns_tax']), 2);
+            $periodReturnShipping = (float)($srPeriod['returns_shipping'] ?? 0.0);
             $totalReturnedCogs = $srPeriod['returned_cogs'];
 
             $srToday = $this->computeSaleReturnAdjustments($todayStart, $todayEnd, $warehouse, $warehouseId, $allowedOutlets);
             $todaySaleReturns = $srToday['returns_total'];
+            $todayReturnShipping = (float)($srToday['returns_shipping'] ?? 0.0);
             $todayReturnedCogs = $srToday['returned_cogs'];
 
             $srYesterday = $this->computeSaleReturnAdjustments($yesterdayStart, $yesterdayEnd, $warehouse, $warehouseId, $allowedOutlets);
             $yesterdaySaleReturns = $srYesterday['returns_total'];
         } catch (\Throwable $e) {}
+
+        $shippingIncome = round($periodSalesShipping - $periodReturnShipping, 2);
+        $todayShippingIncome = round($todaySalesShipping - $todayReturnShipping, 2);
 
         $netSales = round($totalSales - $totalSaleReturns, 2);
         $todaySales = round($todayGrossSales - $todaySaleReturns, 2);
@@ -1451,10 +1469,10 @@ class ReportController extends Controller
         $totalCogs = round($totalCogs - $totalReturnedCogs, 2);
         $todayCogs = round($todayCogs - $todayReturnedCogs, 2);
         $grossProfit = round($netSales - $totalCogs, 2);
-        $netProfit = round($grossProfit - $totalExpenses - $totalAdjustmentLoss + $totalAdjustmentGain + $totalPurchaseReturnVariance, 2);
+        $netProfit = round($grossProfit + $shippingIncome - $totalExpenses - $totalAdjustmentLoss + $totalAdjustmentGain + $totalPurchaseReturnVariance, 2);
         $profitMarginPct = $netSales > 0 ? round(($netProfit / $netSales) * 100, 2) : 0.0;
         $todayGrossProfit = round($todaySales - $todayCogs, 2);
-        $todayProfit = round($todayGrossProfit - $todayExpenses + $todayAdjustmentNet + $todayPurchaseReturnVariance, 2);
+        $todayProfit = round($todayGrossProfit + $todayShippingIncome - $todayExpenses + $todayAdjustmentNet + $todayPurchaseReturnVariance, 2);
 
         // 6. Balance Sheet Snapshot (AR, AP, Shelf Inventory Cost Valuation — independent of date_filter)
         $computeBalanceSheet = function () use ($warehouse, $warehouseId, $allowedOutlets, $canViewCost, $purchaseAccounting): array {
@@ -1697,6 +1715,7 @@ class ReportController extends Controller
             $purchaseAccounting
         ): array {
             $monthlySales = array_fill(0, 12, 0.0);
+            $monthlyShipping = array_fill(0, 12, 0.0);
             $monthlyPurchases = array_fill(0, 12, 0.0);
             $monthlyExpenses = array_fill(0, 12, 0.0);
             $monthlyProfit = array_fill(0, 12, 0.0);
@@ -1718,6 +1737,7 @@ class ReportController extends Controller
                 ->selectRaw("
                     {$monthExprSales} as m,
                     COALESCE(SUM({$plNetSaleSql}), 0) as total,
+                    COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as total_shipping,
                     COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs
                 ")
                 ->groupBy(DB::raw($monthExprSales))
@@ -1727,6 +1747,7 @@ class ReportController extends Controller
                 $mIdx = (int)$row->m;
                 if ($mIdx >= 1 && $mIdx <= 12) {
                     $monthlySales[$mIdx - 1] = round((float)$row->total, 2);
+                    $monthlyShipping[$mIdx - 1] = round((float)($row->total_shipping ?? 0), 2);
                     $monthlyCogs[$mIdx - 1] = round((float)($row->total_cogs ?? 0), 2);
                 }
             }
@@ -1764,6 +1785,7 @@ class ReportController extends Controller
                 foreach ($srYearAdj['by_month'] ?? [] as $mIdx => $srM) {
                     if ($mIdx >= 1 && $mIdx <= 12) {
                         $monthlySales[$mIdx - 1] = round($monthlySales[$mIdx - 1] - (float)$srM['returns_total'], 2);
+                        $monthlyShipping[$mIdx - 1] = round($monthlyShipping[$mIdx - 1] - (float)($srM['returns_shipping'] ?? 0.0), 2);
                         $monthlyCogs[$mIdx - 1] = round($monthlyCogs[$mIdx - 1] - (float)$srM['returned_cogs'], 2);
                     }
                 }
@@ -1888,7 +1910,7 @@ class ReportController extends Controller
                 } catch (\Throwable $e) {}
 
                 for ($i = 0; $i < 12; $i++) {
-                    $monthlyProfit[$i] = round($monthlySales[$i] - $monthlyCogs[$i] - $monthlyExpenses[$i] + $monthlyPrVariance[$i] + $monthlyAdjNet[$i], 2);
+                    $monthlyProfit[$i] = round($monthlySales[$i] - $monthlyCogs[$i] + $monthlyShipping[$i] - $monthlyExpenses[$i] + $monthlyPrVariance[$i] + $monthlyAdjNet[$i], 2);
                 }
             }
 
@@ -2262,6 +2284,7 @@ class ReportController extends Controller
                 'total_sales' => $totalSales,
                 'gross_invoiced_sales' => $grossInvoicedSales,
                 'tax_collected' => $taxCollected,
+                'shipping_income' => $shippingIncome,
                 'total_sale_returns' => $totalSaleReturns,
                 'net_sales' => $netSales,
                 'orders_count' => $ordersCount,
@@ -7074,6 +7097,7 @@ class ReportController extends Controller
                 COUNT(sales.id) as orders_count,
                 COALESCE(SUM({$plNetSaleSql}), 0) as gross_sales,
                 COALESCE(SUM(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0)), 0) as tax_collected,
+                COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as sales_shipping,
                 COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs,
                 COALESCE(SUM(CASE WHEN sales.total_cogs IS NULL OR sales.total_cogs <= 0 THEN 1 ELSE 0 END), 0) as missing_cogs_count
             ")
@@ -7084,20 +7108,25 @@ class ReportController extends Controller
         $ordersCount = 0;
         $grossSales = 0.0;
         $taxCollected = 0.0;
+        $salesShipping = 0.0;
         $cogs = 0.0;
         $cogsMonthlyMap = [];
         $taxMonthlyMap = [];
+        $shippingMonthlyMap = [];
 
         foreach ($salesMonthly as $sm) {
             $ordersCount += (int)$sm->orders_count;
             $grossSales += (float)$sm->gross_sales;
             $smTax = (float)($sm->tax_collected ?? 0);
             $taxCollected += $smTax;
+            $smShipping = (float)($sm->sales_shipping ?? 0);
+            $salesShipping += $smShipping;
             $smCogs = (float)$sm->total_cogs;
             $cogs += $smCogs;
             $mKey = $sm->month_period . '_' . $sm->w_name;
             $cogsMonthlyMap[$mKey] = ($cogsMonthlyMap[$mKey] ?? 0.0) + $smCogs;
             $taxMonthlyMap[$mKey] = ($taxMonthlyMap[$mKey] ?? 0.0) + $smTax;
+            $shippingMonthlyMap[$mKey] = ($shippingMonthlyMap[$mKey] ?? 0.0) + $smShipping;
         }
 
         // 2. Sales Returns Monthly & Global Total (Tax-Exclusive & ex-Shipping matching P&L Revenue, with unlayered COGS + line-tax support)
@@ -7115,11 +7144,13 @@ class ReportController extends Controller
             'w_name' => $r['w_name'],
             'returns_total' => $r['returns_total'],
             'returns_tax_total' => $r['returns_tax'],
+            'returns_shipping_total' => $r['returns_shipping'] ?? 0.0,
             'returned_cogs_total' => $r['returned_cogs'],
         ]);
 
         $saleReturns = (float)$srAdj['returns_total'];
         $taxCollected = round(max(0.0, $taxCollected - (float)$srAdj['returns_tax']), 2);
+        $shippingIncome = round($salesShipping - (float)($srAdj['returns_shipping'] ?? 0.0), 2);
         $returnedCogs = (float)$srAdj['returned_cogs'];
         foreach ($returnsMonthly as $rKey => $rRow) {
             $retCogs = (float)($rRow->returned_cogs_total ?? 0);
@@ -7129,6 +7160,10 @@ class ReportController extends Controller
             $retTax = (float)($rRow->returns_tax_total ?? 0);
             if ($retTax != 0.0) {
                 $taxMonthlyMap[$rKey] = max(0.0, round(($taxMonthlyMap[$rKey] ?? 0.0) - $retTax, 2));
+            }
+            $retShip = (float)($rRow->returns_shipping_total ?? 0);
+            if ($retShip != 0.0) {
+                $shippingMonthlyMap[$rKey] = round(($shippingMonthlyMap[$rKey] ?? 0.0) - $retShip, 2);
             }
         }
         $cogs = round($cogs - $returnedCogs, 2);
@@ -7283,8 +7318,10 @@ class ReportController extends Controller
 
         $netInventoryLoss = max(0.0, round($inventoryLoss - $inventoryGain, 2));
 
-        // Standard GAAP / Retail Accounting: Net Profit = Gross Profit - Operating Expenses - Inventory Loss + Inventory Gain + Purchase Return Cost Variance
-        $netProfit = round($grossProfit - $totalExpenses - $inventoryLoss + $inventoryGain + $purchaseReturnVariance, 2);
+        // Standard GAAP / Retail Accounting (Option A / BUG-008):
+        // Gross Profit = Product Net Sales (ex-shipping) - COGS;
+        // Net Profit = Gross Profit + Net Shipping Income - Operating Expenses - Inventory Loss + Inventory Gain + Purchase Return Cost Variance
+        $netProfit = round($grossProfit + $shippingIncome - $totalExpenses - $inventoryLoss + $inventoryGain + $purchaseReturnVariance, 2);
         $netMarginPct = $netSales > 0 ? round(($netProfit / $netSales) * 100, 2) : 0.0;
 
         // 7. Monthly Period Ledger Breakdown (Union across Sales, Returns, Expenses, and Operating Adjustments)
@@ -7347,6 +7384,7 @@ class ReportController extends Controller
             $mGrossProfit = round($mNetSales - $mCogs, 2);
             $mGrossMarginPct = $mNetSales > 0 ? round(($mGrossProfit / $mNetSales) * 100, 2) : 0.0;
 
+            $mShippingIncome = round((float)($shippingMonthlyMap[$mKey] ?? 0.0), 2);
             $expObj = $expensesMonthly->get($mKey);
             $mExpenses = $expObj ? (float)$expObj->expenses_total : 0.0;
             $adjMObj = $adjMonthly->get($mKey);
@@ -7354,7 +7392,7 @@ class ReportController extends Controller
             $mAdjGain = $adjMObj ? (float)$adjMObj->adj_gain : 0.0;
             $prVObj = $prVarianceMonthly->get($mKey);
             $mPrVariance = $prVObj ? (float)$prVObj->pr_variance : 0.0;
-            $mNetProfit = round($mGrossProfit - $mExpenses - $mAdjLoss + $mAdjGain + $mPrVariance, 2);
+            $mNetProfit = round($mGrossProfit + $mShippingIncome - $mExpenses - $mAdjLoss + $mAdjGain + $mPrVariance, 2);
             $mNetMarginPct = $mNetSales > 0 ? round(($mNetProfit / $mNetSales) * 100, 2) : 0.0;
 
             $status = $mNetProfit >= 0 ? 'Profitable' : 'Loss';
@@ -7385,6 +7423,7 @@ class ReportController extends Controller
                 'cogs' => round($mCogs, 2),
                 'gross_profit' => round($mGrossProfit, 2),
                 'gross_margin_pct' => $mGrossMarginPct,
+                'shipping_income' => round($mShippingIncome, 2),
                 'expenses' => round($mExpenses, 2),
                 'inventory_loss' => round($mAdjLoss, 2),
                 'inventory_gain' => round($mAdjGain, 2),
@@ -7405,6 +7444,7 @@ class ReportController extends Controller
             $cogs = round((float)array_sum(array_column($periods, 'cogs')), 2);
             $grossProfit = round($netSales - $cogs, 2);
             $grossMarginPct = $netSales > 0 ? round(($grossProfit / $netSales) * 100, 2) : 0.0;
+            $shippingIncome = round((float)array_sum(array_column($periods, 'shipping_income')), 2);
             $totalExpenses = round((float)array_sum(array_column($periods, 'expenses')), 2);
             $inventoryLoss = round((float)array_sum(array_column($periods, 'inventory_loss')), 2);
             $inventoryGain = round((float)array_sum(array_column($periods, 'inventory_gain')), 2);
@@ -7471,6 +7511,8 @@ class ReportController extends Controller
             'total_sales_return' => round($saleReturns, 2),
             'total_net_sales' => round($netSales, 2),
             'total_tax_collected' => round($taxCollected, 2),
+            'total_shipping_income' => round($shippingIncome, 2),
+            'shipping_income' => round($shippingIncome, 2),
             'total_gross_purchases' => $canViewCost ? round($grossPurchases, 2) : 0.0,
             'total_purchase_return' => $canViewCost ? round($purchaseReturns, 2) : 0.0,
             'total_net_purchases' => $canViewCost ? round($netPurchases, 2) : 0.0,
@@ -7513,6 +7555,7 @@ class ReportController extends Controller
             'net_purchases' => $canViewCost ? round($netPurchases, 2) : 0.0,
             'cogs' => $canViewCost ? round($cogs, 2) : 0.0,
             'gross_profit' => $canViewCost ? round($grossProfit, 2) : 0.0,
+            'shipping_income' => round($shippingIncome, 2),
             'expenses' => round($totalExpenses, 2),
             'inventory_loss' => $canViewCost ? round($inventoryLoss, 2) : 0.0,
             'inventory_gain' => $canViewCost ? round($inventoryGain, 2) : 0.0,
@@ -18266,6 +18309,46 @@ class ReportController extends Controller
             }
         }
 
+        // Voided sales tracking per cashier for fraud audit visibility (BUG-013 / C-09)
+        $voidQuery = DB::table('sales');
+        $this->applyReportDateRange($voidQuery, $startDate, $endDate, 'date');
+        $voidQuery->whereRaw("LOWER(TRIM(COALESCE(sales.status, ''))) IN ('voided', 'void')");
+        if (!empty($allowedOutlets)) {
+            $voidQuery->whereIn('sales.warehouse_id', $allowedOutlets);
+        }
+        $applyWhScope($voidQuery, 'sales');
+        if (!empty($search)) {
+            $voidQuery->where(function ($q) use ($search) {
+                $q->where('created_by', 'like', "%{$search}%")
+                  ->orWhere('user_name', 'like', "%{$search}%")
+                  ->orWhere('warehouse_name', 'like', "%{$search}%")
+                  ->orWhere('user_role', 'like', "%{$search}%");
+            });
+        }
+        $voidMap = collect();
+        foreach ($voidQuery->selectRaw("
+            sales.user_name,
+            sales.created_by,
+            sales.warehouse_name,
+            COALESCE(MAX(NULLIF(TRIM(sales.user_role), '')), 'Cashier') as role,
+            COUNT(sales.id) as void_count,
+            COALESCE(SUM(sales.grand_total), 0) as void_amount
+        ")
+        ->groupBy('sales.user_name', 'sales.created_by', 'sales.warehouse_name')
+        ->get() as $vr) {
+            [$vName, $vWh] = $normNameWh($vr->user_name, $vr->created_by, $vr->warehouse_name);
+            $vKey = $normKey($vName, $vWh);
+            if ($voidMap->has($vKey)) {
+                $existing = $voidMap->get($vKey);
+                $existing->void_count = (int)$existing->void_count + (int)$vr->void_count;
+                $existing->void_amount = (float)$existing->void_amount + (float)$vr->void_amount;
+            } else {
+                $vr->cashier_name = $vName;
+                $vr->warehouse_name = $vWh;
+                $voidMap->put($vKey, $vr);
+            }
+        }
+
         // SARGable multi-tender split from sale_payments attributed to the COLLECTING cashier (sp.user_name / sp.created_by fallback to sales)
         $payFromDt = !empty($startDate) ? $accounting->normalizeFilterBoundaryDate((string)$startDate, false) : null;
         $payToDt = !empty($endDate) ? $accounting->normalizeFilterBoundaryDate((string)$endDate, true) : null;
@@ -18878,18 +18961,24 @@ class ReportController extends Controller
             || (method_exists($auditUser, 'isSuperAdmin') && $auditUser->isSuperAdmin())
             || (method_exists($auditUser, 'hasPermission') && $auditUser->hasPermission('cash_register.view_expected'));
 
-        // Union all staff|warehouse keys across Sales, Payment Collectors, Sale Returns, and Register Shifts
-        // so cashiers with AR collection, shift, or refund activity and 0 sales are never invisible to fraud audit!
+        // Union all staff|warehouse keys across Sales, Voided Sales, Payment Collectors, Sale Returns, and Register Shifts
+        // so cashiers with AR collection, shift, void, or refund activity and 0 active sales are never invisible to fraud audit!
         $allKeys = array_values(array_unique(array_merge(
             $cashiers->keys()->all(),
+            $voidMap->keys()->all(),
             $tenderMap->keys()->all(),
             array_keys($retByCashier),
             $regAgg->keys()->all()
         )));
 
+        $varianceThresholdRaw = \App\Models\Setting::get('cashier_audit_variance_threshold', '100');
+        $varianceThreshold = is_numeric($varianceThresholdRaw) ? max(0.0, (float)$varianceThresholdRaw) : 100.0;
+
         $items = [];
         $totalStoreSales = 0.0;
         $totalStoreBills = 0;
+        $totalStoreVoids = 0;
+        $totalStoreVoidAmount = 0.0;
         $totalStoreDiscounts = 0.0;
         $totalStoreNetRevenue = 0.0;
         $totalStoreCollected = 0.0;
@@ -18901,13 +18990,16 @@ class ReportController extends Controller
         $idx = 1;
         foreach ($allKeys as $key) {
             $c = $cashiers->get($key);
+            $vInfo = $voidMap->get($key);
             $cRet = $retByCashier[$key] ?? ['total' => 0.0, 'open_credit' => 0.0, 'refunded' => 0.0, 'cash_refunded' => 0.0, 'non_cash_refunded' => 0.0];
             $reg = $regAgg->get($key);
             $tender = $tenderMap->get($key);
 
-            $cashierName = $c ? $c->cashier_name : ($tender ? $tender->cashier_name : ($cRet['cashier_name'] ?? ($reg->cashier_name ?? 'Unknown Staff')));
-            $warehouseName = $c ? $c->warehouse_name : ($tender ? $tender->warehouse_name : ($cRet['warehouse_name'] ?? ($reg->warehouse_name ?? 'Main Branch Outlet')));
-            $role = $c ? $c->role : 'Cashier';
+            $cashierName = $c ? $c->cashier_name : ($vInfo ? $vInfo->cashier_name : ($tender ? $tender->cashier_name : ($cRet['cashier_name'] ?? ($reg->cashier_name ?? 'Unknown Staff'))));
+            $warehouseName = $c ? $c->warehouse_name : ($vInfo ? $vInfo->warehouse_name : ($tender ? $tender->warehouse_name : ($cRet['warehouse_name'] ?? ($reg->warehouse_name ?? 'Main Branch Outlet'))));
+            $role = $c ? $c->role : ($vInfo ? ($vInfo->role ?: 'Cashier') : 'Cashier');
+            $voidCount = $vInfo ? (int)$vInfo->void_count : 0;
+            $voidAmount = $vInfo ? round((float)$vInfo->void_amount, 2) : 0.0;
 
             $bills = $c ? (int)$c->total_bills : 0;
             $grossBilled = $c ? (float)$c->net_revenue : 0.0;
@@ -18980,22 +19072,27 @@ class ReportController extends Controller
                 $regName = 'Register 01';
             }
 
-            // Audit risk assessment: flag both large shortages AND large overages
+            $maskBlindCount = !$canViewExpectedCash;
+            $effectiveRiskFilter = $maskBlindCount ? 'All' : $riskFilter;
+
+            // Audit risk assessment: configurable variance threshold; mask status & ignore filter when blind-count restricted (BUG-013)
             $risk = 'healthy';
-            if (abs($diff) > 100.0) {
-                $risk = 'critical';
-            } elseif ($discountRate > 10.0 || abs($diff) > 0.01) {
-                $risk = 'watch';
+            if (!$maskBlindCount) {
+                if (abs($diff) > $varianceThreshold) {
+                    $risk = 'critical';
+                } elseif ($discountRate > 10.0 || abs($diff) > 0.01) {
+                    $risk = 'watch';
+                }
             }
 
-            if ($riskFilter !== 'All' && $risk !== $riskFilter) {
+            if ($effectiveRiskFilter !== 'All' && $risk !== $effectiveRiskFilter) {
                 continue;
             }
 
-            $maskBlindCount = !$canViewExpectedCash;
-
             $totalStoreSales += $grossSales;
             $totalStoreBills += $bills;
+            $totalStoreVoids += $voidCount;
+            $totalStoreVoidAmount += $voidAmount;
             $totalStoreDiscounts += $discount;
             $totalStoreNetRevenue += $netRevenue;
             $totalStoreCollected += $collected;
@@ -19011,6 +19108,8 @@ class ReportController extends Controller
                 'warehouse_name' => $warehouseName,
                 'register_name' => $regName,
                 'total_bills' => $bills,
+                'void_count' => $voidCount,
+                'void_amount' => $voidAmount,
                 'total_sales' => round($grossSales, 2),
                 'total_collected' => $collected,
                 'total_due' => round($due, 2),
@@ -19024,7 +19123,7 @@ class ReportController extends Controller
                 'counted_cash' => ($maskBlindCount && $hasOpenShiftForRow) ? null : round($closingCash, 2),
                 'cash_difference' => $maskBlindCount ? null : round($diff, 2),
                 'blind_count_masked' => $maskBlindCount,
-                'audit_risk_status' => $risk,
+                'audit_risk_status' => $maskBlindCount ? null : $risk,
                 'transactions' => [],
             ];
         }
@@ -19121,6 +19220,8 @@ class ReportController extends Controller
             'summary' => [
                 'total_cashiers' => $totalCashiers,
                 'total_store_bills' => $totalStoreBills,
+                'total_store_voids' => $totalStoreVoids,
+                'total_store_void_amount' => round($totalStoreVoidAmount, 2),
                 'total_store_sales' => round($totalStoreSales, 2),
                 'total_store_discounts' => round($totalStoreDiscounts, 2),
                 'total_net_revenue' => round($totalStoreNetRevenue, 2),
@@ -19130,11 +19231,12 @@ class ReportController extends Controller
                 'total_non_cash_collected' => round($totalStoreNonCash, 2),
                 'average_store_bill' => $totalStoreBills > 0 ? round($totalStoreSales / $totalStoreBills, 2) : 0.0,
                 'total_drawer_discrepancy' => $canViewExpectedCash ? round($totalDiscrepancy, 2) : null,
+                'variance_threshold' => $varianceThreshold,
                 'blind_count_masked' => !$canViewExpectedCash,
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'warehouse' => $warehouse,
-                'audit_risk' => $riskFilter,
+                'audit_risk' => $canViewExpectedCash ? $riskFilter : 'All',
             ],
             'data' => $pagedItems,
             'pagination' => [

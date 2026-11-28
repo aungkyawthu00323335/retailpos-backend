@@ -132,6 +132,16 @@ class RetailPosTest extends TestCase
      */
     public function test_sales_and_pos_checkout(): void
     {
+        $openShift = \App\Models\CashRegister::create([
+            'reference_no' => 'REG-RETAILPOS-TEST-01',
+            'register_name' => 'Counter 1',
+            'warehouse_name' => 'Main Warehouse Branch',
+            'opening_cash' => 1000.00,
+            'expected_cash' => 1000.00,
+            'status' => 'open',
+            'opened_at' => now(),
+        ]);
+
         $customer = Customer::create([
             'name' => 'Retail POS Test Customer',
             'phone' => '09999888777',
@@ -143,6 +153,7 @@ class RetailPosTest extends TestCase
             'customer_id' => $customer->id,
             'customer_name' => $customer->name,
             'warehouse_name' => 'Main Warehouse Branch',
+            'cash_register_id' => $openShift->id,
             'date' => date('Y-m-d'),
             'status' => 'Completed',
             'subtotal' => 200.00,

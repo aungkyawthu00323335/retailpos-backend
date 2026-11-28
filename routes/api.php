@@ -277,6 +277,8 @@ Route::get('cash-register/status', [CashRegisterController::class, 'status'])->m
 Route::post('cash-register/open', [CashRegisterController::class, 'open'])->middleware('permission:cash_register.open_close');
 Route::get('cash-register/details/{id?}', [CashRegisterController::class, 'details'])->middleware('permission:cash_register.view');
 Route::post('cash-register/close/{id?}', [CashRegisterController::class, 'close'])->middleware('permission:cash_register.open_close');
+Route::get('cash-register/late-reconciliations', [CashRegisterController::class, 'listLateReconciliations'])->middleware('permission:cash_register.view,cash_register.open_close,reports.view');
+Route::post('cash-register/late-reconciliations/{id}/resolve', [CashRegisterController::class, 'resolveLateReconciliation'])->middleware('permission:cash_register.open_close,reports.view');
 
 // General Settings, Multi-Currency, Voucher & Prefix Settings
 Route::get('settings/security-policy', [SettingController::class, 'getSecurityPolicy'])->middleware('permission');

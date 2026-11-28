@@ -113,12 +113,14 @@ class FifoInventoryService
         $layers = [];
         $pendingLayers = [];
 
-        // Query all active batches ordered chronologically (prioritizing batches received <= $cutoffStr)
-        // Do not hard-exclude batches after $cutoffStr to avoid bogus fallback layers on clock skew or same-day backdated sales.
+        // Strictly exclude future batches received after $cutoffStr (IAS 2 chronological FIFO integrity, BUG-012 / C-08).
         $batchQuery = InventoryBatch::where('warehouse_id', $warehouseId)
             ->where('product_id', $productId)
             ->where('remaining_quantity', '>', 0.0001)
-            ->where('status', 'active');
+            ->where('status', 'active')
+            ->where(function ($q) use ($cutoffStr) {
+                $q->whereNull('received_date')->orWhere('received_date', '<=', $cutoffStr);
+            });
 
         if ($variantId !== null && $variantId > 0) {
             $batchQuery->where('product_variant_id', $variantId);
@@ -126,7 +128,7 @@ class FifoInventoryService
             $batchQuery->whereNull('product_variant_id');
         }
 
-        $batches = $batchQuery->orderByRaw('CASE WHEN received_date IS NULL OR received_date <= ? THEN 0 ELSE 1 END ASC', [$cutoffStr])
+        $batches = $batchQuery
             ->orderBy('received_date', 'asc')
             ->orderBy('id', 'asc')
             ->lockForUpdate()
@@ -264,8 +266,10 @@ class FifoInventoryService
         }
 
         if ($adjustmentDate !== null && trim($adjustmentDate) !== '') {
-            $cutoff = Carbon::parse($adjustmentDate)->endOfDay();
-            $preCutoff = (clone $baseQuery)
+            $cutoff = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($adjustmentDate))
+                ? Carbon::parse($adjustmentDate)->endOfDay()
+                : Carbon::parse($adjustmentDate);
+            $batches = (clone $baseQuery)
                 ->where(function ($q) use ($cutoff) {
                     $q->whereNull('received_date')->orWhere('received_date', '<=', $cutoff);
                 })
@@ -273,14 +277,6 @@ class FifoInventoryService
                 ->orderBy('id', 'asc')
                 ->lockForUpdate()
                 ->get();
-            $preIds = $preCutoff->pluck('id')->all();
-            $postCutoff = (clone $baseQuery)
-                ->when(!empty($preIds), fn($q) => $q->whereNotIn('id', $preIds))
-                ->orderBy('received_date', 'asc')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-            $batches = $preCutoff->concat($postCutoff);
         } else {
             $batches = $baseQuery->orderBy('received_date', 'asc')
                 ->orderBy('id', 'asc')
@@ -1204,13 +1200,15 @@ class FifoInventoryService
         float $baseQty,
         SaleReturn $saleReturn,
         ?Sale $linkedSale = null,
-        float $productFallbackCost = 0.0
+        float $productFallbackCost = 0.0,
+        float $overdraftAbsorbedQty = 0.0
     ): array {
         $remainingToRestore = round(max(0.0, $baseQty), 4);
         if ($remainingToRestore <= 0.0001) {
             return ['total_cost' => 0.0, 'avg_unit_cost' => 0.0, 'cost_variance' => 0.0, 'layers' => []];
         }
 
+        $remainingOverdraft = round(max(0.0, $overdraftAbsorbedQty), 4);
         $createdLayers = [];
         $totalRestoredCost = 0.0;
         $saleAvgUnitCost = $productFallbackCost;
@@ -1295,17 +1293,21 @@ class FifoInventoryService
                 $unitCost = (float)$sLayer->unit_cost > 0 ? round((float)$sLayer->unit_cost, 8) : round($saleAvgUnitCost, 8);
                 $layerTotal = round($takeQty * $unitCost, 4);
 
+                $absorbHere = round(min($takeQty, $remainingOverdraft), 4);
+                $remainingOverdraft = round(max(0.0, $remainingOverdraft - $absorbHere), 4);
+
                 $restoredBatch = $this->recordBatch(
-                    warehouseId:     $warehouseId,
-                    productId:       $productId,
-                    variantId:       $variantId,
-                    baseQuantity:    $takeQty,
-                    baseUnitCost:    $unitCost,
-                    sourceType:      'sale_return',
-                    sourceReference: $saleReturn->reference_no,
-                    receivedDate:    $rxDate,
-                    createdBy:       $saleReturn->user_id,
-                    notes:           'Returned stock from Sale #' . $linkedSale->reference_no
+                    warehouseId:          $warehouseId,
+                    productId:            $productId,
+                    variantId:            $variantId,
+                    baseQuantity:         $takeQty,
+                    baseUnitCost:         $unitCost,
+                    sourceType:           'sale_return',
+                    sourceReference:      $saleReturn->reference_no,
+                    receivedDate:         $rxDate,
+                    createdBy:            $saleReturn->user_id,
+                    notes:                'Returned stock from Sale #' . $linkedSale->reference_no,
+                    overdraftAbsorbedQty: $absorbHere
                 );
 
                 $createdLayers[] = SaleReturnCostLayer::create([
@@ -1329,18 +1331,21 @@ class FifoInventoryService
         if ($remainingToRestore > 0.0001) {
             $fallbackCost = $saleAvgUnitCost > 0 ? round($saleAvgUnitCost, 8) : round(max(0.0, $productFallbackCost), 8);
             $layerTotal = round($remainingToRestore * $fallbackCost, 4);
+            $absorbHere = round(min($remainingToRestore, $remainingOverdraft), 4);
+            $remainingOverdraft = round(max(0.0, $remainingOverdraft - $absorbHere), 4);
 
             $restoredBatch = $this->recordBatch(
-                warehouseId:     $warehouseId,
-                productId:       $productId,
-                variantId:       $variantId,
-                baseQuantity:    $remainingToRestore,
-                baseUnitCost:    $fallbackCost,
-                sourceType:      'sale_return',
-                sourceReference: $saleReturn->reference_no,
-                receivedDate:    $rxDate,
-                createdBy:       $saleReturn->user_id,
-                notes:           'Returned stock from Sale Return #' . $saleReturn->reference_no
+                warehouseId:          $warehouseId,
+                productId:            $productId,
+                variantId:            $variantId,
+                baseQuantity:         $remainingToRestore,
+                baseUnitCost:         $fallbackCost,
+                sourceType:           'sale_return',
+                sourceReference:      $saleReturn->reference_no,
+                receivedDate:         $rxDate,
+                createdBy:            $saleReturn->user_id,
+                notes:                'Returned stock from Sale Return #' . $saleReturn->reference_no,
+                overdraftAbsorbedQty: $absorbHere
             );
 
             $createdLayers[] = SaleReturnCostLayer::create([
@@ -1462,9 +1467,11 @@ class FifoInventoryService
                     fn($q) => $q->whereNull('product_variant_id')
                 );
 
-            // Prefer chronologically eligible batches (received_date <= transfer date) first
-            $txCutoff = Carbon::parse($txDate)->endOfDay();
-            $preBatches = (clone $baseBatchQuery)
+            // Strictly deplete only chronologically eligible batches (received_date <= transfer date, BUG-012 / C-08).
+            $txCutoff = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string)$txDate))
+                ? Carbon::parse($txDate)->endOfDay()
+                : Carbon::parse($txDate);
+            $batchQuery = (clone $baseBatchQuery)
                 ->where(function ($q) use ($txCutoff) {
                     $q->whereNull('received_date')->orWhere('received_date', '<=', $txCutoff);
                 })
@@ -1472,14 +1479,6 @@ class FifoInventoryService
                 ->orderBy('id', 'asc')
                 ->lockForUpdate()
                 ->get();
-            $preBatchIds = $preBatches->pluck('id')->all();
-            $postBatches = (clone $baseBatchQuery)
-                ->when(!empty($preBatchIds), fn($q) => $q->whereNotIn('id', $preBatchIds))
-                ->orderBy('received_date', 'asc')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-            $batchQuery = $preBatches->concat($postBatches);
 
             $remainingNeeded = $needed;
             $itemTotalCost = 0.0;

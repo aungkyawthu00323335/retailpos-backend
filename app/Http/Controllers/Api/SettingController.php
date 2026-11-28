@@ -84,6 +84,7 @@ class SettingController extends Controller
         'pos_hide_out_of_stock',
         'product_image_compression_mode',
         'pricing_mode',
+        'cashier_audit_variance_threshold',
     ];
 
     public function getSettings(Request $request)
@@ -137,6 +138,7 @@ class SettingController extends Controller
             'delete_security_pin' => '',
             'product_image_compression_mode' => 'hd',
             'pricing_mode' => 'retail_and_wholesale',
+            'cashier_audit_variance_threshold' => '100',
             // POS Voucher Customization Settings
             'show_voucher_logo' => '1',
             'show_voucher_shop_name' => '1',
@@ -353,6 +355,18 @@ class SettingController extends Controller
                 return response()->json([
                     'status' => 'error',
                     'message' => 'Invalid value for default_discount_value.',
+                ], 422);
+            }
+        }
+
+        if (array_key_exists('cashier_audit_variance_threshold', $data)) {
+            $rawThresh = $data['cashier_audit_variance_threshold'];
+            if ($rawThresh === '' || $rawThresh === null) {
+                $data['cashier_audit_variance_threshold'] = '100';
+            } elseif (!is_numeric($rawThresh) || (float) $rawThresh < 0) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid value for cashier_audit_variance_threshold (must be numeric >= 0).',
                 ], 422);
             }
         }

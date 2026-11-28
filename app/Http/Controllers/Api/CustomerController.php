@@ -243,6 +243,22 @@ class CustomerController extends Controller
     }
 
     /**
+     * Identify protected system Walk-in / Guest customer records (BUG-010 / C-07).
+     */
+    private function isProtectedWalkInCustomer(Customer $customer): bool
+    {
+        $name = strtolower(trim((string) $customer->name));
+        $cid = strtolower(trim((string) ($customer->customer_id ?? '')));
+
+        return str_contains($name, 'walk-in')
+            || str_contains($name, 'walk in')
+            || str_contains($name, 'walkin')
+            || $name === 'guest'
+            || $cid === 'walk-in-customer'
+            || $cid === 'cust-walk-in';
+    }
+
+    /**
      * Update the specified customer.
      */
     public function update(Request $request, $id)
@@ -267,6 +283,27 @@ class CustomerController extends Controller
             'status' => 'nullable|string|in:Active,Inactive',
             'notes' => 'nullable|string',
         ]);
+
+        if ($this->isProtectedWalkInCustomer($customer)) {
+            if (array_key_exists('name', $validated) && strcasecmp(trim((string) $validated['name']), trim((string) $customer->name)) !== 0) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'System Walk-in Customer is protected and cannot be renamed.',
+                ], 422);
+            }
+            if (array_key_exists('status', $validated) && strcasecmp((string) $validated['status'], 'Active') !== 0) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'System Walk-in Customer is protected and cannot be deactivated.',
+                ], 422);
+            }
+            if (isset($validated['credit_limit']) && (float) $validated['credit_limit'] > 0) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'System Walk-in Customer cannot be assigned a credit limit.',
+                ], 422);
+            }
+        }
 
         // Never allow API update calls to tamper with ledger-driven lifetime totals
         unset($validated['total_spent'], $validated['total_visits']);
@@ -294,6 +331,13 @@ class CustomerController extends Controller
             ], 404);
         }
 
+        if ($this->isProtectedWalkInCustomer($customer)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'System Walk-in Customer is protected and cannot be deactivated.',
+            ], 422);
+        }
+
         $customer->status = ($customer->status === 'Active') ? 'Inactive' : 'Active';
         $customer->save();
 
@@ -316,6 +360,13 @@ class CustomerController extends Controller
                 'status' => 'error',
                 'message' => 'Customer not found',
             ], 404);
+        }
+
+        if ($this->isProtectedWalkInCustomer($customer)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'System Walk-in Customer is protected and cannot be deleted.',
+            ], 422);
         }
 
         $salesCount = (int)($customer->sales_count ?? 0);

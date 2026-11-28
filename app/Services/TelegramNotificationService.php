@@ -382,7 +382,7 @@ class TelegramNotificationService
             $outletsData[$key]['sale_returns_count']++;
             $outletsData[$key]['sale_returns'] += $exTaxRet;
             $outletsData[$key]['tax_collected'] = max(0.0, $outletsData[$key]['tax_collected'] - $retTax);
-            $outletsData[$key]['shipping_collected'] = max(0.0, $outletsData[$key]['shipping_collected'] - $retShipping);
+            $outletsData[$key]['shipping_collected'] = round($outletsData[$key]['shipping_collected'] - $retShipping, 2);
 
             if ($showProfit) {
                 $retCogs = (float)($row->return_cost_total ?? 0);
@@ -564,6 +564,7 @@ class TelegramNotificationService
             'gross_sales' => 0.0, // Tax-exclusive & ex-shipping Gross Sales (matches profitLoss)
             'tax_collected' => 0.0,
             'shipping_collected' => 0.0,
+            'shipping_income' => 0.0,
             'sales_paid' => 0.0,
             'sales_due' => 0.0,
             'sale_returns_count' => 0,
@@ -599,9 +600,10 @@ class TelegramNotificationService
             $invLoss = round($entry['inventory_loss'], 2);
             $invGain = round($entry['inventory_gain'], 2);
             $prVar = round($entry['purchase_return_variance'], 2);
+            $shippingIncome = round((float)$entry['shipping_collected'], 2);
 
             $grossProfit = round($netSales - $cogs, 2);
-            $netProfit = round($grossProfit - $expenses - $invLoss + $invGain + $prVar, 2);
+            $netProfit = round($grossProfit + $shippingIncome - $expenses - $invLoss + $invGain + $prVar, 2);
 
             $salesUsers = array_values($entry['sales_users']);
             usort($salesUsers, fn ($a, $b) => $b['total'] <=> $a['total']);
@@ -615,6 +617,7 @@ class TelegramNotificationService
                 'invoiced_sales' => round($entry['invoiced_sales'], 2),
                 'gross_sales' => $grossSalesExTax,
                 'tax_collected' => round($entry['tax_collected'], 2),
+                'shipping_income' => $shippingIncome,
                 'sales_paid' => round($entry['sales_paid'], 2),
                 'sales_due' => round($entry['sales_due'], 2),
                 'sale_returns_count' => $entry['sale_returns_count'],
@@ -638,6 +641,7 @@ class TelegramNotificationService
             $grand['gross_sales'] = round($grand['gross_sales'] + $grossSalesExTax, 2);
             $grand['tax_collected'] = round($grand['tax_collected'] + $entry['tax_collected'], 2);
             $grand['shipping_collected'] = round($grand['shipping_collected'] + $entry['shipping_collected'], 2);
+            $grand['shipping_income'] = round($grand['shipping_income'] + $shippingIncome, 2);
             $grand['sales_paid'] = round($grand['sales_paid'] + $entry['sales_paid'], 2);
             $grand['sales_due'] = round($grand['sales_due'] + $entry['sales_due'], 2);
             $grand['sale_returns_count'] += $entry['sale_returns_count'];

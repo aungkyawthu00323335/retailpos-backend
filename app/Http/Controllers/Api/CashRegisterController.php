@@ -909,6 +909,12 @@ class CashRegisterController extends Controller
         $closingCash = $register->closing_cash !== null ? (float)$register->closing_cash : $expectedCash;
         $difference = $register->cash_difference !== null ? (float)$register->cash_difference : ($closingCash - $expectedCash);
 
+        $hasLorResolutionCols = $accounting->schemaHasTable('late_offline_reconciliations')
+            && $accounting->schemaHasColumn('late_offline_reconciliations', 'resolution_action');
+        $lorCols = ['id', 'sale_reference_no', 'sale_grand_total', 'cash_amount', 'non_cash_amount', 'sale_date', 'synced_at', 'reason', 'status', 'notes'];
+        if ($hasLorResolutionCols) {
+            $lorCols = array_merge($lorCols, ['resolution_action', 'resolved_by_name', 'resolved_at']);
+        }
         $lateOfflineRows = $accounting->schemaHasTable('late_offline_reconciliations')
             ? DB::table('late_offline_reconciliations')
                 ->where(function ($q) use ($register) {
@@ -916,7 +922,7 @@ class CashRegisterController extends Controller
                       ->orWhere('syncing_open_register_id', $register->id);
                 })
                 ->orderByDesc('id')
-                ->get(['id', 'sale_reference_no', 'sale_grand_total', 'cash_amount', 'non_cash_amount', 'sale_date', 'synced_at', 'reason', 'status'])
+                ->get($lorCols)
             : collect();
 
         // ACC-04 & BUG-014: True Blind Cash Reconciliation — mask expected_cash & cash-flow scalars
@@ -1001,6 +1007,10 @@ class CashRegisterController extends Controller
                 'synced_at' => (string)$r->synced_at,
                 'reason' => (string)$r->reason,
                 'status' => (string)$r->status,
+                'resolution_action' => $r->resolution_action ?? null,
+                'resolved_by_name' => $r->resolved_by_name ?? null,
+                'resolved_at' => isset($r->resolved_at) && $r->resolved_at ? (string)$r->resolved_at : null,
+                'notes' => (string)($r->notes ?? ''),
             ])->values(),
             'register_transactions' => $registerTxList->map(function ($rtx) {
                 return [
@@ -1052,5 +1062,117 @@ class CashRegisterController extends Controller
         }
         $payload['blind_count_masked'] = true;
         return $payload;
+    }
+
+    /**
+     * List Late-Offline Reconciliation audit records (BUG-007 / C-03).
+     */
+    public function listLateReconciliations(Request $request)
+    {
+        $accounting = app(\App\Services\PurchaseAccountingService::class);
+        if (!$accounting->schemaHasTable('late_offline_reconciliations')) {
+            return response()->json(['status' => 'success', 'data' => []]);
+        }
+
+        $allowedOutlets = $accounting->extractAllowedOutletIds($request);
+        $query = \App\Models\LateOfflineReconciliation::query()->orderByDesc('id');
+        if ($allowedOutlets !== null) {
+            if (empty($allowedOutlets)) {
+                return response()->json(['status' => 'success', 'data' => []]);
+            }
+            $query->whereIn('warehouse_id', $allowedOutlets);
+        }
+        if ($request->filled('status') && strtolower((string)$request->input('status')) !== 'all') {
+            $query->where('status', trim((string)$request->input('status')));
+        }
+        if ($request->filled('warehouse_id') && (int)$request->input('warehouse_id') > 0) {
+            $query->where('warehouse_id', (int)$request->input('warehouse_id'));
+        }
+        if ($request->filled('register_id') && (int)$request->input('register_id') > 0) {
+            $regId = (int)$request->input('register_id');
+            $query->where(function ($q) use ($regId) {
+                $q->where('original_cash_register_id', $regId)
+                  ->orWhere('syncing_open_register_id', $regId);
+            });
+        }
+
+        $rows = $query->limit(200)->get();
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $rows,
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    }
+
+    /**
+     * Resolve / settle a pending_review LateOfflineReconciliation audit record (BUG-007 / C-03).
+     */
+    public function resolveLateReconciliation(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'resolution_action' => 'required|string|in:acknowledged,deposited_to_safe,adjusted_in_open_shift,voided_sale',
+            'notes' => 'nullable|string|max:1000',
+        ]);
+
+        $accounting = app(\App\Services\PurchaseAccountingService::class);
+        if (!$accounting->schemaHasTable('late_offline_reconciliations')) {
+            return response()->json(['status' => 'error', 'message' => 'Late offline reconciliations table not available.'], 404);
+        }
+
+        $authUser = User::resolveFromRequest($request) ?? $request->user() ?? auth()->user();
+
+        DB::beginTransaction();
+        try {
+            $record = \App\Models\LateOfflineReconciliation::lockForUpdate()->find($id);
+            if (!$record) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => 'Late offline reconciliation record not found.'], 404);
+            }
+
+            $accounting->assertOutletAccess($request, $record->warehouse_id, $record->warehouse_name);
+
+            if (strtolower((string)$record->status) === 'reconciled') {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'This late offline reconciliation record has already been settled.',
+                ], 422);
+            }
+
+            $resolverName = $authUser?->name ?: 'Manager';
+            $resolutionNote = trim((string)($validated['notes'] ?? ''));
+            $combinedNotes = trim((string)($record->notes ?? ''));
+            if ($resolutionNote !== '') {
+                $combinedNotes = $combinedNotes !== ''
+                    ? ($combinedNotes . ' | Resolution (' . $validated['resolution_action'] . ' by ' . $resolverName . '): ' . $resolutionNote)
+                    : ('Resolution (' . $validated['resolution_action'] . ' by ' . $resolverName . '): ' . $resolutionNote);
+            }
+
+            $updateData = [
+                'status' => 'reconciled',
+                'notes' => $combinedNotes,
+            ];
+            if ($accounting->schemaHasColumn('late_offline_reconciliations', 'resolution_action')) {
+                $updateData['resolution_action'] = $validated['resolution_action'];
+                $updateData['resolved_by'] = $authUser?->id;
+                $updateData['resolved_by_name'] = $resolverName;
+                $updateData['resolved_at'] = now();
+            }
+
+            $record->update($updateData);
+            DB::commit();
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Late offline reconciliation settled successfully.',
+                'data' => $record->fresh(),
+            ]);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], $e->getStatusCode());
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+        }
     }
 }

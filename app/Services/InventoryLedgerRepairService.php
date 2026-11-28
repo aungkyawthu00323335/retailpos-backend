@@ -37,6 +37,7 @@ class InventoryLedgerRepairService
             'sale_return_movements_backfilled' => 0,
             'purchase_return_movements_backfilled' => 0,
             'opening_shortfalls_topped_up' => 0,
+            'negative_overdraft_balances' => 0,
             'stock_balances_reconciled' => 0,
             'products_stock_synced' => 0,
         ];
@@ -78,6 +79,7 @@ class InventoryLedgerRepairService
         if ($reconcileSeededBalances && $this->needsSeededBalanceReconciliation()) {
             $recon = $this->reconcilePerpetualStockBalances();
             $summary['opening_shortfalls_topped_up'] = $recon['opening_shortfalls_topped_up'];
+            $summary['negative_overdraft_balances'] = $recon['negative_overdraft_balances'] ?? 0;
             $summary['stock_balances_reconciled'] = $recon['stock_balances_reconciled'];
             $summary['products_stock_synced'] = $recon['products_stock_synced'];
         }
@@ -364,7 +366,7 @@ class InventoryLedgerRepairService
             ->select(['id', 'reference_no', 'warehouse_id', 'date', 'created_at', 'items_payload']);
 
         if ($movementType === 'sale_return') {
-            $query->whereNotIn('status', ['Cancelled', 'Void', 'Draft', 'Pending']);
+            $query->whereNotIn('status', ['Cancelled', 'Canceled', 'Void', 'Voided', 'Draft', 'Pending', 'Ordered']);
         } else {
             $query->whereIn('status', ['Completed', 'Received']);
         }
@@ -512,7 +514,7 @@ class InventoryLedgerRepairService
         if (Schema::hasTable('sale_items') && Schema::hasTable('sales')) {
             foreach (DB::table('sale_items')
                 ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
-                ->whereNotIn('sales.status', ['Cancelled', 'Void', 'Draft'])
+                ->whereNotIn('sales.status', ['Cancelled', 'Canceled', 'Void', 'Voided', 'Draft', 'Pending', 'Ordered'])
                 ->selectRaw('sales.warehouse_id, sale_items.product_id, sale_items.product_variant_id, SUM(COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1))) as qty')
                 ->groupBy('sales.warehouse_id', 'sale_items.product_id', 'sale_items.product_variant_id')
                 ->cursor() as $r) {
@@ -562,65 +564,24 @@ class InventoryLedgerRepairService
             }
         }
 
-        // Compute exact target balances & ensure zero negative closing balances
+        // Compute exact target balances strictly from authentic historical movements.
+        // Never fabricate $0 backdated opening_stock rows to hide negative/overdraft discrepancies (BUG-011 / C-08).
         $allKeys = array_unique(array_merge(array_keys($openingByKey), array_keys($deltaByKey)));
         $targetBalanceByKey = [];
-        $openingTopUps = [];
+        $negativeOverdraftCount = 0;
 
         foreach ($allKeys as $k) {
             $open = $openingByKey[$k] ?? 0.0;
             $delta = $deltaByKey[$k] ?? 0.0;
             $closing = round($open + $delta, 4);
-            if ($closing < 0.0) {
-                $shortfall = ceil(abs($closing));
-                $open = round($open + $shortfall, 4);
-                $closing = round($open + $delta, 4);
-                $openingTopUps[$k] = $shortfall;
+            if ($closing < -0.0001) {
+                $negativeOverdraftCount++;
             }
             $targetBalanceByKey[$k] = $closing;
         }
 
-        // Persist opening_stock top-ups so Opening + Inflows - Outflows === Closing with >= 0 everywhere
         $toppedUpCount = 0;
         $now = now()->format('Y-m-d H:i:s');
-        if (!empty($openingTopUps)) {
-            $hasUnitCostCol = Schema::hasColumn('stock_movements', 'unit_cost');
-            $missingOpeningInserts = [];
-            foreach ($openingTopUps as $k => $addQty) {
-                if (isset($openingMovementIdByKey[$k])) {
-                    DB::table('stock_movements')
-                        ->where('id', $openingMovementIdByKey[$k])
-                        ->update([
-                            'quantity_in' => DB::raw('quantity_in + ' . (float)$addQty),
-                            'balance_after' => DB::raw('balance_after + ' . (float)$addQty),
-                        ]);
-                } else {
-                    [$whId, $pid, $vid] = explode(':', $k);
-                    $rec = [
-                        'warehouse_id' => (int)$whId,
-                        'product_id' => (int)$pid,
-                        'product_variant_id' => ((int)$vid) > 0 ? (int)$vid : null,
-                        'movement_type' => 'opening_stock',
-                        'reference_type' => 'initial_seed',
-                        'reference_id' => (string)((int)$vid > 0 ? $vid : $pid),
-                        'quantity_in' => (float)$addQty,
-                        'quantity_out' => 0.0,
-                        'balance_after' => (float)$addQty,
-                        'created_by' => 1,
-                        'note' => 'Reconciled opening stock baseline',
-                        'created_at' => '2025-05-01 08:00:00',
-                    ];
-                    if ($hasUnitCostCol) {
-                        $rec['unit_cost'] = 0.0;
-                    }
-                    $missingOpeningInserts[] = $rec;
-                }
-                $toppedUpCount++;
-            }
-            foreach (array_chunk($missingOpeningInserts, 500) as $chunk) {
-                DB::table('stock_movements')->insert($chunk);
-            }
-        }
 
         // Batch-update stock_balances rows whose quantity differs from reconciled target
         $existingBalances = [];
@@ -639,7 +600,7 @@ class InventoryLedgerRepairService
                     $updates[$existingBalances[$k]['id']] = $targetQty;
                     $reconciledCount++;
                 }
-            } elseif ($targetQty > 0.0001) {
+            } elseif (abs($targetQty) > 0.0001) {
                 [$whId, $pid, $vid] = explode(':', $k);
                 $inserts[] = [
                     'warehouse_id' => (int)$whId,
@@ -703,6 +664,7 @@ class InventoryLedgerRepairService
 
         return [
             'opening_shortfalls_topped_up' => $toppedUpCount,
+            'negative_overdraft_balances' => $negativeOverdraftCount,
             'stock_balances_reconciled' => $reconciledCount,
             'products_stock_synced' => (int)$syncedProducts,
         ];

@@ -1399,6 +1399,7 @@ class AdjustmentController extends Controller
                 }
                 $totalNetValue += $itemType === 'Subtraction' ? -$finalSubtotal : $finalSubtotal;
 
+                $adjOverdraftAbsorbed = 0.0;
                 $this->applyItemStock(
                     $adjItem,
                     $warehouseId,
@@ -1417,7 +1418,8 @@ class AdjustmentController extends Controller
                     $dirtyProducts,
                     $dirtyVariants,
                     $pendingMovements,
-                    (string)$adjustment->date
+                    (string)$adjustment->date,
+                    $adjOverdraftAbsorbed
                 );
 
                 if ($resolvedProductId && $adjItem->type === 'Addition') {
@@ -1430,7 +1432,8 @@ class AdjustmentController extends Controller
                         sourceType: 'adjustment_addition',
                         sourceReference: "{$refNo}#{$adjItem->id}",
                         receivedDate: (string)$adjustment->date,
-                        notes: $validated['notes'] ?? 'Stock adjustment addition'
+                        notes: $validated['notes'] ?? 'Stock adjustment addition',
+                        overdraftAbsorbedQty: $adjOverdraftAbsorbed
                     );
                 }
             }
@@ -2333,6 +2336,7 @@ class AdjustmentController extends Controller
                 }
                 $totalNetValue += $itemType === 'Subtraction' ? -$finalSubtotal : $finalSubtotal;
 
+                $adjOverdraftAbsorbed = 0.0;
                 $this->applyItemStock(
                     $adjItem,
                     $newWarehouseId,
@@ -2351,7 +2355,8 @@ class AdjustmentController extends Controller
                     $dirtyProducts,
                     $dirtyVariants,
                     $pendingMovements,
-                    (string)$adjustment->date
+                    (string)$adjustment->date,
+                    $adjOverdraftAbsorbed
                 );
 
                 if ($resolvedProductId && $itemType === 'Addition') {
@@ -2377,7 +2382,8 @@ class AdjustmentController extends Controller
                             sourceType: 'adjustment_addition',
                             sourceReference: "{$adjustment->reference_no}#{$adjItem->id}",
                             receivedDate: (string)$adjustment->date,
-                            notes: $validated['notes'] ?? 'Stock adjustment addition'
+                            notes: $validated['notes'] ?? 'Stock adjustment addition',
+                            overdraftAbsorbedQty: $adjOverdraftAbsorbed
                         );
                     }
                 }
@@ -2671,7 +2677,8 @@ class AdjustmentController extends Controller
         ?array &$dirtyProducts = null,
         ?array &$dirtyVariants = null,
         ?array &$pendingMovements = null,
-        ?string $transactionDate = null
+        ?string $transactionDate = null,
+        ?float &$overdraftAbsorbed = null
     ): void {
         $productId = $item->product_id;
         $variantId = $item->product_variant_id;
@@ -2828,7 +2835,14 @@ class AdjustmentController extends Controller
             }
         }
 
-        $balance->quantity = round((float)$balance->quantity + ($isAddition ? $effectiveQty : -$effectiveQty), 4);
+        $prevBal = (float)$balance->quantity;
+        if ($isAddition && !$isRollback && $prevBal < -0.0001) {
+            $overdraftAbsorbed = round(min($effectiveQty, abs($prevBal)), 4);
+        } else {
+            $overdraftAbsorbed = 0.0;
+        }
+
+        $balance->quantity = round($prevBal + ($isAddition ? $effectiveQty : -$effectiveQty), 4);
         if ($dirtyBalances !== null) {
             $dirtyBalances[$balance->id] = $balance;
         } else {
