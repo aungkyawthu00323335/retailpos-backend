@@ -1478,7 +1478,7 @@ class QuotationController extends Controller
                     Customer::applyActiveReturnCreditScope($openReturnCreditQuery);
                     $currentOutstanding = max(
                         0.0,
-                        round((float)$existingDueQuery->sum('due_amount') - (float)$openReturnCreditQuery->sum('due_amount'), 2)
+                        round((float)$existingDueQuery->lockForUpdate()->sum('due_amount') - (float)$openReturnCreditQuery->lockForUpdate()->sum('due_amount'), 2)
                     );
                     if ($currentOutstanding + $dueAmount > (float)$custObj->credit_limit + 0.001) {
                         $limitStr = number_format((float)$custObj->credit_limit, 2);

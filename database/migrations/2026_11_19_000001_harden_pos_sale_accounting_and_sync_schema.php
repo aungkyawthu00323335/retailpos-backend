@@ -153,7 +153,7 @@ return new class extends Migration
 
             if ($driver === 'sqlite') {
                 DB::statement('CREATE UNIQUE INDEX IF NOT EXISTS stock_balances_wh_prod_var_coalesce_unique ON stock_balances (warehouse_id, product_id, COALESCE(product_variant_id, 0))');
-            } elseif ($driver === 'mysql') {
+            } elseif (in_array($driver, ['mysql', 'mariadb'], true)) {
                 if (!Schema::hasColumn('stock_balances', 'variant_key')) {
                     DB::statement('ALTER TABLE stock_balances ADD COLUMN variant_key BIGINT UNSIGNED GENERATED ALWAYS AS (COALESCE(product_variant_id, 0)) STORED');
                 }
@@ -173,7 +173,7 @@ return new class extends Migration
         if (Schema::hasTable('stock_balances')) {
             if ($driver === 'sqlite') {
                 DB::statement('DROP INDEX IF EXISTS stock_balances_wh_prod_var_coalesce_unique');
-            } elseif ($driver === 'mysql') {
+            } elseif (in_array($driver, ['mysql', 'mariadb'], true)) {
                 if (Schema::hasIndex('stock_balances', 'stock_balances_wh_prod_var_coalesce_unique')) {
                     Schema::table('stock_balances', function (Blueprint $table) {
                         $table->dropUnique('stock_balances_wh_prod_var_coalesce_unique');

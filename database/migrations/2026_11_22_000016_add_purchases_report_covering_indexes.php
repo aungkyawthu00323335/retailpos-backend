@@ -21,24 +21,38 @@ return new class extends Migration
             }
         }
 
-        Schema::table('purchases', function (Blueprint $table) use ($existing) {
-            if (!isset($existing['idx_pur_wh_status_pay_rcov'])) {
-                $table->index(
-                    ['warehouse_id', 'status', 'payment_type', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
-                    'idx_pur_wh_status_pay_rcov'
-                );
+        $indexes = [
+            'idx_pur_wh_status_pay_rcov' => ['warehouse_id', 'status', 'payment_type', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
+            'idx_pur_pstat_status_rcov' => ['payment_status', 'status', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
+            'idx_pur_sup_status_pay_rcov' => ['supplier_id', 'status', 'payment_type', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
+        ];
+
+        if ($driver === 'mysql' || $driver === 'mariadb') {
+            $prefixMap = [
+                'status' => 50,
+                'payment_type' => 50,
+                'payment_status' => 50,
+            ];
+            foreach ($indexes as $name => $cols) {
+                if (isset($existing[$name])) {
+                    continue;
+                }
+                $colSql = implode(', ', array_map(
+                    static fn (string $col): string => isset($prefixMap[$col])
+                        ? "`{$col}`({$prefixMap[$col]})"
+                        : "`{$col}`",
+                    $cols
+                ));
+                DB::statement("ALTER TABLE `purchases` ADD INDEX `{$name}` ({$colSql})");
             }
-            if (!isset($existing['idx_pur_pstat_status_rcov'])) {
-                $table->index(
-                    ['payment_status', 'status', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
-                    'idx_pur_pstat_status_rcov'
-                );
-            }
-            if (!isset($existing['idx_pur_sup_status_pay_rcov'])) {
-                $table->index(
-                    ['supplier_id', 'status', 'payment_type', 'date', 'grand_total', 'paid_amount', 'due_amount', 'returned_credit_amount'],
-                    'idx_pur_sup_status_pay_rcov'
-                );
+            return;
+        }
+
+        Schema::table('purchases', function (Blueprint $table) use ($existing, $indexes) {
+            foreach ($indexes as $name => $cols) {
+                if (!isset($existing[$name])) {
+                    $table->index($cols, $name);
+                }
             }
         });
     }

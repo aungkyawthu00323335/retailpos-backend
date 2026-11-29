@@ -13,7 +13,7 @@ return new class extends Migration
 
         // 1. Expand suppliers.balance_due to DECIMAL(15,2) to match purchases & purchase_returns
         if (Schema::hasTable('suppliers') && Schema::hasColumn('suppliers', 'balance_due')) {
-            if ($driver === 'mysql') {
+            if (in_array($driver, ['mysql', 'mariadb'], true)) {
                 DB::statement('ALTER TABLE suppliers MODIFY balance_due DECIMAL(15, 2) NOT NULL DEFAULT 0.00');
             }
         }
@@ -33,7 +33,7 @@ return new class extends Migration
                 }
             });
 
-            if ($driver === 'mysql') {
+            if (in_array($driver, ['mysql', 'mariadb'], true)) {
                 DB::statement("UPDATE purchases SET date = CONCAT(SUBSTRING(TRIM(date), 1, 10), ' 00:00:00') WHERE CHAR_LENGTH(TRIM(date)) = 10");
                 DB::statement('ALTER TABLE purchases MODIFY date DATETIME NOT NULL');
             }
@@ -57,7 +57,7 @@ return new class extends Migration
                 }
             });
 
-            if ($driver === 'mysql') {
+            if (in_array($driver, ['mysql', 'mariadb'], true)) {
                 DB::statement("UPDATE purchase_returns SET date = CONCAT(SUBSTRING(TRIM(date), 1, 10), ' 00:00:00') WHERE CHAR_LENGTH(TRIM(date)) = 10");
                 DB::statement('ALTER TABLE purchase_returns MODIFY date DATETIME NOT NULL');
             }
@@ -112,7 +112,7 @@ return new class extends Migration
                     }
                 }
             });
-            if (DB::getDriverName() === 'mysql') {
+            if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
                 DB::statement('ALTER TABLE purchase_returns MODIFY date VARCHAR(255) NOT NULL');
             }
         }
@@ -128,13 +128,13 @@ return new class extends Migration
                     }
                 }
             });
-            if (DB::getDriverName() === 'mysql') {
+            if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
                 DB::statement('ALTER TABLE purchases MODIFY date VARCHAR(255) NOT NULL');
             }
         }
 
         if (Schema::hasTable('suppliers') && Schema::hasColumn('suppliers', 'balance_due')) {
-            if (DB::getDriverName() === 'mysql') {
+            if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
                 DB::statement('ALTER TABLE suppliers MODIFY balance_due DECIMAL(10, 2) NOT NULL DEFAULT 0.00');
             }
         }

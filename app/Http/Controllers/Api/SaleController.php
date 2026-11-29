@@ -1169,7 +1169,24 @@ class SaleController extends Controller
         $isOffline = false;
 
         try {
-            $sale = $this->createSaleFromValidated($validated, $authUser, $isOffline, true);
+            $sale = null;
+            $maxDeadlockRetries = 4;
+            for ($attempt = 1; $attempt <= $maxDeadlockRetries; $attempt++) {
+                try {
+                    $sale = $this->createSaleFromValidated($validated, $authUser, $isOffline, true);
+                    break;
+                } catch (\Throwable $retryEx) {
+                    $msgLower = strtolower($retryEx->getMessage());
+                    $isTransientDeadlock = str_contains($msgLower, 'deadlock')
+                        || str_contains($msgLower, 'sqlstate[40001]')
+                        || str_contains($msgLower, '1213')
+                        || str_contains($msgLower, 'lock wait timeout');
+                    if (!$isTransientDeadlock || $attempt >= $maxDeadlockRetries) {
+                        throw $retryEx;
+                    }
+                    usleep(random_int(25000, 80000) * $attempt);
+                }
+            }
             $sale->loadMissing(['items', 'payments']);
             $this->maskSaleCostFields($sale, $canViewCost);
 
@@ -1657,12 +1674,15 @@ class SaleController extends Controller
             if (!$isWalkIn && $lockedCustomer && $targetStatus === 'Completed' && $dueAmount > 0.01) {
                 // BUG-010 / C-07: credit_limit = 0 enforces Cash-Only (zero credit); only NULL grants unlimited credit.
                 if ($lockedCustomer->credit_limit !== null && (float)$lockedCustomer->credit_limit >= 0) {
+                    // Use locking current reads (FOR UPDATE) so MariaDB/MySQL InnoDB REPEATABLE READ
+                    // never evaluates AR against a stale MVCC snapshot after acquiring $lockedCustomer.
                     $existingDueQuery = Sale::where('customer_id', $lockedCustomer->id);
                     Customer::applyReceivableScope($existingDueQuery);
-                    $grossOutstanding = (float)$existingDueQuery->sum('due_amount');
+                    $grossOutstanding = (float)$existingDueQuery->lockForUpdate()->sum('due_amount');
                     $openReturnCredits = (float)\App\Models\SaleReturn::where('customer_id', $lockedCustomer->id)
                         ->where('status', 'Completed')
                         ->where('due_amount', '>', 0)
+                        ->lockForUpdate()
                         ->sum('due_amount');
                     $currentOutstanding = max(0.0, round($grossOutstanding - $openReturnCredits, 2));
                     if ($currentOutstanding + $dueAmount > (float)$lockedCustomer->credit_limit + 0.001) {
@@ -4009,10 +4029,11 @@ class SaleController extends Controller
                 if ($custObj && $custObj->credit_limit !== null && (float)$custObj->credit_limit >= 0) {
                     $existingDueQuery = Sale::where('customer_id', $custObj->id)->where('id', '!=', $sale->id);
                     Customer::applyReceivableScope($existingDueQuery);
-                    $grossOutstanding = (float)$existingDueQuery->sum('due_amount');
+                    $grossOutstanding = (float)$existingDueQuery->lockForUpdate()->sum('due_amount');
                     $openReturnCredits = (float)\App\Models\SaleReturn::where('customer_id', $custObj->id)
                         ->where('status', 'Completed')
                         ->where('due_amount', '>', 0)
+                        ->lockForUpdate()
                         ->sum('due_amount');
                     $currentOutstanding = max(0.0, round($grossOutstanding - $openReturnCredits, 2));
                     if ($currentOutstanding + $dueAmount > (float)$custObj->credit_limit + 0.001) {

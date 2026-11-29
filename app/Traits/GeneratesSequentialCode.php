@@ -179,6 +179,28 @@ trait GeneratesSequentialCode
         $modelClass = $this->getModelForType($type);
 
         return DB::transaction(function () use ($type, $prefix, $outletId, $modelClass) {
+            // Seed counter row via insertOrIgnore BEFORE lockForUpdate() to eliminate
+            // InnoDB gap-lock -> insert-intention deadlocks (SQLSTATE 40001 / 1213)
+            // when multiple terminals initialize a new (type, prefix, outlet_id) simultaneously.
+            $counterExists = DB::table('reference_counters')
+                ->where('type', $type)
+                ->where('prefix', $prefix)
+                ->where('outlet_id', $outletId)
+                ->exists();
+
+            if (!$counterExists) {
+                $maxSeq = $this->findMaxExistingSeq($type, $prefix);
+                $now = now();
+                DB::table('reference_counters')->insertOrIgnore([
+                    'type'       => $type,
+                    'prefix'     => $prefix,
+                    'outlet_id'  => $outletId,
+                    'last_seq'   => $maxSeq,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            }
+
             $counter = ReferenceCounter::where('type', $type)
                 ->where('prefix', $prefix)
                 ->where('outlet_id', $outletId)
@@ -187,13 +209,20 @@ trait GeneratesSequentialCode
 
             if (!$counter) {
                 $maxSeq = $this->findMaxExistingSeq($type, $prefix);
-                $counter = ReferenceCounter::create([
-                    'type'      => $type,
-                    'prefix'    => $prefix,
-                    'outlet_id' => $outletId,
-                    'last_seq'  => $maxSeq,
+                $now = now();
+                DB::table('reference_counters')->insertOrIgnore([
+                    'type'       => $type,
+                    'prefix'     => $prefix,
+                    'outlet_id'  => $outletId,
+                    'last_seq'   => $maxSeq,
+                    'created_at' => $now,
+                    'updated_at' => $now,
                 ]);
-                $counter = ReferenceCounter::where('id', $counter->id)->lockForUpdate()->first();
+                $counter = ReferenceCounter::where('type', $type)
+                    ->where('prefix', $prefix)
+                    ->where('outlet_id', $outletId)
+                    ->lockForUpdate()
+                    ->firstOrFail();
             }
 
             $nextNum = $counter->last_seq + 1;
@@ -209,7 +238,7 @@ trait GeneratesSequentialCode
             $counter->save();
 
             return $formattedCode;
-        });
+        }, 3);
     }
 
     /**

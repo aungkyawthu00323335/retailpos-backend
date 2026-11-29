@@ -42,6 +42,18 @@ class Quotation extends Model
         'grand_total' => 'float',
     ];
 
+    public function setDateAttribute($value): void
+    {
+        if (is_string($value) && trim($value) !== '' && (str_contains($value, 'T') || str_ends_with($value, 'Z') || str_ends_with($value, 'z'))) {
+            try {
+                $this->attributes['date'] = \Carbon\Carbon::parse($value)->format('Y-m-d H:i:s');
+                return;
+            } catch (\Throwable $e) {
+            }
+        }
+        $this->attributes['date'] = $value;
+    }
+
     public function items()
     {
         return $this->hasMany(QuotationItem::class, 'quotation_id')->orderBy('id');

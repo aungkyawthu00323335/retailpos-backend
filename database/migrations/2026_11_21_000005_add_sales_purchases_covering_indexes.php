@@ -26,6 +26,21 @@ return new class extends Migration
             if (!empty($exists)) {
                 return;
             }
+
+            // MariaDB / MySQL utf8mb4 InnoDB enforces a 3072-byte composite index key ceiling;
+            // apply safe prefix lengths to wide VARCHAR(255) columns so fresh migrations never hit SQLSTATE 1071.
+            $prefixMap = [
+                'status' => 50,
+                'payment_type' => 50,
+            ];
+            $colSql = implode(', ', array_map(
+                static fn (string $col): string => isset($prefixMap[$col])
+                    ? "`{$col}`({$prefixMap[$col]})"
+                    : "`{$col}`",
+                $columns
+            ));
+            DB::statement("ALTER TABLE `{$table}` ADD INDEX `{$indexName}` ({$colSql})");
+            return;
         } elseif ($driver === 'sqlite') {
             $indexes = DB::select("PRAGMA index_list('{$table}')");
             foreach ($indexes as $idx) {
