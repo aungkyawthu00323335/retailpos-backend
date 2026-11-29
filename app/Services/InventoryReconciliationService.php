@@ -672,8 +672,253 @@ class InventoryReconciliationService
      */
     public function audit(?int $warehouseId = null, ?array $allowedWarehouseIds = null, int $perPage = 50): array
     {
-        $valuation = $this->computeValuation($warehouseId, null, $allowedWarehouseIds);
+        // Pure SQL valuation summary (O(1) PHP memory even at 10,000+ SKUs / 100,000+ stock balances)
+        $valuation = $this->computeValuationSummary($warehouseId, $allowedWarehouseIds);
         $safePerPage = max(1, min($perPage, 200));
+
+        // 0. SQL-pushed SKU/Warehouse Book vs FIFO Discrepancy Audit (exact COUNT + bounded LIMIT 100)
+        $hasVariantsTable = $this->cachedHasTable('product_variants');
+        $productCols = $this->cachedColumnMap('products');
+        $variantCols = $hasVariantsTable ? $this->cachedColumnMap('product_variants') : [];
+
+        $sbGrouped = DB::table('stock_balances')
+            ->select([
+                'warehouse_id',
+                'product_id',
+                DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
+                DB::raw('SUM(quantity) as book_qty'),
+            ])
+            ->groupBy('warehouse_id', 'product_id', DB::raw('COALESCE(product_variant_id, 0)'));
+        if ($warehouseId !== null) {
+            $sbGrouped->where('warehouse_id', $warehouseId);
+        } elseif (!empty($allowedWarehouseIds)) {
+            $sbGrouped->whereIn('warehouse_id', $allowedWarehouseIds);
+        }
+
+        $fifoSkuSub = DB::table('inventory_batches')
+            ->where('status', 'active')
+            ->where('remaining_quantity', '>', 0.0001)
+            ->select([
+                'warehouse_id',
+                'product_id',
+                DB::raw('COALESCE(product_variant_id, 0) as variant_key'),
+                DB::raw('SUM(remaining_quantity) as fifo_qty'),
+                DB::raw('SUM(remaining_quantity * unit_cost) as fifo_value'),
+            ])
+            ->groupBy('warehouse_id', 'product_id', DB::raw('COALESCE(product_variant_id, 0)'));
+        if ($warehouseId !== null) {
+            $fifoSkuSub->where('warehouse_id', $warehouseId);
+        } elseif (!empty($allowedWarehouseIds)) {
+            $fifoSkuSub->whereIn('warehouse_id', $allowedWarehouseIds);
+        }
+
+        $prodCostExpr = isset($productCols['purchase_price'])
+            ? 'COALESCE(NULLIF(p.cost_price, 0), NULLIF(p.purchase_price, 0), 0)'
+            : 'COALESCE(p.cost_price, 0)';
+        $unitCostExpr = $hasVariantsTable
+            ? (isset($variantCols['purchase_price'])
+                ? "COALESCE(NULLIF(pv.cost_price, 0), NULLIF(pv.purchase_price, 0), {$prodCostExpr})"
+                : "COALESCE(NULLIF(pv.cost_price, 0), {$prodCostExpr})")
+            : $prodCostExpr;
+        $cappedFifoExpr = "CASE WHEN sb.book_qty <= 0.0001 THEN 0 WHEN COALESCE(ib.fifo_qty, 0) > sb.book_qty + 0.0001 THEN COALESCE(ib.fifo_value, 0) * (sb.book_qty / ib.fifo_qty) ELSE COALESCE(ib.fifo_value, 0) END";
+
+        $discBase = DB::table(DB::raw("({$sbGrouped->toSql()}) as sb"))
+            ->mergeBindings($sbGrouped)
+            ->join('products as p', 'p.id', '=', 'sb.product_id')
+            ->whereNull('p.deleted_at')
+            ->leftJoinSub($fifoSkuSub, 'ib', function ($join) {
+                $join->on('ib.warehouse_id', '=', 'sb.warehouse_id')
+                    ->on('ib.product_id', '=', 'sb.product_id')
+                    ->on('ib.variant_key', '=', 'sb.variant_key');
+            });
+        if ($hasVariantsTable) {
+            $discBase->leftJoin('product_variants as pv', 'pv.id', '=', 'sb.variant_key');
+        }
+
+        $qtyDiscrepancyCount = (int)(clone $discBase)
+            ->whereRaw('ABS(sb.book_qty - COALESCE(ib.fifo_qty, 0)) > 0.0001')
+            ->count();
+
+        $discSelect = [
+            'sb.warehouse_id',
+            'sb.product_id',
+            'sb.variant_key',
+            'p.code as product_code',
+            'p.name as product_name',
+            'sb.book_qty',
+            DB::raw('COALESCE(ib.fifo_qty, 0) as fifo_qty'),
+            DB::raw('COALESCE(ib.fifo_value, 0) as fifo_value'),
+            DB::raw("{$unitCostExpr} as unit_master_cost"),
+        ];
+        if ($hasVariantsTable) {
+            $discSelect[] = 'pv.sku as variant_sku';
+            $discSelect[] = 'pv.name as variant_name';
+        }
+
+        $skuDiscrepancies = [];
+        $discRows = (clone $discBase)
+            ->select($discSelect)
+            ->whereRaw("(ABS(sb.book_qty - COALESCE(ib.fifo_qty, 0)) > 0.0001 OR ABS(({$cappedFifoExpr}) - (sb.book_qty * ({$unitCostExpr}))) > 0.01)")
+            ->orderByDesc(DB::raw('ABS(sb.book_qty - COALESCE(ib.fifo_qty, 0))'))
+            ->limit(100)
+            ->get();
+
+        foreach ($discRows as $dr) {
+            $wid = (int)($dr->warehouse_id ?? 0);
+            $pid = (int)$dr->product_id;
+            $vid = (int)$dr->variant_key;
+            $bookQty = (float)$dr->book_qty;
+            $fifoQty = (float)$dr->fifo_qty;
+            $fifoVal = (float)$dr->fifo_value;
+            $unitMasterCost = (float)$dr->unit_master_cost;
+            $qtyDiff = round($bookQty - $fifoQty, 4);
+            $unbatchedQty = $qtyDiff > 0.0001 ? $qtyDiff : 0.0;
+            $overBatchedQty = ($fifoQty - max(0.0, $bookQty)) > 0.0001
+                ? round($fifoQty - max(0.0, $bookQty), 4)
+                : 0.0;
+            $skuMasterVal = $bookQty * $unitMasterCost;
+            if ($bookQty <= 0.0001) {
+                $cappedFifoVal = 0.0;
+            } elseif ($fifoQty > $bookQty + 0.0001) {
+                $cappedFifoVal = $fifoVal * ($bookQty / $fifoQty);
+            } else {
+                $cappedFifoVal = $fifoVal;
+            }
+            $skuEffectiveVal = $cappedFifoVal + ($unbatchedQty * $unitMasterCost);
+
+            $skuDiscrepancies[] = [
+                'warehouse_id' => $wid > 0 ? $wid : null,
+                'product_id' => $pid,
+                'product_variant_id' => $vid > 0 ? $vid : null,
+                'product_code' => (string)(($hasVariantsTable && !empty($dr->variant_sku)) ? $dr->variant_sku : ($dr->product_code ?? '')),
+                'product_name' => (string)$dr->product_name,
+                'variant_name' => ($hasVariantsTable && !empty($dr->variant_name)) ? (string)$dr->variant_name : null,
+                'book_qty' => round($bookQty, 4),
+                'fifo_qty' => round($fifoQty, 4),
+                'qty_variance' => $qtyDiff,
+                'over_batched_qty' => $overBatchedQty,
+                'master_unit_cost' => round($unitMasterCost, 4),
+                'master_valuation' => round($skuMasterVal, 2),
+                'fifo_valuation' => round($fifoVal, 2),
+                'effective_valuation' => round($skuEffectiveVal, 2),
+                'valuation_variance' => round($cappedFifoVal - $skuMasterVal, 2),
+                'status' => abs($qtyDiff) > 0.0001
+                    ? ($qtyDiff > 0 ? 'unbatched_stock' : 'excess_fifo_batch')
+                    : 'cost_layer_variance',
+            ];
+        }
+
+        // Orphan active FIFO batches that have no matching stock_balances row at all
+        $orphanFifoBase = DB::table(DB::raw("({$fifoSkuSub->toSql()}) as ib"))
+            ->mergeBindings($fifoSkuSub)
+            ->join('products as p', 'p.id', '=', 'ib.product_id')
+            ->whereNull('p.deleted_at')
+            ->leftJoinSub(clone $sbGrouped, 'sb', function ($join) {
+                $join->on('sb.warehouse_id', '=', 'ib.warehouse_id')
+                    ->on('sb.product_id', '=', 'ib.product_id')
+                    ->on('sb.variant_key', '=', 'ib.variant_key');
+            })
+            ->whereNull('sb.product_id');
+        if ($hasVariantsTable) {
+            $orphanFifoBase->leftJoin('product_variants as pv', 'pv.id', '=', 'ib.variant_key');
+        }
+        $orphanFifoCount = (int)(clone $orphanFifoBase)->count();
+        $qtyDiscrepancyCount += $orphanFifoCount;
+
+        if ($orphanFifoCount > 0 && count($skuDiscrepancies) < 100) {
+            $orphanSelect = [
+                'ib.warehouse_id',
+                'ib.product_id',
+                'ib.variant_key',
+                'p.code as product_code',
+                'p.name as product_name',
+                'ib.fifo_qty',
+                'ib.fifo_value',
+                DB::raw("{$unitCostExpr} as unit_master_cost"),
+            ];
+            if ($hasVariantsTable) {
+                $orphanSelect[] = 'pv.sku as variant_sku';
+                $orphanSelect[] = 'pv.name as variant_name';
+            }
+            $orphanRows = (clone $orphanFifoBase)
+                ->select($orphanSelect)
+                ->limit(100 - count($skuDiscrepancies))
+                ->get();
+            foreach ($orphanRows as $or) {
+                $wid = (int)($or->warehouse_id ?? 0);
+                $pid = (int)$or->product_id;
+                $vid = (int)$or->variant_key;
+                $fifoQty = (float)$or->fifo_qty;
+                $fifoVal = (float)$or->fifo_value;
+                $skuDiscrepancies[] = [
+                    'warehouse_id' => $wid > 0 ? $wid : null,
+                    'product_id' => $pid,
+                    'product_variant_id' => $vid > 0 ? $vid : null,
+                    'product_code' => (string)(($hasVariantsTable && !empty($or->variant_sku)) ? $or->variant_sku : ($or->product_code ?? '')),
+                    'product_name' => (string)$or->product_name,
+                    'variant_name' => ($hasVariantsTable && !empty($or->variant_name)) ? (string)$or->variant_name : null,
+                    'book_qty' => 0.0,
+                    'fifo_qty' => round($fifoQty, 4),
+                    'qty_variance' => round(-$fifoQty, 4),
+                    'over_batched_qty' => round($fifoQty, 4),
+                    'master_unit_cost' => round((float)$or->unit_master_cost, 4),
+                    'master_valuation' => 0.0,
+                    'fifo_valuation' => round($fifoVal, 2),
+                    'effective_valuation' => 0.0,
+                    'valuation_variance' => 0.0,
+                    'status' => 'excess_fifo_batch',
+                ];
+            }
+        }
+
+        // Legacy unmigrated products with positive stock_quantity and zero stock_balances rows (unrestricted mode)
+        if ($warehouseId === null && empty($allowedWarehouseIds)) {
+            $legacyBase = DB::table('products as p')
+                ->whereNull('p.deleted_at')
+                ->where('p.stock_quantity', '>', 0.0001)
+                ->whereNotExists(function ($q) {
+                    $q->select(DB::raw(1))
+                        ->from('stock_balances as sb2')
+                        ->whereColumn('sb2.product_id', 'p.id');
+                });
+            $legacyCount = (int)(clone $legacyBase)->count();
+            $qtyDiscrepancyCount += $legacyCount;
+            if ($legacyCount > 0 && count($skuDiscrepancies) < 100) {
+                $legacyRows = (clone $legacyBase)
+                    ->select([
+                        'p.id as product_id',
+                        'p.code as product_code',
+                        'p.name as product_name',
+                        'p.stock_quantity as book_qty',
+                        DB::raw("{$prodCostExpr} as unit_master_cost"),
+                    ])
+                    ->limit(100 - count($skuDiscrepancies))
+                    ->get();
+                foreach ($legacyRows as $lr) {
+                    $bookQty = (float)$lr->book_qty;
+                    $unitCost = (float)$lr->unit_master_cost;
+                    $masterVal = $bookQty * $unitCost;
+                    $skuDiscrepancies[] = [
+                        'warehouse_id' => null,
+                        'product_id' => (int)$lr->product_id,
+                        'product_variant_id' => null,
+                        'product_code' => (string)($lr->product_code ?? ''),
+                        'product_name' => (string)$lr->product_name,
+                        'variant_name' => null,
+                        'book_qty' => round($bookQty, 4),
+                        'fifo_qty' => 0.0,
+                        'qty_variance' => round($bookQty, 4),
+                        'over_batched_qty' => 0.0,
+                        'master_unit_cost' => round($unitCost, 4),
+                        'master_valuation' => round($masterVal, 2),
+                        'fifo_valuation' => 0.0,
+                        'effective_valuation' => round($masterVal, 2),
+                        'valuation_variance' => round(-$masterVal, 2),
+                        'status' => 'unbatched_stock',
+                    ];
+                }
+            }
+        }
 
         // 1. Master Stock vs Sum of StockBalances drift check pushed to SQL (global stock check when unrestricted by warehouse)
         $masterVsBalanceDrift = [];
@@ -709,8 +954,9 @@ class InventoryReconciliationService
             }
         }
 
-        // 2. Adjustment Subtraction Cost Layer Verification
+        // 2. Adjustment Subtraction Cost Layer Verification (SQL-aggregated counts + bounded LIMIT 50 alerts)
         $subItemTypeSql = "LOWER(COALESCE(NULLIF(TRIM(sai.type), ''), NULLIF(TRIM(sa.type), ''), 'addition'))";
+        $expectedBaseQtySql = "CASE WHEN COALESCE(sai.base_quantity, 0) > 0.0001 THEN sai.base_quantity ELSE sai.quantity * COALESCE(NULLIF(sai.conversion_rate, 0), 1) END";
         $subItemsQuery = DB::table('stock_adjustment_items as sai')
             ->join('stock_adjustments as sa', 'sa.id', '=', 'sai.stock_adjustment_id')
             ->leftJoin(
@@ -727,70 +973,77 @@ class InventoryReconciliationService
             $subItemsQuery->whereIn('sa.warehouse_id', $allowedWarehouseIds);
         }
 
-        $missingLayerCount = 0;
-        $layerCostMismatchCount = 0;
-        $verifiedLayerCount = 0;
+        $layerStats = (clone $subItemsQuery)->selectRaw("
+            COALESCE(SUM(CASE WHEN COALESCE(acl.layer_count, 0) = 0 THEN 1 ELSE 0 END), 0) as missing_cnt,
+            COALESCE(SUM(CASE WHEN COALESCE(acl.layer_count, 0) > 0 AND (ABS(({$expectedBaseQtySql}) - COALESCE(acl.layer_qty, 0)) > 0.0001 OR ABS(COALESCE(sai.subtotal, 0) - COALESCE(acl.layer_total_cost, 0)) > 0.05) THEN 1 ELSE 0 END), 0) as mismatch_cnt,
+            COALESCE(SUM(CASE WHEN COALESCE(acl.layer_count, 0) > 0 AND ABS(({$expectedBaseQtySql}) - COALESCE(acl.layer_qty, 0)) <= 0.0001 AND ABS(COALESCE(sai.subtotal, 0) - COALESCE(acl.layer_total_cost, 0)) <= 0.05 THEN 1 ELSE 0 END), 0) as verified_cnt
+        ")->first();
+
+        $missingLayerCount = (int)($layerStats->missing_cnt ?? 0);
+        $layerCostMismatchCount = (int)($layerStats->mismatch_cnt ?? 0);
+        $verifiedLayerCount = (int)($layerStats->verified_cnt ?? 0);
         $layerAlerts = [];
 
-        foreach ($subItemsQuery->select([
-            'sai.id',
-            'sai.stock_adjustment_id',
-            'sa.reference_no',
-            'sa.date',
-            'sai.product_code',
-            'sai.product_name',
-            'sai.base_quantity',
-            'sai.quantity',
-            'sai.conversion_rate',
-            'sai.subtotal',
-            DB::raw('COALESCE(acl.layer_count, 0) as layer_count'),
-            DB::raw('COALESCE(acl.layer_total_cost, 0) as layer_total_cost'),
-            DB::raw('COALESCE(acl.layer_qty, 0) as layer_qty'),
-        ])->get() as $row) {
-            if ((int)$row->layer_count === 0) {
-                $missingLayerCount++;
-                $layerAlerts[] = [
-                    'reference_no' => (string)$row->reference_no,
-                    'date' => (string)$row->date,
-                    'product_code' => (string)$row->product_code,
-                    'product_name' => (string)$row->product_name,
-                    'issue' => 'missing_cost_layer_legacy',
-                    'item_subtotal' => round((float)$row->subtotal, 2),
-                    'layer_total' => 0.0,
-                ];
-            } else {
-                $conv = (float)($row->conversion_rate ?? 1.0);
-                $expectedBaseQty = (float)$row->base_quantity > 0.0001
-                    ? (float)$row->base_quantity
-                    : ((float)$row->quantity * ($conv > 0 ? $conv : 1.0));
-                $qtyDiff = abs($expectedBaseQty - (float)$row->layer_qty);
-                $diff = abs((float)$row->subtotal - (float)$row->layer_total_cost);
-                if ($qtyDiff > 0.0001) {
-                    $layerCostMismatchCount++;
+        if ($missingLayerCount > 0 || $layerCostMismatchCount > 0) {
+            $alertRows = (clone $subItemsQuery)
+                ->select([
+                    'sa.reference_no',
+                    'sa.date',
+                    'sai.product_code',
+                    'sai.product_name',
+                    'sai.base_quantity',
+                    'sai.quantity',
+                    'sai.conversion_rate',
+                    'sai.subtotal',
+                    DB::raw('COALESCE(acl.layer_count, 0) as layer_count'),
+                    DB::raw('COALESCE(acl.layer_total_cost, 0) as layer_total_cost'),
+                    DB::raw('COALESCE(acl.layer_qty, 0) as layer_qty'),
+                ])
+                ->whereRaw("(COALESCE(acl.layer_count, 0) = 0 OR ABS(({$expectedBaseQtySql}) - COALESCE(acl.layer_qty, 0)) > 0.0001 OR ABS(COALESCE(sai.subtotal, 0) - COALESCE(acl.layer_total_cost, 0)) > 0.05)")
+                ->orderByDesc('sa.id')
+                ->limit(50)
+                ->get();
+
+            foreach ($alertRows as $row) {
+                if ((int)$row->layer_count === 0) {
                     $layerAlerts[] = [
                         'reference_no' => (string)$row->reference_no,
                         'date' => (string)$row->date,
                         'product_code' => (string)$row->product_code,
                         'product_name' => (string)$row->product_name,
-                        'issue' => 'cost_layer_qty_mismatch',
-                        'expected_base_qty' => round($expectedBaseQty, 4),
-                        'layer_qty' => round((float)$row->layer_qty, 4),
+                        'issue' => 'missing_cost_layer_legacy',
                         'item_subtotal' => round((float)$row->subtotal, 2),
-                        'layer_total' => round((float)$row->layer_total_cost, 2),
-                    ];
-                } elseif ($diff > 0.05) {
-                    $layerCostMismatchCount++;
-                    $layerAlerts[] = [
-                        'reference_no' => (string)$row->reference_no,
-                        'date' => (string)$row->date,
-                        'product_code' => (string)$row->product_code,
-                        'product_name' => (string)$row->product_name,
-                        'issue' => 'cost_layer_total_mismatch',
-                        'item_subtotal' => round((float)$row->subtotal, 2),
-                        'layer_total' => round((float)$row->layer_total_cost, 2),
+                        'layer_total' => 0.0,
                     ];
                 } else {
-                    $verifiedLayerCount++;
+                    $conv = (float)($row->conversion_rate ?? 1.0);
+                    $expectedBaseQty = (float)$row->base_quantity > 0.0001
+                        ? (float)$row->base_quantity
+                        : ((float)$row->quantity * ($conv > 0 ? $conv : 1.0));
+                    $qtyDiff = abs($expectedBaseQty - (float)$row->layer_qty);
+                    if ($qtyDiff > 0.0001) {
+                        $layerAlerts[] = [
+                            'reference_no' => (string)$row->reference_no,
+                            'date' => (string)$row->date,
+                            'product_code' => (string)$row->product_code,
+                            'product_name' => (string)$row->product_name,
+                            'issue' => 'cost_layer_qty_mismatch',
+                            'expected_base_qty' => round($expectedBaseQty, 4),
+                            'layer_qty' => round((float)$row->layer_qty, 4),
+                            'item_subtotal' => round((float)$row->subtotal, 2),
+                            'layer_total' => round((float)$row->layer_total_cost, 2),
+                        ];
+                    } else {
+                        $layerAlerts[] = [
+                            'reference_no' => (string)$row->reference_no,
+                            'date' => (string)$row->date,
+                            'product_code' => (string)$row->product_code,
+                            'product_name' => (string)$row->product_name,
+                            'issue' => 'cost_layer_total_mismatch',
+                            'item_subtotal' => round((float)$row->subtotal, 2),
+                            'layer_total' => round((float)$row->layer_total_cost, 2),
+                        ];
+                    }
                 }
             }
         }
@@ -834,9 +1087,6 @@ class InventoryReconciliationService
         $operatingGain = round((float)($adjRow->operating_gain ?? 0.0), 2);
         $nonPnlAdditions = round((float)($adjRow->non_pnl_additions ?? 0.0), 2);
         $nonPnlSubtractions = round((float)($adjRow->non_pnl_subtractions ?? 0.0), 2);
-
-        $skuDiscrepancies = $valuation['sku_discrepancies'];
-        $qtyDiscrepancyCount = count(array_filter($skuDiscrepancies, fn ($d) => abs($d['qty_variance']) > 0.0001));
 
         $isBalanced = ($qtyDiscrepancyCount === 0)
             && empty($masterVsBalanceDrift)
