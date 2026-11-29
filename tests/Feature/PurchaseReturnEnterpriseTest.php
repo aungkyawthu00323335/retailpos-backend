@@ -674,11 +674,12 @@ class PurchaseReturnEnterpriseTest extends TestCase
         ])->assertStatus(200);
 
         $ret->refresh();
-        // True net total = max(0, 2000 - 2500 + 40) = 0.0; paid_amount clamped to 0.0
-        $this->assertEqualsWithDelta(0.0, (float)$ret->grand_total, 0.01);
-        $this->assertEqualsWithDelta(0.0, (float)$ret->paid_amount, 0.01);
-        $this->assertEqualsWithDelta(0.0, (float)$ret->due_amount, 0.01);
-        $this->assertEquals('Paid', $ret->payment_status);
+        // BUG-016 / C-11: Order discount (2500) is capped at tax-exclusive subtotal (2000), preserving shipping (40) => grand_total = 40.0, paid = 10.0, due = 30.0 (Partial)
+        $this->assertEqualsWithDelta(2000.0, (float)$ret->discount, 0.01);
+        $this->assertEqualsWithDelta(40.0, (float)$ret->grand_total, 0.01);
+        $this->assertEqualsWithDelta(10.0, (float)$ret->paid_amount, 0.01);
+        $this->assertEqualsWithDelta(30.0, (float)$ret->due_amount, 0.01);
+        $this->assertEquals('Partial', $ret->payment_status);
 
         // ISO-8601 date filtering should find the record saved on 2026-11-15
         $listRes = $this->actingAs($this->user)->getJson(

@@ -12,6 +12,24 @@ class SetAppTimezone
     protected static ?string $cachedTimezone = null;
 
     /**
+     * Reset or update the in-process timezone cache (called when store timezone setting is modified
+     * so persistent PHP-FPM / Octane / Swoole workers never remain stuck on a stale timezone).
+     */
+    public static function resetCache(?string $timezone = null): void
+    {
+        if ($timezone !== null) {
+            $tz = trim($timezone);
+            if ($tz !== '' && in_array($tz, timezone_identifiers_list(), true)) {
+                self::$cachedTimezone = $tz;
+                date_default_timezone_set($tz);
+                config(['app.timezone' => $tz]);
+                return;
+            }
+        }
+        self::$cachedTimezone = null;
+    }
+
+    /**
      * Handle an incoming request.
      *
      * @param  \Illuminate\Http\Request  $request

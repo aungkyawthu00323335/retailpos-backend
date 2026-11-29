@@ -85,6 +85,7 @@ class SettingController extends Controller
         'product_image_compression_mode',
         'pricing_mode',
         'cashier_audit_variance_threshold',
+        'return_window_days',
     ];
 
     public function getSettings(Request $request)
@@ -139,6 +140,7 @@ class SettingController extends Controller
             'product_image_compression_mode' => 'hd',
             'pricing_mode' => 'retail_and_wholesale',
             'cashier_audit_variance_threshold' => '100',
+            'return_window_days' => '30',
             // POS Voucher Customization Settings
             'show_voucher_logo' => '1',
             'show_voucher_shop_name' => '1',
@@ -371,6 +373,20 @@ class SettingController extends Controller
             }
         }
 
+        if (array_key_exists('return_window_days', $data)) {
+            $rawWin = $data['return_window_days'];
+            if ($rawWin === '' || $rawWin === null) {
+                $data['return_window_days'] = '30';
+            } elseif (!is_numeric($rawWin) || (int) $rawWin < 0 || (int) $rawWin > 3650 || floor((float)$rawWin) != (float)$rawWin) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid value for return_window_days (must be a whole number between 0 and 3650; 0 = unlimited).',
+                ], 422);
+            } else {
+                $data['return_window_days'] = (string)((int)$rawWin);
+            }
+        }
+
         // 3. Persist validated settings
         foreach ($data as $key => $value) {
             $strVal = is_array($value) ? json_encode($value) : (string) $value;
@@ -392,8 +408,14 @@ class SettingController extends Controller
             // Updating prefix settings applies to future sequential documents only.
 
             if ($key === 'timezone' && $strVal !== '') {
-                date_default_timezone_set($strVal);
-                config(['app.timezone' => $strVal]);
+                \App\Http\Middleware\SetAppTimezone::resetCache($strVal);
+            }
+            if (in_array($key, ['timezone', 'company_name', 'currency_symbol', 'default_currency'], true)) {
+                try {
+                    app(\App\Services\TelegramNotificationService::class)->clearCaches();
+                } catch (\Throwable $e) {
+                    // Best-effort cache invalidation
+                }
             }
         }
 

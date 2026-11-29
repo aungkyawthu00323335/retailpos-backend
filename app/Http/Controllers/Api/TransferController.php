@@ -756,6 +756,19 @@ class TransferController extends Controller
         app(PurchaseAccountingService::class)->invalidateAllCaches();
     }
 
+    private function assertTransferDestinationWarehouseAccess(
+        Request $request,
+        ?int $toWarehouseId
+    ): void {
+        $allowed = app(PurchaseAccountingService::class)->extractAllowedOutletIds($request);
+        if ($allowed === null) {
+            return;
+        }
+        if (empty($allowed) || in_array(-1, $allowed, true) || !$toWarehouseId || !in_array((int)$toWarehouseId, $allowed, true)) {
+            abort(403, 'Unauthorized destination warehouse access. Only destination branch staff can receive this transfer.');
+        }
+    }
+
     private function assertTransferWarehouseAccess(
         Request $request,
         ?int $fromWarehouseId,
@@ -2014,7 +2027,8 @@ class TransferController extends Controller
                 return response()->json(['status' => 'error', 'message' => 'Transfer not found'], 404);
             }
 
-            $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
+            // BUG-020: Only destination branch staff (or unrestricted admin) may receive an incoming transfer
+            $this->assertTransferDestinationWarehouseAccess($request, $transfer->to_warehouse_id);
 
             if ($transfer->status === 'Completed') {
                 DB::rollBack();
@@ -2400,10 +2414,17 @@ class TransferController extends Controller
                 ], 422);
             }
 
+            // Clamp within +0.01 rounding tolerance so transfer shipping paid_amount never exceeds due (BUG-017)
+            $remainingCap = round($currentDue, 2);
             $legsToCreate = [];
             if (!empty($validated['payments']) && is_array($validated['payments'])) {
                 foreach ($validated['payments'] as $p) {
-                    $pAmount = round((float)($p['amount'] ?? 0), 2);
+                    $rawPAmount = round((float)($p['amount'] ?? 0), 2);
+                    if ($rawPAmount <= 0 || $remainingCap <= 0.001) {
+                        continue;
+                    }
+                    $pAmount = round(min($rawPAmount, $remainingCap), 2);
+                    $remainingCap = max(0.0, round($remainingCap - $pAmount, 2));
                     if ($pAmount <= 0) {
                         continue;
                     }
@@ -2441,7 +2462,7 @@ class TransferController extends Controller
                     ];
                 }
             } else {
-                $pAmount = round((float)$validated['amount'], 2);
+                $pAmount = round(min((float)$validated['amount'], $remainingCap), 2);
                 $legsToCreate[] = [
                     'payment_type'     => $validated['payment_type'],
                     'amount'           => $pAmount,

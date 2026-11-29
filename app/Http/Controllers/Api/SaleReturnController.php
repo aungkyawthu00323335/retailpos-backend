@@ -294,9 +294,10 @@ class SaleReturnController extends Controller
                     "Return unit price ({$unitPrice}) for '{$product->name}' cannot exceed the original sold unit price ({$maxAllowedUnitPrice})."
                 );
             }
-            $lineDisc = round(max(0.0, (float)($it['discount'] ?? 0)), 2);
+            $lineGross = max(0.0, round($qty * $unitPrice, 2));
+            $lineDisc = round(min($lineGross, max(0.0, (float)($it['discount'] ?? 0))), 2);
             $lineTax = round(max(0.0, (float)($it['tax'] ?? 0)), 2);
-            $lineBase = max(0.0, ($qty * $unitPrice) - $lineDisc);
+            $lineBase = max(0.0, round($lineGross - $lineDisc, 2));
             $maxNetBasePrice = (float)($soldLinePriceBySku[$skuKey]['max_net_base_unit_price'] ?? $maxBasePrice);
             $maxAllowedLineBase = round($maxNetBasePrice * $baseQty, 2);
             if (isset($soldLinePriceBySku[$skuKey]) && $lineBase > $maxAllowedLineBase + 0.05) {
@@ -933,9 +934,10 @@ class SaleReturnController extends Controller
         $saleTaxExclBase = (float)$preparedData['sale_tax_exclusive_base'];
         $ratio = $saleTaxExclBase > 0.0001 ? min(1.0, $returnTaxExclBase / $saleTaxExclBase) : 1.0;
 
+        // Cap order discount strictly at tax-exclusive line base so it never erodes line tax (BUG-016)
         $orderDiscount = array_key_exists('discount', $validated)
-            ? round(min(max(0.0, (float)$validated['discount']), $computedSubtotal), 2)
-            : round(min($computedSubtotal, (float)$linkedSale->discount * $ratio), 2);
+            ? round(min(max(0.0, (float)$validated['discount']), $returnTaxExclBase), 2)
+            : round(min($returnTaxExclBase, (float)$linkedSale->discount * $ratio), 2);
 
         $shipping = round(max(0.0, (float)($validated['shipping'] ?? 0)), 2);
         $saleShipping = round(max(0.0, (float)($linkedSale->shipping ?? 0.0)), 2);
@@ -1016,7 +1018,8 @@ class SaleReturnController extends Controller
                     }
                     $paidAmount = min($netCashRefundable, $requestedPaid);
                 } elseif ($explicitPayStatus === 'Partial') {
-                    $paidAmount = round($netCashRefundable * 0.5, 2);
+                    // BUG-023: Never fabricate a silent 50% partial refund when paid_amount is omitted
+                    $this->throwValidationError('paid_amount', 'paid_amount is required when payment_status is Partial.');
                 } else {
                     $paidAmount = $netCashRefundable;
                 }
@@ -1131,10 +1134,14 @@ class SaleReturnController extends Controller
                 $legRegId = isset($p['cash_register_id']) && $p['cash_register_id'] !== ''
                     ? (int)$p['cash_register_id']
                     : $defaultRegisterId;
+                $rawPayDate = !empty($p['payment_date']) ? (string)$p['payment_date'] : '';
+                $normPayDate = $rawPayDate !== ''
+                    ? app(PurchaseAccountingService::class)->normalizeTransactionDate($rawPayDate, $txDate)
+                    : $txDate;
                 $savedPayments[] = [
                     'id'               => $tenderIdx,
                     'reference_no'     => !empty($p['reference_no']) ? (string)$p['reference_no'] : ('PAY-' . ($cleanRef ?: $returnId) . '-' . date('YmdHis') . '-' . Str::upper(Str::random(4)) . '-' . $tenderIdx),
-                    'payment_date'     => !empty($p['payment_date']) ? $p['payment_date'] : $txDate,
+                    'payment_date'     => $normPayDate,
                     'payment_type'     => $pType,
                     'amount'           => $netAmt,
                     'received_amount'  => isset($p['received_amount']) ? (float)$p['received_amount'] : $rawAmt,
@@ -1403,6 +1410,7 @@ class SaleReturnController extends Controller
             'payment_type'               => 'nullable|string|max:100',
             'status'                     => 'nullable|string|in:Completed,Received,Pending',
             'notes'                      => 'nullable|string',
+            'void_reason'                => 'nullable|string|max:500',
             'return_reason'              => 'nullable|string|max:255',
             'refund_tender'              => 'nullable|string|max:100',
             'items'                      => 'required|array|min:1',
@@ -1454,11 +1462,17 @@ class SaleReturnController extends Controller
             if (!empty($linkedSale->date)) {
                 $saleDate = \Carbon\Carbon::parse($linkedSale->date);
                 $returnWindowDays = (int)Setting::get('return_window_days', 30);
-                if ($returnWindowDays > 0 && $saleDate->diffInDays(now()) > $returnWindowDays) {
-                    $this->throwValidationError(
-                        'date',
-                        "Return window exceeded. Returns are only accepted within {$returnWindowDays} days of the sale date (Sale date: {$saleDate->toDateString()})."
-                    );
+                $returnDateNorm = $accountingService->normalizeTransactionDate((string)$validated['date']);
+                $returnDateObj = \Carbon\Carbon::parse($returnDateNorm);
+                if ($returnWindowDays > 0) {
+                    $daysSinceSaleNow = $saleDate->diffInDays(now());
+                    $daysToReturnDate = max(0, (int)$saleDate->copy()->startOfDay()->diffInDays($returnDateObj->copy()->startOfDay(), false));
+                    if ($daysSinceSaleNow > $returnWindowDays || $daysToReturnDate > $returnWindowDays) {
+                        $this->throwValidationError(
+                            'date',
+                            "Return window exceeded. Returns are only accepted within {$returnWindowDays} days of the sale date (Sale date: {$saleDate->toDateString()})."
+                        );
+                    }
                 }
             }
 
@@ -1488,10 +1502,7 @@ class SaleReturnController extends Controller
             $preparedData = $this->validateAndPrepareReturnItems($validated['items'], $linkedSale, null, $unitService);
             $totals = $this->computeReturnMonetaryTotals($validated, $preparedData, $linkedSale, $targetStatus);
 
-            $txDate = trim($validated['date']);
-            if (!str_contains($txDate, ':')) {
-                $txDate .= ' ' . now()->format('H:i:s');
-            }
+            $txDate = $accountingService->normalizeTransactionDate((string)$validated['date']);
 
             $authUser = User::resolveFromRequest($request) ?? $request->user();
             if ($authUser !== null
@@ -1687,6 +1698,7 @@ class SaleReturnController extends Controller
             'payment_type'               => 'nullable|string|max:100',
             'status'                     => 'nullable|string|in:Completed,Received,Pending,Voided',
             'notes'                      => 'nullable|string',
+            'void_reason'                => 'nullable|string|max:500',
             'return_reason'              => 'nullable|string|max:255',
             'refund_tender'              => 'nullable|string|max:100',
             'items'                      => 'nullable|array|min:1',
@@ -1794,7 +1806,9 @@ class SaleReturnController extends Controller
                     $this->throwValidationError('cash_register_id', $errMsg);
                 }
 
-                $return->update([
+                $voidReason = trim((string)($validated['void_reason'] ?? $validated['notes'] ?? 'Voided by manager'));
+                $voidedBy = $authUser?->name ?: ($return->user_name ?: 'System');
+                $voidUpdatePayload = [
                     'status'                => 'Voided',
                     'payment_status'        => 'Voided',
                     'payment_type'          => 'Voided',
@@ -1805,7 +1819,13 @@ class SaleReturnController extends Controller
                     'return_cost_total'     => 0.0,
                     'cost_variance'         => 0.0,
                     'notes'                 => $validated['notes'] ?? $return->notes,
-                ]);
+                ];
+                if ($accountingService->schemaHasColumn('sale_returns', 'void_reason')) {
+                    $voidUpdatePayload['void_reason'] = $voidReason;
+                    $voidUpdatePayload['voided_by'] = $voidedBy;
+                    $voidUpdatePayload['voided_at'] = now();
+                }
+                $return->update($voidUpdatePayload);
                 $this->syncLinkedSaleReturnCredit($linkedSale);
 
                 foreach ($beforeCashByReg as $regId => $oldCash) {
@@ -1850,9 +1870,22 @@ class SaleReturnController extends Controller
                 ], 403);
             }
 
-            $txDate = trim((string)($validated['date'] ?? $return->date));
-            if ($txDate !== '' && !str_contains($txDate, ':')) {
-                $txDate .= ' ' . now()->format('H:i:s');
+            $txDate = $accountingService->normalizeTransactionDate((string)($validated['date'] ?? $return->date));
+
+            // BUG-022: Enforce return_window_days on update when date is modified or specified
+            if (array_key_exists('date', $validated) && !empty($linkedSale->date)) {
+                $returnWindowDays = (int)Setting::get('return_window_days', 30);
+                if ($returnWindowDays > 0) {
+                    $saleDateObj = \Carbon\Carbon::parse($linkedSale->date);
+                    $editRetDateObj = \Carbon\Carbon::parse($txDate);
+                    $daysToEditDate = max(0, (int)$saleDateObj->copy()->startOfDay()->diffInDays($editRetDateObj->copy()->startOfDay(), false));
+                    if ($daysToEditDate > $returnWindowDays) {
+                        $this->throwValidationError(
+                            'date',
+                            "Return window exceeded. Returns are only accepted within {$returnWindowDays} days of the sale date (Sale date: {$saleDateObj->toDateString()})."
+                        );
+                    }
+                }
             }
 
             $refundTender = $validated['refund_tender'] ?? ($validated['payment_type'] ?? $return->refund_tender ?: 'Cash');
@@ -2191,10 +2224,14 @@ class SaleReturnController extends Controller
                 if ($accountingService->isCashPaymentType($pType) && $legRegId) {
                     $cashDeltaByReg[$legRegId] = round(($cashDeltaByReg[$legRegId] ?? 0.0) + $pAmt, 2);
                 }
+                $rawPayDate = !empty($tender['payment_date'])
+                    ? (string)$tender['payment_date']
+                    : (!empty($validated['payment_date']) ? (string)$validated['payment_date'] : '');
+                $normPayDate = $accountingService->normalizeTransactionDate($rawPayDate, now()->format('Y-m-d H:i:s'));
                 $updatedPayments[] = [
                     'id'               => $maxExistingId,
                     'reference_no'     => 'PAY-' . ($cleanRef ?: $return->id) . '-' . date('YmdHis') . '-' . Str::upper(Str::random(4)) . '-' . $maxExistingId,
-                    'payment_date'     => !empty($tender['payment_date']) ? $tender['payment_date'] : (!empty($validated['payment_date']) ? $validated['payment_date'] : now()->toDateTimeString()),
+                    'payment_date'     => $normPayDate,
                     'payment_type'     => $pType,
                     'amount'           => $pAmt,
                     'received_amount'  => !empty($tender['received_amount']) ? (float)$tender['received_amount'] : $pAmt,
@@ -2263,9 +2300,38 @@ class SaleReturnController extends Controller
     {
         DB::beginTransaction();
         try {
-            $return = is_numeric($returnId)
-                ? SaleReturn::lockForUpdate()->find($returnId)
-                : SaleReturn::where('reference_no', $returnId)->lockForUpdate()->first();
+            $return = null;
+            $targetIdentifier = trim((string)($paymentId ?? ''));
+
+            if ($paymentId === null) {
+                // BUG-022: Single-parameter route DELETE /api/sale-returns/payments/{paymentId}
+                // Route param binds into $returnId when $paymentId is omitted; locate owning SaleReturn cleanly.
+                $targetIdentifier = trim((string)$returnId);
+                if ($targetIdentifier === '') {
+                    DB::rollBack();
+                    return response()->json(['status' => 'error', 'message' => 'Payment identifier is required.'], 422);
+                }
+
+                $candidates = SaleReturn::whereNotNull('payments_payload')
+                    ->where('payments_payload', 'like', '%' . $targetIdentifier . '%')
+                    ->lockForUpdate()
+                    ->get();
+
+                foreach ($candidates as $cand) {
+                    foreach ($cand->payments as $p) {
+                        $pId = isset($p['id']) ? trim((string)$p['id']) : '';
+                        $pRef = isset($p['reference_no']) ? trim((string)$p['reference_no']) : '';
+                        if (($pRef !== '' && $pRef === $targetIdentifier) || ($pId !== '' && $pId === $targetIdentifier && count($candidates) === 1)) {
+                            $return = $cand;
+                            break 2;
+                        }
+                    }
+                }
+            } else {
+                $return = is_numeric($returnId)
+                    ? SaleReturn::lockForUpdate()->find($returnId)
+                    : SaleReturn::where('reference_no', $returnId)->lockForUpdate()->first();
+            }
 
             if (!$return) {
                 DB::rollBack();
@@ -2276,7 +2342,6 @@ class SaleReturnController extends Controller
                 $this->throwValidationError('status', 'Cannot delete refund payments on a Voided or Cancelled sale return.');
             }
 
-            $targetIdentifier = trim((string)($paymentId ?? ''));
             if ($targetIdentifier === '') {
                 DB::rollBack();
                 return response()->json(['status' => 'error', 'message' => 'Payment identifier is required.'], 422);

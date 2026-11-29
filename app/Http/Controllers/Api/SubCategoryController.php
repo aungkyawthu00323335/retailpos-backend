@@ -59,11 +59,15 @@ class SubCategoryController extends Controller
     }
 
     /**
-     * Display a listing of sub categories.
+     * Display a listing of sub categories (optionally scoped by /{category}/subcategories route param — BUG-029).
      */
-    public function index(Request $request)
+    public function index(Request $request, $category = null)
     {
-        $hasFilters = $request->filled('search') ||
+        $categoryFilter = $category ?? $request->route('category') ?? $request->input('parent_category_id');
+        $hasCategoryParam = $categoryFilter !== null && trim((string)$categoryFilter) !== '' && strtolower(trim((string)$categoryFilter)) !== 'all';
+
+        $hasFilters = $hasCategoryParam ||
+            $request->filled('search') ||
             ($request->filled('parent_category') && $request->input('parent_category') !== 'All') ||
             ($request->filled('status') && $request->input('status') !== 'All') ||
             $request->filled('sort_by');
@@ -82,6 +86,15 @@ class SubCategoryController extends Controller
         }
 
         $query = $this->buildListingQuery();
+
+        if ($hasCategoryParam) {
+            $catRaw = trim((string)$categoryFilter);
+            if (is_numeric($catRaw)) {
+                $query->where('sc.parent_category_id', (int)$catRaw);
+            } else {
+                $query->where('sc.parent_category_name', $catRaw);
+            }
+        }
 
         if ($request->filled('search')) {
             $search = trim($request->input('search'));

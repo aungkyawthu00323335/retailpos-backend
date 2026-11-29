@@ -10,42 +10,30 @@ use App\Models\SaleReturn;
 class NormalizeReturnPrefixes extends Command
 {
     protected $signature = 'pos:normalize-returns';
-    protected $description = 'Normalizes overlong or duplicated return reference numbers in purchase_returns and sale_returns';
+    protected $description = 'Audit-only report of non-standard return reference prefixes (historical voucher reference numbers are immutable)';
 
     public function handle()
     {
-        $prPrefix = Setting::where('key', 'purchase_return_prefix')->value('value') ?: 'PR-';
-        $srPrefix = Setting::where('key', 'sale_return_prefix')->value('value') ?: 'SR-';
+        $prPrefix = Setting::where('key', 'purchase_return_prefix')->value('value') ?: 'PR_';
+        $srPrefix = Setting::where('key', 'sale_return_prefix')->value('value') ?: 'SR_';
 
-        $prCount = 0;
-        foreach (PurchaseReturn::all() as $pr) {
-            $ref = (string) ($pr->reference_no ?? '');
-            if (!empty($ref) && preg_match('/(\d.*)$/', $ref, $matches)) {
-                $cleanRef = $prPrefix . $matches[1];
-                if ($cleanRef !== $ref) {
-                    $pr->reference_no = $cleanRef;
-                    $pr->save();
-                    $prCount++;
-                }
-            }
-        }
+        // BUG-030: Historical posted voucher reference numbers are immutable accounting audit trail identifiers.
+        // Never mutate existing purchase_returns.reference_no or sale_returns.reference_no.
+        $prNonStandard = PurchaseReturn::query()
+            ->whereNotNull('reference_no')
+            ->where('reference_no', '!=', '')
+            ->where('reference_no', 'not like', $prPrefix . '%')
+            ->count();
 
-        $srCount = 0;
-        foreach (SaleReturn::all() as $sr) {
-            $ref = (string) ($sr->reference_no ?? '');
-            if (!empty($ref) && preg_match('/(\d.*)$/', $ref, $matches)) {
-                $cleanRef = $srPrefix . $matches[1];
-                if ($cleanRef !== $ref) {
-                    $sr->reference_no = $cleanRef;
-                    $sr->save();
-                    $srCount++;
-                }
-            }
-        }
+        $srNonStandard = SaleReturn::query()
+            ->whereNotNull('reference_no')
+            ->where('reference_no', '!=', '')
+            ->where('reference_no', 'not like', $srPrefix . '%')
+            ->count();
 
-        $this->info("Successfully normalized {$prCount} Purchase Returns and {$srCount} Sale Returns.");
-        $this->info("PR Sample: " . json_encode(PurchaseReturn::take(5)->pluck('reference_no')));
-        $this->info("SR Sample: " . json_encode(SaleReturn::take(5)->pluck('reference_no')));
+        $this->warn('Audit-only mode (BUG-030): Historical voucher reference numbers are immutable and will NOT be modified.');
+        $this->info("Non-standard prefixes detected (read-only) — Purchase Returns: {$prNonStandard}, Sale Returns: {$srNonStandard}.");
+        $this->info("Configured future prefixes — PR: {$prPrefix}, SR: {$srPrefix}.");
         return Command::SUCCESS;
     }
 }

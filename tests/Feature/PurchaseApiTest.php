@@ -591,7 +591,7 @@ class PurchaseApiTest extends TestCase
 
         $this->assertStringContainsString('TOTAL,"1 Purchases"', $csv);
         $this->assertStringNotContainsString('TOTALS,', $csv);
-        // Item subtotal is 500, discount is 700, shipping is 50, clamped grand_total is 0 (paid clamped to 0)
-        $this->assertStringContainsString(',0,700,50,500,0,0,0,Paid,', $csv);
+        // BUG-016 / C-11: Order discount (700) is capped at tax-exclusive subtotal (500), preserving shipping (50) => grand_total = 50, paid = 50, due = 0
+        $this->assertStringContainsString(',0,500,50,500,50,50,0,Paid,', $csv);
     }
 }

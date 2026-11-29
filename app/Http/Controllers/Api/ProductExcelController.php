@@ -82,6 +82,22 @@ class ProductExcelController extends Controller
             return $val;
         };
 
+        $accounting = app(\App\Services\PurchaseAccountingService::class);
+        $canViewCost = $accounting->canViewCost($request);
+        $allowedOutlets = $accounting->extractAllowedOutletIds($request);
+
+        $warehouseId = $request->input('warehouse_id');
+        if ($warehouseId && $warehouseId !== 'all' && $warehouseId !== 'All') {
+            $accounting->assertOutletAccess($request, (int)$warehouseId, null);
+        } elseif (!empty($allowedOutlets) && !in_array(-1, $allowedOutlets, true)) {
+            $warehouseId = (int)$allowedOutlets[0];
+        } elseif (!empty($allowedOutlets) && in_array(-1, $allowedOutlets, true)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Unauthorized outlet access.',
+            ], 403);
+        }
+
         // 2. Comprehensive Pre-Validation Phase (Zero DB Writes)
         $errors = [];
         $seenCodesInFile = []; // code => ['row' => row_number, 'is_variation' => bool]
@@ -228,7 +244,7 @@ class ProductExcelController extends Controller
                 return null;
             };
 
-            // Validation Rule 6: Cost Price numeric >= 0 (strictly single value; never concatenate "8500,8000")
+            // Validation Rule 6: Cost Price numeric >= 0 (strictly single value; enforce products.view_cost — BUG-027)
             $costParsed = $parseExcelPrice($rawCost, false);
             $costVal = ($costParsed !== null && !empty($costParsed)) ? $costParsed[0] : null;
             if ($costVal === null) {
@@ -237,6 +253,13 @@ class ProductExcelController extends Controller
                     'code' => $code,
                     'field' => 'Product Cost',
                     'message' => "Row {$rowNumber}: Product Cost must be a valid non-negative number.",
+                ];
+            } elseif (!$canViewCost && $costVal > 0.0001) {
+                $errors[] = [
+                    'row' => $rowNumber,
+                    'code' => $code,
+                    'field' => 'Product Cost',
+                    'message' => "Row {$rowNumber}: Access Denied — you do not have permission (products.view_cost) to import cost prices.",
                 ];
             }
 
@@ -313,18 +336,24 @@ class ProductExcelController extends Controller
             ];
         }
 
-        // Validation Rule 9: Database Duplicate Code Check
+        // Validation Rule 9: Database Duplicate Code Check (include soft-deleted SKUs to avoid unique-index 500 — BUG-027)
         $allCodesToCheck = array_values(array_unique(array_merge($allCodes, $allVariantCodes)));
         if (!empty($allCodesToCheck)) {
-            $existingDbCodes = Product::whereIn('code', $allCodesToCheck)
-                ->orWhereIn('sku', $allCodesToCheck)
+            $existingDbCodes = Product::withTrashed()
+                ->where(function ($q) use ($allCodesToCheck) {
+                    $q->whereIn('code', $allCodesToCheck)
+                      ->orWhereIn('sku', $allCodesToCheck);
+                })
                 ->pluck('code')
                 ->map(fn($c) => trim(strtolower($c)))
                 ->flip()
                 ->toArray();
 
-            $existingVariantSkus = ProductVariant::whereIn('sku', $allCodesToCheck)
-                ->orWhereIn('barcode', $allCodesToCheck)
+            $existingVariantSkus = ProductVariant::withTrashed()
+                ->where(function ($q) use ($allCodesToCheck) {
+                    $q->whereIn('sku', $allCodesToCheck)
+                      ->orWhereIn('barcode', $allCodesToCheck);
+                })
                 ->pluck('sku')
                 ->map(fn($c) => trim(strtolower($c)))
                 ->flip()
@@ -370,7 +399,6 @@ class ProductExcelController extends Controller
 
         // 3. Execution Phase in Atomic Transaction
         $importedCount = 0;
-        $warehouseId = $request->input('warehouse_id');
         if (!$warehouseId) {
             $defaultOutlet = Outlet::where('is_active', true)->orderBy('id')->first()
                 ?? Outlet::firstOrCreate(['name' => 'Main Warehouse'], ['is_active' => true]);
@@ -851,12 +879,28 @@ class ProductExcelController extends Controller
      */
     public function exportProducts(Request $request)
     {
-        $warehouseId = $request->input('warehouse_id');
+        $accounting = app(\App\Services\PurchaseAccountingService::class);
+        $allowedOutlets = $accounting->extractAllowedOutletIds($request);
+
+        $rawWarehouseId = $request->input('warehouse_id');
+        $filterWarehouseId = ($rawWarehouseId !== null && $rawWarehouseId !== '' && strtolower((string)$rawWarehouseId) !== 'all')
+            ? (int)$rawWarehouseId
+            : null;
+        if ($filterWarehouseId !== null) {
+            $accounting->assertOutletAccess($request, $filterWarehouseId, null);
+        } elseif (!empty($allowedOutlets) && in_array(-1, $allowedOutlets, true)) {
+            return response()->json(['status' => 'error', 'message' => 'Unauthorized outlet access.'], 403);
+        }
+
+        $effectiveWarehouseIds = $filterWarehouseId !== null
+            ? [$filterWarehouseId]
+            : (!empty($allowedOutlets) ? $allowedOutlets : null);
+
         $query = Product::with(['variants.values', 'unitLinks']);
 
-        if ($warehouseId && $warehouseId !== 'all' && $warehouseId !== 'All') {
-            $query->whereHas('stockBalances', function ($q) use ($warehouseId) {
-                $q->where('warehouse_id', (int)$warehouseId);
+        if ($effectiveWarehouseIds !== null) {
+            $query->whereHas('stockBalances', function ($q) use ($effectiveWarehouseIds) {
+                $q->whereIn('warehouse_id', $effectiveWarehouseIds);
             });
         }
 
@@ -909,7 +953,22 @@ class ProductExcelController extends Controller
         $authUser = \App\Models\User::resolveFromRequest($request);
         $canViewCost = $authUser ? $authUser->hasPermission('products.view_cost') : false;
 
-        // Pre-aggregate actual variant stock from stock_balances (product_variants has no stock_quantity column)
+        // Pre-aggregate actual variant & single-product stock from stock_balances honoring warehouse_id / outlet scope (BUG-027)
+        $allProductIds = $products->pluck('id')->filter()->unique()->values()->all();
+        $singleStockMap = [];
+        if ($effectiveWarehouseIds !== null && !empty($allProductIds)) {
+            $singleStockMap = DB::table('stock_balances')
+                ->whereIn('product_id', $allProductIds)
+                ->where(function ($q) {
+                    $q->whereNull('product_variant_id')->orWhere('product_variant_id', 0);
+                })
+                ->whereIn('warehouse_id', $effectiveWarehouseIds)
+                ->selectRaw('product_id, COALESCE(SUM(quantity), 0) as total_qty')
+                ->groupBy('product_id')
+                ->pluck('total_qty', 'product_id')
+                ->toArray();
+        }
+
         $allVariantIds = $products
             ->flatMap(static fn($p) => $p->variants ? $p->variants->pluck('id') : collect())
             ->filter()
@@ -918,8 +977,12 @@ class ProductExcelController extends Controller
             ->all();
         $variantStockMap = [];
         if (!empty($allVariantIds)) {
-            $variantStockMap = DB::table('stock_balances')
-                ->whereIn('product_variant_id', $allVariantIds)
+            $varStockQ = DB::table('stock_balances')
+                ->whereIn('product_variant_id', $allVariantIds);
+            if ($effectiveWarehouseIds !== null) {
+                $varStockQ->whereIn('warehouse_id', $effectiveWarehouseIds);
+            }
+            $variantStockMap = $varStockQ
                 ->selectRaw('product_variant_id, COALESCE(SUM(quantity), 0) as total_qty')
                 ->groupBy('product_variant_id')
                 ->pluck('total_qty', 'product_variant_id')
@@ -1005,7 +1068,10 @@ class ProductExcelController extends Controller
                 $sheet->setCellValue("P{$currentRow}", '');
                 $sheet->setCellValue("Q{$currentRow}", '');
                 $sheet->setCellValueExplicit("R{$currentRow}", (string)$p->code, DataType::TYPE_STRING);
-                $sheet->setCellValue("S{$currentRow}", (float)$p->stock_quantity);
+                $singleStockQty = $effectiveWarehouseIds !== null
+                    ? (float)($singleStockMap[$p->id] ?? 0)
+                    : (float)$p->stock_quantity;
+                $sheet->setCellValue("S{$currentRow}", $singleStockQty);
                 $sheet->setCellValue("T{$currentRow}", $status);
 
                 $currentRow++;

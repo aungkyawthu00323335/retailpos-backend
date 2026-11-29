@@ -175,6 +175,7 @@ class SupplierController extends Controller
             'city' => $validated['city'] ?? null,
             'address' => $validated['address'] ?? null,
             'balance_due' => $initialBalanceDue,
+            'opening_balance' => $initialBalanceDue,
             'payment_terms' => $validated['payment_terms'] ?? 'Net 30 Days',
             'status' => $validated['status'] ?? 'Active',
             'notes' => $validated['notes'] ?? null,
@@ -259,13 +260,19 @@ class SupplierController extends Controller
             if (abs($requestedBalance - $currentBalance) > 0.01) {
                 $purchCheckQuery = $supplier->purchases();
                 $this->accounting()->excludeOpeningStockPurchases($purchCheckQuery);
+                $hasOpeningPayments = $this->accounting()->schemaHasTable('supplier_opening_payments')
+                    && DB::table('supplier_opening_payments')->where('supplier_id', $supplier->id)->exists();
                 $hasLedgerActivity = $purchCheckQuery->exists()
-                    || $supplier->purchaseReturns()->exists();
+                    || $supplier->purchaseReturns()->exists()
+                    || $hasOpeningPayments;
                 if ($hasLedgerActivity) {
                     return response()->json([
                         'status' => 'error',
-                        'message' => 'Cannot modify balance_due directly when purchase or return ledger transactions exist. Use payments or credit notes to settle supplier balances.',
+                        'message' => 'Cannot modify balance_due directly when purchase, return, or opening balance settlement transactions exist. Use payments or credit notes to settle supplier balances.',
                     ], 422);
+                }
+                if ($this->accounting()->schemaHasColumn('suppliers', 'opening_balance')) {
+                    $validated['opening_balance'] = $requestedBalance;
                 }
             } else {
                 unset($validated['balance_due']);
@@ -339,17 +346,21 @@ class SupplierController extends Controller
 
         $purchasesCount = (int)($supplier->purchases_count ?? 0);
         $returnsCount = (int)($supplier->purchase_returns_count ?? 0);
+        $openingPaymentsCount = $accounting->schemaHasTable('supplier_opening_payments')
+            ? (int)DB::table('supplier_opening_payments')->where('supplier_id', $supplier->id)->count()
+            : 0;
         $balanceDue = (float)($supplier->balance_due ?? 0.0);
 
-        if ($purchasesCount > 0 || $returnsCount > 0 || abs($balanceDue) > 0.01) {
+        if ($purchasesCount > 0 || $returnsCount > 0 || $openingPaymentsCount > 0 || abs($balanceDue) > 0.01) {
             $errMsg = $canViewCost
-                ? 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), or outstanding Accounts Payable balance ($' . number_format($balanceDue, 2) . '). This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.'
-                : 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), or an outstanding Accounts Payable balance. This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.';
+                ? 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), ' . $openingPaymentsCount . ' opening balance settlement(s), or outstanding Accounts Payable balance ($' . number_format($balanceDue, 2) . '). This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.'
+                : 'Cannot delete supplier because they have ' . $purchasesCount . ' active purchase invoice(s), ' . $returnsCount . ' return(s), ' . $openingPaymentsCount . ' opening balance settlement(s), or an outstanding Accounts Payable balance. This is protected by accounting safeguards to prevent ledger corruption. Please deactivate the supplier instead.';
             return response()->json([
                 'status' => 'error',
                 'message' => $errMsg,
                 'purchases_count' => $purchasesCount,
                 'purchase_returns_count' => $returnsCount,
+                'opening_payments_count' => $openingPaymentsCount,
                 'balance_due' => $canViewCost ? $balanceDue : null,
                 'cost_masked' => !$canViewCost,
             ], 422);
@@ -632,6 +643,10 @@ class SupplierController extends Controller
             return $val;
         };
 
+        $canViewCost = $this->accounting()->canViewCost($request);
+        $hasOpeningPaymentsTable = $this->accounting()->schemaHasTable('supplier_opening_payments');
+        $hasOpeningBalanceCol = $this->accounting()->schemaHasColumn('suppliers', 'opening_balance');
+
         $imported = 0;
         $updated = 0;
         $skipped = 0;
@@ -651,7 +666,8 @@ class SupplierController extends Controller
             $country = !empty($item['country']) ? trim($item['country']) : null;
             $city = !empty($item['city']) ? trim($item['city']) : null;
             $address = !empty($item['address']) ? trim($item['address']) : null;
-            $balanceDue = isset($item['balance_due']) ? (float)$item['balance_due'] : 0.00;
+            // BUG-021: Cost-blind users cannot seed or overwrite supplier AP balances via bulk import
+            $balanceDue = ($canViewCost && isset($item['balance_due'])) ? round((float)$item['balance_due'], 2) : 0.00;
             $paymentTerms = !empty($item['payment_terms']) ? trim($item['payment_terms']) : 'Net 30 Days';
             $status = !empty($item['status']) && in_array(ucfirst(strtolower(trim($item['status']))), ['Active', 'Inactive'])
                 ? ucfirst(strtolower(trim($item['status'])))
@@ -680,17 +696,19 @@ class SupplierController extends Controller
                     continue;
                 }
 
-                // Preserve live AP balance when supplier already has ledger history or CSV omitted balance_due
+                // Preserve live AP balance when caller lacks products.view_cost, CSV omitted balance_due,
+                // or supplier already has ledger / opening-balance settlement history (BUG-021)
                 $hasImpLedger = false;
-                if (array_key_exists('balance_due', $item)) {
+                if ($canViewCost && array_key_exists('balance_due', $item)) {
                     $impPurchQuery = $existing->purchases();
                     $this->accounting()->excludeOpeningStockPurchases($impPurchQuery);
-                    $hasImpLedger = $impPurchQuery->exists() || $existing->purchaseReturns()->exists();
+                    $hasOpenPays = $hasOpeningPaymentsTable
+                        && DB::table('supplier_opening_payments')->where('supplier_id', $existing->id)->exists();
+                    $hasImpLedger = $impPurchQuery->exists() || $existing->purchaseReturns()->exists() || $hasOpenPays;
                 }
-                $preserveExistingBalance = !array_key_exists('balance_due', $item) || $hasImpLedger;
+                $preserveExistingBalance = !$canViewCost || !array_key_exists('balance_due', $item) || $hasImpLedger;
 
-                // Update existing supplier
-                $existing->update([
+                $updatePayload = [
                     'name' => $name,
                     'contact_person' => $contactPerson ?? $existing->contact_person,
                     'phone' => $phone,
@@ -703,10 +721,14 @@ class SupplierController extends Controller
                     'payment_terms' => $paymentTerms ?: $existing->payment_terms,
                     'status' => $status,
                     'notes' => $notes ?? $existing->notes,
-                ]);
+                ];
+                if ($hasOpeningBalanceCol && !$preserveExistingBalance) {
+                    $updatePayload['opening_balance'] = $balanceDue;
+                }
+                $existing->update($updatePayload);
                 $updated++;
             } else {
-                Supplier::create([
+                $createPayload = [
                     'name' => $name,
                     'contact_person' => $contactPerson,
                     'phone' => $phone,
@@ -719,7 +741,11 @@ class SupplierController extends Controller
                     'payment_terms' => $paymentTerms,
                     'status' => $status,
                     'notes' => $notes,
-                ]);
+                ];
+                if ($hasOpeningBalanceCol) {
+                    $createPayload['opening_balance'] = $balanceDue;
+                }
+                Supplier::create($createPayload);
                 $imported++;
             }
         }
@@ -841,6 +867,8 @@ class SupplierController extends Controller
                     'message' => $overpayMsg,
                 ], 422);
             }
+            // Clamp sub-cent / +0.01 rounding tolerance so opening due never turns negative (BUG-017)
+            $amount = round(min($amount, $openingDue), 2);
 
             $warehouseId = !empty($validated['warehouse_id']) ? (int)$validated['warehouse_id'] : null;
             $warehouseName = trim((string)($validated['warehouse_name'] ?? ''));

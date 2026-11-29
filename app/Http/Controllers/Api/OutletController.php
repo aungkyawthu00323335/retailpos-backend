@@ -155,6 +155,50 @@ class OutletController extends Controller
             ], 422);
         }
 
+        // BUG-027: Prevent deleting outlets with active stock balances, batches, registers, or transaction history
+        $dependencyChecks = [
+            ['table' => 'stock_balances', 'col' => 'warehouse_id', 'label' => 'inventory stock balances', 'nonzero_col' => 'quantity'],
+            ['table' => 'inventory_batches', 'col' => 'warehouse_id', 'label' => 'FIFO inventory batches'],
+            ['table' => 'stock_movements', 'col' => 'warehouse_id', 'label' => 'stock movement ledger entries'],
+            ['table' => 'sales', 'col' => 'warehouse_id', 'label' => 'sales invoices'],
+            ['table' => 'sale_returns', 'col' => 'warehouse_id', 'label' => 'sale returns'],
+            ['table' => 'purchases', 'col' => 'warehouse_id', 'label' => 'purchase orders'],
+            ['table' => 'purchase_returns', 'col' => 'warehouse_id', 'label' => 'purchase returns'],
+            ['table' => 'stock_adjustments', 'col' => 'warehouse_id', 'label' => 'stock adjustments'],
+            ['table' => 'expenses', 'col' => 'warehouse_id', 'label' => 'expenses'],
+            ['table' => 'cash_registers', 'col' => 'warehouse_id', 'label' => 'cash register shifts'],
+            ['table' => 'quotations', 'col' => 'warehouse_id', 'label' => 'quotations'],
+        ];
+        $linkedLabels = [];
+        foreach ($dependencyChecks as $chk) {
+            if (!\Illuminate\Support\Facades\Schema::hasTable($chk['table'])) {
+                continue;
+            }
+            $q = \Illuminate\Support\Facades\DB::table($chk['table'])->where($chk['col'], $outlet->id);
+            if (!empty($chk['nonzero_col'])) {
+                $q->whereRaw("ABS(COALESCE({$chk['nonzero_col']}, 0)) > 0.0001");
+            }
+            if ($q->exists()) {
+                $linkedLabels[] = $chk['label'];
+            }
+        }
+        if (\Illuminate\Support\Facades\Schema::hasTable('stock_transfers')) {
+            $hasTransfers = \Illuminate\Support\Facades\DB::table('stock_transfers')
+                ->where('from_warehouse_id', $outlet->id)
+                ->orWhere('to_warehouse_id', $outlet->id)
+                ->exists();
+            if ($hasTransfers) {
+                $linkedLabels[] = 'stock transfers';
+            }
+        }
+        if (!empty($linkedLabels)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Cannot delete outlet "' . $outlet->name . '" because it has linked ' . implode(', ', array_slice($linkedLabels, 0, 4)) . '. Please deactivate the outlet instead to preserve accounting history.',
+                'linked_modules' => $linkedLabels,
+            ], 422);
+        }
+
         $outlet->delete();
 
         return response()->json([

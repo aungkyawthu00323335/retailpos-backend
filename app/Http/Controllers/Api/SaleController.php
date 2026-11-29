@@ -242,7 +242,9 @@ class SaleController extends Controller
             return $trimmed . ' ' . now()->format('H:i:s');
         }
         try {
-            return \Carbon\Carbon::parse($trimmed)->format('Y-m-d H:i:s');
+            return \Carbon\Carbon::parse($trimmed)
+                ->setTimezone(config('app.timezone', 'Asia/Yangon'))
+                ->format('Y-m-d H:i:s');
         } catch (\Throwable $e) {
             return str_contains($trimmed, ':') ? $trimmed : ($trimmed . ' ' . now()->format('H:i:s'));
         }
@@ -1322,7 +1324,21 @@ class SaleController extends Controller
                     $dueAmount = $grandTotal;
                     $paymentStatus = 'Unpaid';
                 } elseif ($explicitStatus === 'Partial') {
-                    $rawPaid = isset($validated['paid_amount']) ? (float)$validated['paid_amount'] : round($grandTotal * 0.5, 2);
+                    // BUG-023: Never fabricate a silent 50% partial payment when paid_amount is omitted
+                    if (!array_key_exists('paid_amount', $validated) || $validated['paid_amount'] === null) {
+                        $msg = 'paid_amount is required when payment_status is Partial.';
+                        $val = \Illuminate\Support\Facades\Validator::make([], []);
+                        $val->errors()->add('paid_amount', $msg);
+                        throw new \Illuminate\Validation\ValidationException(
+                            validator: $val,
+                            response: response()->json([
+                                'status' => 'error',
+                                'message' => $msg,
+                                'errors' => ['paid_amount' => [$msg]],
+                            ], 422)
+                        );
+                    }
+                    $rawPaid = (float)$validated['paid_amount'];
                     $paidAmount = min($grandTotal, max(0.0, $rawPaid));
                     $dueAmount = max(0.0, round($grandTotal - $paidAmount, 2));
                     $paymentStatus = $dueAmount <= 0.001 ? 'Paid' : ($paidAmount > 0.001 ? 'Partial' : 'Unpaid');
@@ -1375,8 +1391,22 @@ class SaleController extends Controller
                 $change = $hasCashComponent
                     ? max(0.0, round($received - $paidAmount, 2))
                     : 0.0;
-                if ($hasCashComponent && $change <= 0.001 && isset($validated['change_amount']) && empty($validated['payments'])) {
-                    $change = max(0.0, round((float)$validated['change_amount'], 2));
+                if ($hasCashComponent && isset($validated['change_amount']) && empty($validated['payments'])) {
+                    $clientChange = round((float)$validated['change_amount'], 2);
+                    $hasExplicitRec = array_key_exists('received_amount', $validated) && $validated['received_amount'] !== null;
+                    if ($clientChange > 0.01 && ($hasExplicitRec || !array_key_exists('received_amount', $validated)) && $received <= $paidAmount + 0.001) {
+                        $msg = "Invalid change_amount ({$clientChange}): cash change cannot be positive when received_amount ({$received}) does not exceed paid_amount ({$paidAmount}).";
+                        $val = \Illuminate\Support\Facades\Validator::make([], []);
+                        $val->errors()->add('change_amount', $msg);
+                        throw new \Illuminate\Validation\ValidationException(
+                            validator: $val,
+                            response: response()->json([
+                                'status' => 'error',
+                                'message' => $msg,
+                                'errors' => ['change_amount' => [$msg]],
+                            ], 422)
+                        );
+                    }
                 }
             }
 
@@ -2069,8 +2099,21 @@ class SaleController extends Controller
                         $chgAmt = $isCashLeg
                             ? max(0.0, round($recAmt - $netAmount, 2))
                             : 0.0;
-                        if ($isCashLeg && $chgAmt <= 0.001 && isset($p['change_amount'])) {
-                            $chgAmt = max(0.0, round((float)$p['change_amount'], 2));
+                        if ($isCashLeg && isset($p['change_amount'])) {
+                            $clientLegChange = round((float)$p['change_amount'], 2);
+                            if ($clientLegChange > 0.01 && $recAmt <= $netAmount + 0.001) {
+                                $msg = "Invalid change_amount ({$clientLegChange}) on payment line #" . ($idx + 1) . ": cash change cannot be positive when received_amount ({$recAmt}) does not exceed applied amount ({$netAmount}).";
+                                $val = \Illuminate\Support\Facades\Validator::make([], []);
+                                $val->errors()->add("payments.{$idx}.change_amount", $msg);
+                                throw new \Illuminate\Validation\ValidationException(
+                                    validator: $val,
+                                    response: response()->json([
+                                        'status' => 'error',
+                                        'message' => $msg,
+                                        'errors' => ["payments.{$idx}.change_amount" => [$msg]],
+                                    ], 422)
+                                );
+                            }
                         }
                         if ($netAmount <= 0 && !$isCashLeg && count($validated['payments']) > 1) continue;
                         if ($netAmount <= 0 && $isCashLeg && $chgAmt <= 0.001 && count($validated['payments']) > 1) continue;
@@ -2078,7 +2121,7 @@ class SaleController extends Controller
                         $createdPayments[] = SalePayment::create([
                             'sale_id' => $sale->id,
                             'reference_no' => 'PAY-' . $payRefStamp . '-' . $sale->id . '-' . ($idx + 1),
-                            'payment_date' => $p['payment_date'] ?? $sale->date,
+                            'payment_date' => !empty($p['payment_date']) ? $accounting->normalizeTransactionDate((string)$p['payment_date'], (string)$sale->date) : $sale->date,
                             'payment_type' => $pType,
                             'cash_register_id' => $paymentRegisterId,
                             'amount' => $netAmount,
@@ -2531,8 +2574,18 @@ class SaleController extends Controller
                         return response()->json(['status' => 'error', 'message' => 'Split payments exceed remaining due balance.'], 422);
                     }
                     $receivedAmt = isset($p['received_amount']) ? round((float)$p['received_amount'], 2) : $rawAmt;
+                    if ($isCashLeg && isset($p['change_amount'])) {
+                        $clientChangeAmt = round((float)$p['change_amount'], 2);
+                        if ($clientChangeAmt > 0.01 && $receivedAmt <= $netAmt + 0.001) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status' => 'error',
+                                'message' => "Invalid change_amount ({$clientChangeAmt}): cash change cannot be positive when received_amount ({$receivedAmt}) does not exceed applied amount ({$netAmt}).",
+                            ], 422);
+                        }
+                    }
                     $changeAmt = $isCashLeg
-                        ? (isset($p['change_amount']) ? round((float)$p['change_amount'], 2) : max(0.0, round($receivedAmt - $netAmt, 2)))
+                        ? max(0.0, round($receivedAmt - $netAmt, 2))
                         : 0.0;
                     $totalNetPaying = round($totalNetPaying + $netAmt, 2);
                     $runningRemainingDue = max(0.0, round($runningRemainingDue - $netAmt, 2));
@@ -2969,7 +3022,11 @@ class SaleController extends Controller
             $warehouseChanged = ($prevWarehouseId !== $warehouseId) || (strcasecmp(trim((string)$oldWarehouseName), trim((string)$newWarehouseName)) !== 0);
             $prevPaidAmount = (float)$sale->paid_amount;
 
-            // Server-side Arithmetic Verification & Tax-Exclusive Base Extraction
+            if (isset($validated['date']) && trim((string)$validated['date']) !== '') {
+                $validated['date'] = $this->normalizeSaleDateTime((string)$validated['date']);
+            }
+
+            // Server-side Arithmetic Verification & Tax-Exclusive Base Extraction (strict 2dp parity with store() — BUG-017)
             $computedSubtotal = 0.0;
             $taxExclusiveBaseTotal = 0.0;
             if (isset($validated['items']) && is_array($validated['items'])) {
@@ -2977,20 +3034,23 @@ class SaleController extends Controller
                     $lQty = (float)($it['quantity'] ?? 0);
                     $lPrice = (float)($it['unit_price'] ?? 0);
                     $lGross = max(0.0, round($lQty * $lPrice, 2));
-                    $lDisc = min($lGross, max(0.0, (float)($it['discount'] ?? 0)));
-                    $it['discount'] = round($lDisc, 2);
-                    $lTax = max(0.0, (float)($it['tax'] ?? 0));
-                    $lineBase = max(0.0, $lGross - $lDisc);
+                    $lDisc = round(min($lGross, max(0.0, (float)($it['discount'] ?? 0))), 2);
+                    $it['discount'] = $lDisc;
+                    $lTax = round(max(0.0, (float)($it['tax'] ?? 0)), 2);
+                    $it['tax'] = $lTax;
+                    $lineBase = max(0.0, round($lGross - $lDisc, 2));
                     $lineSubtotal = round($lineBase + $lTax, 2);
                     $it['subtotal'] = $lineSubtotal;
                     $computedSubtotal += $lineSubtotal;
                     $taxExclusiveBaseTotal += $lineBase;
                 }
                 unset($it);
-                $validated['subtotal'] = round($computedSubtotal, 2);
+                $computedSubtotal = round($computedSubtotal, 2);
+                $taxExclusiveBaseTotal = round($taxExclusiveBaseTotal, 2);
+                $validated['subtotal'] = $computedSubtotal;
             } else {
-                $computedSubtotal = (float)$sale->subtotal;
-                $taxExclusiveBaseTotal = max(0.0, $computedSubtotal - (float)$sale->items->sum('tax'));
+                $computedSubtotal = round((float)$sale->subtotal, 2);
+                $taxExclusiveBaseTotal = max(0.0, round($computedSubtotal - (float)$sale->items->sum('tax'), 2));
             }
 
             $monetaryFactorsChanged = isset($validated['items'])
@@ -3001,10 +3061,10 @@ class SaleController extends Controller
 
             if ($monetaryFactorsChanged) {
                 $oDisc = round(min(max(0.0, (float)($validated['discount'] ?? $sale->discount)), $taxExclusiveBaseTotal), 2);
-                $oShip = max(0.0, (float)($validated['shipping'] ?? $sale->shipping));
-                $taxRate = max(0.0, (float)($validated['tax_rate'] ?? $sale->tax_rate));
+                $oShip = round(max(0.0, (float)($validated['shipping'] ?? $sale->shipping)), 2);
+                $taxRate = min(100.0, max(0.0, (float)($validated['tax_rate'] ?? $sale->tax_rate)));
                 // Calculate Order Tax strictly on Tax-Exclusive Base to prevent Tax-on-Tax
-                $taxableBase = max(0.0, $taxExclusiveBaseTotal - $oDisc);
+                $taxableBase = max(0.0, round($taxExclusiveBaseTotal - $oDisc, 2));
                 $orderTaxAmount = round($taxableBase * ($taxRate / 100.0), 2);
                 if ($taxRate <= 0) {
                     if (array_key_exists('tax_amount', $validated)) {
@@ -4100,8 +4160,18 @@ class SaleController extends Controller
                     $pType = $p['payment_type'] ?? ($validated['payment_type'] ?? $sale->payment_type);
                     $isCashLeg = $accountingService->isCashPaymentType($pType);
                     $recAmt = isset($p['received_amount']) ? (float)$p['received_amount'] : $rawAmount;
+                    if ($isCashLeg && isset($p['change_amount'])) {
+                        $clientLegChg = round((float)$p['change_amount'], 2);
+                        if ($clientLegChg > 0.01 && $recAmt <= $netAmount + 0.001) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status' => 'error',
+                                'message' => "Invalid change_amount ({$clientLegChg}): cash change cannot be positive when received_amount ({$recAmt}) does not exceed applied amount ({$netAmount}).",
+                            ], 422);
+                        }
+                    }
                     $chgAmt = $isCashLeg
-                        ? (isset($p['change_amount']) ? (float)$p['change_amount'] : max(0.0, round($recAmt - $netAmount, 2)))
+                        ? max(0.0, round($recAmt - $netAmount, 2))
                         : 0.0;
 
                     $legExplicitRegId = !empty($p['cash_register_id']) ? (int)$p['cash_register_id'] : null;
@@ -4341,15 +4411,33 @@ class SaleController extends Controller
                 $changeAmount = 0.0;
             } elseif ($finalPayments->isNotEmpty()) {
                 $summedLegsChange = round((float)$finalPayments->sum('change_amount'), 2);
+                if ($receivedAmount !== null && array_key_exists('change_amount', $validated)) {
+                    $clientHdrChg = round((float)$validated['change_amount'], 2);
+                    if ($clientHdrChg > 0.01 && $receivedAmount <= $paidAmount + 0.001 && $summedLegsChange <= 0.001) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status' => 'error',
+                            'message' => "Invalid change_amount ({$clientHdrChg}): cash change cannot be positive when received_amount ({$receivedAmount}) does not exceed paid_amount ({$paidAmount}).",
+                        ], 422);
+                    }
+                }
                 $changeAmount = $summedLegsChange > 0.001
                     ? $summedLegsChange
-                    : (array_key_exists('change_amount', $validated)
-                        ? round((float)$validated['change_amount'], 2)
-                        : ($receivedAmount !== null ? max(0.0, round($receivedAmount - $paidAmount, 2)) : 0.0));
+                    : ($receivedAmount !== null ? max(0.0, round($receivedAmount - $paidAmount, 2)) : 0.0);
             } else {
-                $changeAmount = array_key_exists('change_amount', $validated)
-                    ? round((float)$validated['change_amount'], 2)
-                    : ($receivedAmount !== null ? max(0.0, round($receivedAmount - $paidAmount, 2)) : null);
+                if ($receivedAmount !== null && array_key_exists('change_amount', $validated)) {
+                    $clientHdrChg = round((float)$validated['change_amount'], 2);
+                    if ($clientHdrChg > 0.01 && $receivedAmount <= $paidAmount + 0.001) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status' => 'error',
+                            'message' => "Invalid change_amount ({$clientHdrChg}): cash change cannot be positive when received_amount ({$receivedAmount}) does not exceed paid_amount ({$paidAmount}).",
+                        ], 422);
+                    }
+                }
+                $changeAmount = $receivedAmount !== null
+                    ? max(0.0, round($receivedAmount - $paidAmount, 2))
+                    : (array_key_exists('change_amount', $validated) && (float)$validated['change_amount'] <= 0.01 ? 0.0 : null);
             }
 
             // 4. Update core fields on sale (do not strip explicit null customer_id or cleared cash_register_id)

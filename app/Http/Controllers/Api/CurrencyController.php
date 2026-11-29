@@ -15,6 +15,21 @@ class CurrencyController extends Controller
         return response()->json(['status' => 'success', 'data' => $currencies]);
     }
 
+    private function syncDefaultCurrencySettings(Currency $currency): void
+    {
+        Setting::set('default_currency', $currency->code);
+        Setting::set('currency_symbol', $currency->symbol);
+        // Preserve owner-configured currency_position (only initialize default if unset — BUG-017)
+        if (Setting::where('key', 'currency_position')->doesntExist()) {
+            Setting::set('currency_position', 'Suffix');
+        }
+        try {
+            app(\App\Services\TelegramNotificationService::class)->clearCaches();
+        } catch (\Throwable $e) {
+            // Best-effort cache invalidation
+        }
+    }
+
     public function store(Request $request)
     {
         $validated = $request->validate([
@@ -34,9 +49,7 @@ class CurrencyController extends Controller
         $currency = Currency::create($validated);
         if ($currency->is_default) {
             Currency::where('id', '!=', $currency->id)->update(['is_default' => false]);
-            Setting::updateOrCreate(['key' => 'default_currency'], ['value' => $currency->code]);
-            Setting::updateOrCreate(['key' => 'currency_symbol'], ['value' => $currency->symbol]);
-            Setting::updateOrCreate(['key' => 'currency_position'], ['value' => 'Suffix']);
+            $this->syncDefaultCurrencySettings($currency);
         }
 
         return response()->json(['status' => 'success', 'message' => 'Currency created', 'data' => $currency], 201);
@@ -65,9 +78,7 @@ class CurrencyController extends Controller
         $currency->update($validated);
         if (isset($validated['is_default']) && $validated['is_default']) {
             Currency::where('id', '!=', $currency->id)->update(['is_default' => false]);
-            Setting::updateOrCreate(['key' => 'default_currency'], ['value' => $currency->code]);
-            Setting::updateOrCreate(['key' => 'currency_symbol'], ['value' => $currency->symbol]);
-            Setting::updateOrCreate(['key' => 'currency_position'], ['value' => 'Suffix']);
+            $this->syncDefaultCurrencySettings($currency);
         }
 
         return response()->json(['status' => 'success', 'message' => 'Currency updated', 'data' => $currency]);
@@ -83,9 +94,7 @@ class CurrencyController extends Controller
         Currency::where('id', '!=', $currency->id)->update(['is_default' => false]);
         $currency->update(['is_default' => true, 'status' => 'Active']);
 
-        Setting::updateOrCreate(['key' => 'default_currency'], ['value' => $currency->code]);
-        Setting::updateOrCreate(['key' => 'currency_symbol'], ['value' => $currency->symbol]);
-        Setting::updateOrCreate(['key' => 'currency_position'], ['value' => 'Suffix']);
+        $this->syncDefaultCurrencySettings($currency);
 
         return response()->json([
             'status' => 'success',

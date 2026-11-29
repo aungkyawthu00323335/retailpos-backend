@@ -150,16 +150,21 @@ class PurchaseAccountingService
 
             $hasExplicitUnitCost = array_key_exists('unit_cost', $it) && $it['unit_cost'] !== null;
             $unitCost = max(0.0, (float)($it['unit_cost'] ?? 0));
-            $itemTax = max(0.0, (float)($it['tax'] ?? 0));
-            $itemDiscount = max(0.0, (float)($it['discount'] ?? 0));
+            $itemTax = round(max(0.0, (float)($it['tax'] ?? 0)), 2);
+            $rawItemDiscount = max(0.0, (float)($it['discount'] ?? 0));
 
             if ($allowSubtotalUnitCostFallback && !$hasExplicitUnitCost && isset($it['subtotal']) && $qty > 0) {
                 $lineSubtotal = round(max(0.0, (float)$it['subtotal']), 2);
                 $unitCost = round($lineSubtotal / $qty, 4);
+                $lineGross = max(0.0, round($qty * $unitCost, 2));
+                $itemDiscount = round(min($lineGross, $rawItemDiscount), 2);
                 $taxExclusiveLine = round(max(0.0, $lineSubtotal - $itemTax), 2);
             } else {
-                $taxExclusiveLine = round(max(0.0, ($qty * $unitCost) - $itemDiscount), 2);
-                $lineSubtotal = round(max(0.0, ($qty * $unitCost) + $itemTax - $itemDiscount), 2);
+                $lineGross = max(0.0, round($qty * $unitCost, 2));
+                // Cap line discount at lineGross so negative line bases cannot erode line tax or other items (BUG-016)
+                $itemDiscount = round(min($lineGross, $rawItemDiscount), 2);
+                $taxExclusiveLine = round(max(0.0, $lineGross - $itemDiscount), 2);
+                $lineSubtotal = round(max(0.0, $taxExclusiveLine + $itemTax), 2);
             }
 
             $baseQty = round($qty * $convRate, 4);
@@ -189,7 +194,8 @@ class PurchaseAccountingService
             $taxExclusiveBaseTotal = $itemsSubtotal;
         }
 
-        $discountAmount = round(max(0.0, $orderDiscount), 2);
+        // Cap order discount at taxExclusiveBaseTotal so it can never erode line tax or shipping (BUG-016)
+        $discountAmount = round(min($taxExclusiveBaseTotal, max(0.0, $orderDiscount)), 2);
         $shippingAmount = round(max(0.0, $shipping), 2);
         $clampedTaxRate = round(max(0.0, min(100.0, $taxRate)), 2);
 
@@ -1791,6 +1797,7 @@ class PurchaseAccountingService
             }
         }
 
+        $hasOpeningBalanceCol = $this->schemaHasColumn('suppliers', 'opening_balance');
         $result = [];
         foreach ($suppliers as $sup) {
             $sId = (int)$sup->id;
@@ -1807,12 +1814,23 @@ class PurchaseAccountingService
             $allDue = round((float)($poDueBySup[$sId] ?? 0.0), 2);
             $allUnalloc = round((float)($unallocBySup[$sId] ?? 0.0), 2);
             $postCutoffOpenPaid = round((float)($postCutoffOpenPayBySup[$sId] ?? 0.0), 2);
-            $rawAdj = round((float)($sup->balance_due ?? 0.0) + $postCutoffOpenPaid - ($allDue - $allUnalloc), 2);
+            $supBal = (float)($sup->balance_due ?? 0.0);
+            $rawAdj = round($supBal + $postCutoffOpenPaid - ($allDue - $allUnalloc), 2);
             $hasSubledgerDocs = ($allDue > 0.005 || $allUnalloc > 0.005);
+            $explicitOpening = ($hasOpeningBalanceCol && isset($sup->opening_balance) && $sup->opening_balance !== null)
+                ? round((float)$sup->opening_balance, 2)
+                : null;
+            // BUG-021: Preserve genuine negative opening advances even when POs/PRs exist,
+            // while still protecting stale legacy rows where balance_due was left un-synced at 0.00.
+            $isStaleZeroBalance = $hasSubledgerDocs
+                && abs($supBal) <= 0.005
+                && $postCutoffOpenPaid <= 0.005
+                && ($explicitOpening === null || abs($explicitOpening) <= 0.005);
             $effAdj = 0.0;
-            // Ignore negative adjustments on suppliers with subledger docs so un-synced balance_due stays safe
-            if ($eligible && ($hasSubledgerDocs ? ($rawAdj > 0.005) : (abs($rawAdj) > 0.005))) {
-                $effAdj = $rawAdj;
+            if ($eligible && abs($rawAdj) > 0.005) {
+                if ($rawAdj > 0.005 || !$isStaleZeroBalance) {
+                    $effAdj = $rawAdj;
+                }
             }
             $result[$sId] = [
                 'supplier'           => $sup,

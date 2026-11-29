@@ -19,6 +19,7 @@ class Supplier extends Model
         'city',
         'address',
         'balance_due',
+        'opening_balance',
         'payment_terms',
         'status',
         'notes',
@@ -26,6 +27,7 @@ class Supplier extends Model
 
     protected $casts = [
         'balance_due' => 'decimal:2',
+        'opening_balance' => 'decimal:2',
     ];
 
     protected $appends = [];

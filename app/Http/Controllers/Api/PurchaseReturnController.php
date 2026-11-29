@@ -770,7 +770,7 @@ class PurchaseReturnController extends Controller
             return "Linked Purchase Order '{$clean}' was not found.";
         }
 
-        if ($linkedPurchase->status !== 'Received') {
+        if (!in_array($linkedPurchase->status, ['Received', 'Completed'], true)) {
             return "Cannot return items for Purchase #{$linkedPurchase->reference_no} while status is '{$linkedPurchase->status}'. Goods must be Received first.";
         }
 

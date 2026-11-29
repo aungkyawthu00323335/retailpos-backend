@@ -1545,6 +1545,8 @@ class ReportController extends Controller
                     $q->where('p.has_variants', false)->orWhereNull('p.has_variants');
                 });
 
+            $singleLowCount = 0;
+            $singleOutCount = 0;
             if ($isBranchScoped) {
                 $sbProdSub = DB::table('stock_balances')
                     ->select('product_id', DB::raw('SUM(quantity) as wh_qty'))
@@ -1557,9 +1559,12 @@ class ReportController extends Controller
                 } else {
                     $sbProdSub->whereIn('warehouse_id', $allowedOutlets);
                 }
-                $singleLowStockRows = $singleLowStockQuery
+                $singleLowBase = $singleLowStockQuery
                     ->joinSub($sbProdSub, 'sb', 'sb.product_id', '=', 'p.id')
-                    ->whereRaw('sb.wh_qty <= COALESCE(NULLIF(p.alert_quantity, 0), NULLIF(p.stock_alert, 0), NULLIF(p.low_qty, 0), 10)')
+                    ->whereRaw('sb.wh_qty <= COALESCE(NULLIF(p.alert_quantity, 0), NULLIF(p.stock_alert, 0), NULLIF(p.low_qty, 0), 10)');
+                $singleLowCount = (int)(clone $singleLowBase)->count();
+                $singleOutCount = (int)(clone $singleLowBase)->where('sb.wh_qty', '<=', 0)->count();
+                $singleLowStockRows = (clone $singleLowBase)
                     ->select([
                         'p.id', 'p.name', 'p.code', 'p.sku', 'p.alternative_name',
                         'p.category_name', 'p.brand_name', 'p.unit_name',
@@ -1571,13 +1576,16 @@ class ReportController extends Controller
                     ->limit(15)
                     ->get();
             } else {
-                $singleLowStockRows = $singleLowStockQuery
+                $singleLowBase = $singleLowStockQuery
                     ->where(function ($q) {
                         $q->whereColumn('p.stock_quantity', '<=', 'p.alert_quantity')
                           ->orWhereColumn('p.stock_quantity', '<=', 'p.stock_alert')
                           ->orWhereColumn('p.stock_quantity', '<=', 'p.low_qty')
                           ->orWhere('p.stock_quantity', '<=', 0);
-                    })
+                    });
+                $singleLowCount = (int)(clone $singleLowBase)->count();
+                $singleOutCount = (int)(clone $singleLowBase)->where('p.stock_quantity', '<=', 0)->count();
+                $singleLowStockRows = (clone $singleLowBase)
                     ->select([
                         'p.id', 'p.name', 'p.code', 'p.sku', 'p.alternative_name',
                         'p.category_name', 'p.brand_name', 'p.unit_name',
@@ -1613,74 +1621,74 @@ class ReportController extends Controller
             });
 
             $variantLowStock = collect();
+            $variantLowCount = 0;
+            $variantOutCount = 0;
             try {
-                $sbVarQuery = DB::table('stock_balances')
+                $sbVarSub = DB::table('stock_balances')
                     ->select('product_variant_id', DB::raw('SUM(quantity) as current_stock'))
                     ->whereNotNull('product_variant_id');
                 if ($warehouseId !== null) {
-                    $sbVarQuery->where('warehouse_id', $warehouseId);
+                    $sbVarSub->where('warehouse_id', $warehouseId);
                 } elseif (!empty($allowedOutlets)) {
-                    $sbVarQuery->whereIn('warehouse_id', $allowedOutlets);
+                    $sbVarSub->whereIn('warehouse_id', $allowedOutlets);
                 }
-                $lowStockVariantIds = $sbVarQuery
-                    ->groupBy('product_variant_id')
-                    ->havingRaw('current_stock <= 10')
-                    ->orderBy('current_stock', 'asc')
+                $sbVarSub->groupBy('product_variant_id');
+
+                $varLowBase = DB::table('product_variants as pv')
+                    ->join('products as p', 'pv.product_id', '=', 'p.id')
+                    ->joinSub($sbVarSub, 'sbv', 'sbv.product_variant_id', '=', 'pv.id')
+                    ->whereNull('p.deleted_at')
+                    ->whereNull('pv.deleted_at')
+                    ->whereRaw('sbv.current_stock <= COALESCE(NULLIF(p.alert_quantity, 0), NULLIF(p.stock_alert, 0), NULLIF(p.low_qty, 0), 10)');
+
+                $variantLowCount = (int)(clone $varLowBase)->count();
+                $variantOutCount = (int)(clone $varLowBase)->where('sbv.current_stock', '<=', 0)->count();
+
+                $topLowVariants = (clone $varLowBase)
+                    ->select(
+                        'pv.id as variant_id',
+                        'p.id as product_id',
+                        'p.name as product_name',
+                        'pv.name as variant_name',
+                        'pv.sku as variant_sku',
+                        'pv.barcode as variant_barcode',
+                        'p.code as product_code',
+                        'p.alternative_name',
+                        'p.category_name',
+                        'p.brand_name',
+                        'p.unit_name',
+                        'p.alert_quantity',
+                        'p.stock_alert',
+                        'p.low_qty',
+                        'pv.selling_price as variant_price',
+                        'p.retail_price as product_price',
+                        'sbv.current_stock'
+                    )
+                    ->orderBy('sbv.current_stock', 'asc')
                     ->limit(15)
                     ->get();
 
-                if ($lowStockVariantIds->isNotEmpty()) {
-                    $vIds = $lowStockVariantIds->pluck('product_variant_id')->all();
-                    $variantDetails = DB::table('product_variants')
-                        ->join('products', 'product_variants.product_id', '=', 'products.id')
-                        ->whereIn('product_variants.id', $vIds)
-                        ->whereNull('products.deleted_at')
-                        ->whereNull('product_variants.deleted_at')
-                        ->select(
-                            'product_variants.id as variant_id',
-                            'products.id as product_id',
-                            'products.name as product_name',
-                            'product_variants.name as variant_name',
-                            'product_variants.sku as variant_sku',
-                            'product_variants.barcode as variant_barcode',
-                            'products.code as product_code',
-                            'products.alternative_name',
-                            'products.category_name',
-                            'products.brand_name',
-                            'products.unit_name',
-                            'products.alert_quantity',
-                            'products.stock_alert',
-                            'products.low_qty',
-                            'product_variants.selling_price as variant_price',
-                            'products.retail_price as product_price'
-                        )
-                        ->get()
-                        ->keyBy('variant_id');
-
-                    foreach ($lowStockVariantIds as $vItem) {
-                        $v = $variantDetails->get($vItem->product_variant_id);
-                        if (!$v) continue;
-                        $alertQty = (float)($v->alert_quantity ?: ($v->stock_alert ?: ($v->low_qty ?: 10)));
-                        $stockQty = (float)$vItem->current_stock;
-                        $displayName = $v->product_name . ' (' . $v->variant_name . ')';
-                        $variantLowStock->push([
-                            'id' => (int)$v->variant_id,
-                            'product_id' => (int)$v->product_id,
-                            'is_variant' => true,
-                            'variant_name' => $v->variant_name,
-                            'product_name' => $v->product_name,
-                            'code' => $v->variant_sku ?: ($v->variant_barcode ?: ($v->product_code ?? '')),
-                            'name' => $displayName,
-                            'display_name' => $displayName,
-                            'alternative_name' => $v->alternative_name ?? '',
-                            'category_name' => $v->category_name ?? 'General',
-                            'brand_name' => $v->brand_name ?? 'Generic',
-                            'unit_name' => $v->unit_name ?? 'Piece',
-                            'stock_quantity' => $stockQty,
-                            'alert_quantity' => $alertQty,
-                            'retail_price' => (float)($v->variant_price ?? ($v->product_price ?? 0)),
-                        ]);
-                    }
+                foreach ($topLowVariants as $v) {
+                    $alertQty = (float)($v->alert_quantity ?: ($v->stock_alert ?: ($v->low_qty ?: 10)));
+                    $stockQty = (float)$v->current_stock;
+                    $displayName = $v->product_name . ' (' . $v->variant_name . ')';
+                    $variantLowStock->push([
+                        'id' => (int)$v->variant_id,
+                        'product_id' => (int)$v->product_id,
+                        'is_variant' => true,
+                        'variant_name' => $v->variant_name,
+                        'product_name' => $v->product_name,
+                        'code' => $v->variant_sku ?: ($v->variant_barcode ?: ($v->product_code ?? '')),
+                        'name' => $displayName,
+                        'display_name' => $displayName,
+                        'alternative_name' => $v->alternative_name ?? '',
+                        'category_name' => $v->category_name ?? 'General',
+                        'brand_name' => $v->brand_name ?? 'Generic',
+                        'unit_name' => $v->unit_name ?? 'Piece',
+                        'stock_quantity' => $stockQty,
+                        'alert_quantity' => $alertQty,
+                        'retail_price' => (float)($v->variant_price ?? ($v->product_price ?? 0)),
+                    ]);
                 }
             } catch (\Throwable $e) {}
 
@@ -1697,8 +1705,9 @@ class ReportController extends Controller
                     ->count();
             } catch (\Throwable $e) {}
 
-            $lowStockCount = $allLowStock->count();
-            $outOfStockCount = $allLowStock->where('stock_quantity', '<=', 0)->count();
+            // Exact catalog/branch low-stock & out-of-stock totals (never capped by preview list limit — BUG-019)
+            $lowStockCount = $singleLowCount + $variantLowCount;
+            $outOfStockCount = $singleOutCount + $variantOutCount;
             $totalCustomers = (int) DB::table('customers')->count();
             $totalSuppliers = (int) DB::table('suppliers')->count();
             try {
@@ -3249,16 +3258,8 @@ class ReportController extends Controller
             }
         }
 
-        $baseQuery = DB::table('expenses')
-            ->where(function ($q) {
-                $q->whereNull('payment_status')
-                  ->orWhereNotIn('payment_status', [
-                      'Pending', 'pending', 'PENDING',
-                      'Draft', 'draft', 'DRAFT',
-                      'Voided', 'voided', 'VOIDED',
-                      'Cancelled', 'cancelled', 'CANCELLED',
-                  ]);
-            });
+        $baseQuery = DB::table('expenses');
+        $this->applyActiveExpenseFilter($baseQuery, 'payment_status', 'status');
         if (!empty($allowedOutlets)) {
             $baseQuery->whereIn('warehouse_id', $allowedOutlets);
         }
@@ -4439,12 +4440,17 @@ class ReportController extends Controller
                 DB::raw("COALESCE(SUM({$unallocExpr}), 0) as unallocated_return_credit")
             )->groupBy(DB::raw($resolvedSupPrExpr));
 
-            // Authoritative Net AP: subledger (open PO due - unallocated PR credits) + safe positive opening balance
-            // (Negative balance_due only applies when no subledger docs exist, protecting direct-DB fixtures)
+            // Authoritative Net AP: subledger (open PO due - unallocated PR credits) + opening balance adjustment.
+            // BUG-021: Preserve genuine negative opening advances even when POs/PRs exist,
+            // while still protecting stale legacy rows where balance_due was left un-synced at 0.00.
             $subledgerNetExpr = '(COALESCE(pa.total_due, 0) - COALESCE(ra.unallocated_return_credit, 0))';
             $hasSubledgerExpr = '(COALESCE(pa.total_due, 0) > 0.005 OR COALESCE(ra.unallocated_return_credit, 0) > 0.005)';
             $rawOpenAdjExpr = "(COALESCE(suppliers.balance_due, 0) - {$subledgerNetExpr})";
-            $effOpenAdjExpr = "(CASE WHEN {$hasSubledgerExpr} THEN (CASE WHEN {$rawOpenAdjExpr} > 0.005 THEN {$rawOpenAdjExpr} ELSE 0 END) ELSE COALESCE(suppliers.balance_due, 0) END)";
+            $hasOpeningBalColSup = $accounting->schemaHasColumn('suppliers', 'opening_balance');
+            $isStaleZeroSupExpr = $hasOpeningBalColSup
+                ? '(ABS(COALESCE(suppliers.balance_due, 0)) <= 0.005 AND (suppliers.opening_balance IS NULL OR ABS(COALESCE(suppliers.opening_balance, 0)) <= 0.005))'
+                : '(ABS(COALESCE(suppliers.balance_due, 0)) <= 0.005)';
+            $effOpenAdjExpr = "(CASE WHEN {$hasSubledgerExpr} THEN (CASE WHEN {$rawOpenAdjExpr} > 0.005 OR (ABS({$rawOpenAdjExpr}) > 0.005 AND NOT {$isStaleZeroSupExpr}) THEN {$rawOpenAdjExpr} ELSE 0 END) ELSE COALESCE(suppliers.balance_due, 0) END)";
 
             $signedNetDueSql = $isFiltered
                 ? $subledgerNetExpr
@@ -4842,6 +4848,16 @@ class ReportController extends Controller
                 ->all()
             : [];
 
+        $isOutletScopedAp = $hasWarehouseFilter || !empty($allowedOutlets);
+        $excludedGlobalOpeningBalance = 0.0;
+        if ($isOutletScopedAp && $canViewCost && !$skipSummary && $page === 1) {
+            $globalOpenMap = $accounting->computeSupplierOpeningBalanceAdjustments([], $hasEndDate ? $closingCutoff : null);
+            foreach ($globalOpenMap as $entry) {
+                $excludedGlobalOpeningBalance += (float)($entry['opening_adjustment'] ?? 0.0);
+            }
+            $excludedGlobalOpeningBalance = round($excludedGlobalOpeningBalance, 2);
+        }
+
         $summary = [
             'cost_masked' => !$canViewCost,
             'total_suppliers' => $totalSuppliers,
@@ -4855,6 +4871,11 @@ class ReportController extends Controller
             'total_credit_balance' => round($totalCreditBalance, 2),
             'average_purchased' => $avgPurchased,
             'average_net_purchased' => $avgNetPurchased,
+            'opening_balances_excluded_by_outlet_filter' => $isOutletScopedAp,
+            'excluded_global_opening_balance' => ($isOutletScopedAp && $canViewCost) ? $excludedGlobalOpeningBalance : 0.0,
+            'opening_balances_scope_note' => $isOutletScopedAp
+                ? 'Company-wide supplier opening balances are excluded when filtering AP by a specific outlet.'
+                : null,
         ];
 
         return $this->noStoreJson([
@@ -6288,7 +6309,10 @@ class ReportController extends Controller
         $perPage = $this->resolveReportPerPage($request, 50, 10000);
         $rawLimit = $request->has('limit') ? (int)$request->input('limit') : 0;
         $topCap = $rawLimit > 0 ? $rawLimit : 0;
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $warehouseIdResolved = ($warehouse !== 'All' && !empty($warehouse)) ? $this->resolveWarehouseIdParam((string)$warehouse) : null;
         $category = $request->input('category_name', 'All');
         $startDate = $request->input('start_date');
@@ -13311,7 +13335,10 @@ class ReportController extends Controller
     public function apAgingReport(Request $request)
     {
         $accounting = $this->accounting();
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $rawAsOfDate = (string)$request->input('as_of_date', Carbon::today()->toDateString());
         $asOfEnd = $accounting->normalizeFilterBoundaryDate($rawAsOfDate, true);
         $asOfDate = substr($asOfEnd, 0, 10);
@@ -13823,6 +13850,18 @@ class ReportController extends Controller
         $pagedItems = array_slice($items, $offset, $perPage);
         $hasMore = ($offset + count($pagedItems)) < $totalSuppliers;
 
+        $isApAgingOutletScoped = !($warehouse === 'All' || empty($warehouse)) || !empty($allowedOutlets);
+        $excludedGlobalOpeningAp = 0.0;
+        if ($isApAgingOutletScoped && $canViewCost) {
+            foreach ($accounting->computeSupplierOpeningBalanceAdjustments([], $asOfEnd) as $adjEntry) {
+                $openDue = round((float)($adjEntry['opening_adjustment'] ?? 0.0), 2);
+                if ($openDue > 0.005) {
+                    $excludedGlobalOpeningAp += $openDue;
+                }
+            }
+            $excludedGlobalOpeningAp = round($excludedGlobalOpeningAp, 2);
+        }
+
         $payload = [
             'status' => 'success',
             'cost_masked' => !$canViewCost,
@@ -13836,6 +13875,11 @@ class ReportController extends Controller
                 'days_90_plus' => $canViewCost ? round($totalDays90Plus, 2) : 0.0,
                 'total_overdue' => $canViewCost ? round($totalOverdue, 2) : 0.0,
                 'total_suppliers' => $totalSuppliers,
+                'opening_balances_excluded_by_outlet_filter' => $isApAgingOutletScoped,
+                'excluded_global_opening_balance' => ($isApAgingOutletScoped && $canViewCost) ? $excludedGlobalOpeningAp : 0.0,
+                'opening_balances_scope_note' => $isApAgingOutletScoped
+                    ? 'Company-wide supplier opening balances are excluded when filtering AP aging by a specific outlet.'
+                    : null,
                 'as_of_date' => $asOfDate,
                 'warehouse' => $warehouse,
                 'risk_filter' => $riskFilter,
@@ -13882,7 +13926,10 @@ class ReportController extends Controller
      */
     public function cashFlowReport(Request $request)
     {
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $startDate = $request->input('start_date') ?? $request->input('from_date');
         $endDate = $request->input('end_date') ?? $request->input('to_date');
         $activityFilter = trim((string)($request->input('activity') ?? $request->input('flow_type', 'All')));
@@ -14291,18 +14338,10 @@ class ReportController extends Controller
             }
         }
 
-        // 2. Expenses Paid (pure SQL via SARGable JOIN expense_payments + legacy fallback)
-        $expFilter = static function ($q, string $alias = '') {
+        // 2. Expenses Paid (pure SQL via SARGable JOIN expense_payments + legacy fallback; canonical expense filter — BUG-019)
+        $expFilter = function ($q, string $alias = ''): void {
             $p = $alias !== '' ? $alias . '.' : '';
-            $q->where(function ($sub) use ($p) {
-                $sub->whereNull("{$p}payment_status")
-                    ->orWhereNotIn("{$p}payment_status", [
-                        'Pending', 'pending', 'PENDING',
-                        'Draft', 'draft', 'DRAFT',
-                        'Voided', 'voided', 'VOIDED',
-                        'Cancelled', 'cancelled', 'CANCELLED',
-                    ]);
-            });
+            $this->applyActiveExpenseFilter($q, "{$p}payment_status", "{$p}status");
         };
 
         $epBranch = function (bool $isPrior, bool $datedOnly) use (
@@ -15270,7 +15309,10 @@ class ReportController extends Controller
      */
     public function stockLedgerReport(Request $request)
     {
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $rawStart = $request->input('start_date') ?? $request->input('from_date');
         $rawEnd = $request->input('end_date') ?? $request->input('to_date');
         $startDate = is_scalar($rawStart) ? trim((string)$rawStart) : '';
@@ -16716,8 +16758,8 @@ class ReportController extends Controller
                 ];
             }
 
-            // Compute catalog-wide Bin Card summary totals across all filtered products when paginated (> perPage items)
-            if (!$skipSummary && $totalProductsCount > count($items)) {
+            // Unified catalog-wide Bin Card summary valuation regardless of product count (no >50 vs <=50 branch flip — BUG-019)
+            if (!$skipSummary && $totalProductsCount > 0) {
                 $applyCatProdFilter = static function ($q) use ($hasCategory, $category, $hasSearch, $search): void {
                     $q->whereNull('products.deleted_at');
                     if ($hasCategory) {
@@ -17157,7 +17199,10 @@ class ReportController extends Controller
     public function productMarginsReport(Request $request)
     {
         $accounting = $this->accounting();
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $startDate = $request->input('start_date');
         $endDate = $request->input('end_date');
         $category = $request->input('category', 'All');
@@ -17701,7 +17746,10 @@ class ReportController extends Controller
     public function deadStockReport(Request $request)
     {
         $accounting = $this->accounting();
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $daysInactive = (int)$request->input('days', 60);
         if ($daysInactive <= 0) $daysInactive = 60;
         $category = $request->input('category', 'All');
@@ -18177,7 +18225,10 @@ class ReportController extends Controller
     public function cashierAuditReport(Request $request)
     {
         $accounting = $this->accounting();
-        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse', 'All');
+        $warehouse = $request->input('warehouse_name') ?? $request->input('warehouse') ?? $request->input('warehouse_id', 'All');
+        if ($warehouse === '' || $warehouse === null) {
+            $warehouse = 'All';
+        }
         $startDate = $request->input('start_date') ?? Carbon::now()->startOfMonth()->toDateString();
         $endDate = $request->input('end_date') ?? Carbon::now()->toDateString();
         $search = trim((string)$request->input('search', ''));
@@ -18929,19 +18980,12 @@ class ReportController extends Controller
                 }
             }
             if ($accounting->schemaHasTable('expense_payments') && $accounting->schemaHasColumn('expense_payments', 'cash_register_id')) {
-                $hasExpStatusColAudit = $accounting->schemaHasColumn('expenses', 'status');
-                $hasExpPayStatusColAudit = $accounting->schemaHasColumn('expenses', 'payment_status');
                 foreach (array_chunk($allOpenRegIds, 400) as $idChunk) {
                     $expAuditQ = DB::table('expense_payments as ep')
                         ->join('expenses as e', 'ep.expense_id', '=', 'e.id')
                         ->whereIn('ep.cash_register_id', $idChunk)
-                        ->whereRaw("((LOWER(TRIM(COALESCE(ep.payment_type, ''))) LIKE '%cash%' OR LOWER(TRIM(COALESCE(ep.payment_type, ''))) = 'cod') AND LOWER(TRIM(COALESCE(ep.payment_type, ''))) NOT LIKE '%non%cash%' AND LOWER(TRIM(COALESCE(ep.payment_type, ''))) NOT LIKE '%cashless%')");
-                    if ($hasExpStatusColAudit) {
-                        $expAuditQ->where(fn($s) => $s->whereNull('e.status')->orWhereNotIn('e.status', ['Voided', 'Draft', 'Pending', 'Cancelled']));
-                    }
-                    if ($hasExpPayStatusColAudit) {
-                        $expAuditQ->where(fn($s) => $s->whereNull('e.payment_status')->orWhereNotIn('e.payment_status', ['Voided', 'Cancelled', 'Draft', 'Pending']));
-                    }
+                        ->whereRaw($this->sqlCashTenderCondition('ep.payment_type'));
+                    $this->applyActiveExpenseFilter($expAuditQ, 'e.payment_status', 'e.status');
                     foreach ($expAuditQ
                         ->selectRaw('ep.cash_register_id, COALESCE(SUM(ep.amount), 0) as amt')
                         ->groupBy('ep.cash_register_id')

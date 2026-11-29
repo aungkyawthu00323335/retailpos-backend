@@ -56,8 +56,8 @@ trait GeneratesSequentialCode
             'purchase' => 'PO_',
             'purchase_return' => 'PR_',
             'quotation' => 'QUO_',
-            'adjustment' => 'Ak_',
-            'transfer' => 'TK_',
+            'adjustment' => 'AD_',
+            'transfer' => 'TR_',
             'expense' => 'EXP_',
             default => strtoupper(substr($type, 0, 3)) . '_',
         };

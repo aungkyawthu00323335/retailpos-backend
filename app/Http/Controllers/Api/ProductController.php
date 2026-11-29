@@ -1634,6 +1634,16 @@ class ProductController extends Controller
             return $val;
         };
 
+        $accounting = app(\App\Services\PurchaseAccountingService::class);
+        $canViewCost = $accounting->canViewCost($request);
+        $allowedOutlets = $accounting->extractAllowedOutletIds($request);
+        if (!empty($allowedOutlets) && in_array(-1, $allowedOutlets, true)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Unauthorized outlet access.',
+            ], 403);
+        }
+
         $imported = 0;
         $updated  = 0;
         $skipped  = 0;
@@ -1644,6 +1654,23 @@ class ProductController extends Controller
             if (empty($code) || empty($name)) {
                 $skipped++;
                 continue;
+            }
+
+            // BUG-027: Enforce outlet scope on bulk import warehouse targets
+            if (!empty($item['warehouse_id'])) {
+                $accounting->assertOutletAccess($request, (int)$item['warehouse_id'], null);
+            } elseif (!empty($allowedOutlets)) {
+                $item['warehouse_id'] = (int)$allowedOutlets[0];
+            }
+            if (!empty($item['opening_stocks']) && is_array($item['opening_stocks'])) {
+                foreach ($item['opening_stocks'] as &$osEntry) {
+                    if (!empty($osEntry['warehouse_id'])) {
+                        $accounting->assertOutletAccess($request, (int)$osEntry['warehouse_id'], null);
+                    } elseif (!empty($allowedOutlets)) {
+                        $osEntry['warehouse_id'] = (int)$allowedOutlets[0];
+                    }
+                }
+                unset($osEntry);
             }
 
             $item['code'] = $code;
@@ -1657,11 +1684,42 @@ class ProductController extends Controller
                 foreach ($item['variants'] as &$v) {
                     if (!empty($v['sku'])) $v['sku'] = $cleanBarcode($v['sku']);
                     if (!empty($v['barcode'])) $v['barcode'] = $cleanBarcode($v['barcode']);
+                    if (!$canViewCost) {
+                        unset($v['cost_price'], $v['purchase_price']);
+                    }
                 }
                 unset($v);
             }
 
-            $existing = Product::where('code', $code)->orWhere('sku', $code)->first();
+            // BUG-027: Enforce products.view_cost on bulk import so cost-blind users cannot seed/overwrite costs
+            if (!$canViewCost) {
+                unset($item['cost_price'], $item['purchase_price']);
+            }
+
+            // Include soft-deleted rows in collision check so unique SKU constraints never cause HTTP 500
+            $existing = Product::withTrashed()
+                ->where(function ($q) use ($code) {
+                    $q->where('code', $code)->orWhere('sku', $code);
+                })
+                ->first();
+
+            if ($existing && $existing->trashed()) {
+                if ($strategy === 'skip') {
+                    $skipped++;
+                    continue;
+                }
+                if ($strategy === 'auto_code') {
+                    $item['code'] = $createService->generateNextSku();
+                    $item['sku'] = $item['code'];
+                    $createService->create($item);
+                    $imported++;
+                    continue;
+                }
+                return response()->json([
+                    'status' => 'error',
+                    'message' => "Product code '{$code}' belongs to a deleted (archived) product and cannot be overwritten via bulk import. Use skip or auto_code strategy, or restore the product first.",
+                ], 422);
+            }
 
             if ($existing) {
                 if ($strategy === 'skip') {
@@ -1675,7 +1733,11 @@ class ProductController extends Controller
                     $imported++;
                     continue;
                 }
-                // Update existing product
+                // Update existing product (preserving existing cost if cost-blind)
+                if (!$canViewCost) {
+                    $item['cost_price'] = (float)$existing->cost_price;
+                    $item['purchase_price'] = (float)$existing->purchase_price;
+                }
                 $createService->update($existing, $item);
                 $updated++;
             } else {

@@ -52,6 +52,9 @@ class SaleReturn extends Model
         'payment_type',
         'cash_register_id',
         'notes',
+        'void_reason',
+        'voided_by',
+        'voided_at',
         'return_reason',      // New: reason for the return
         'refund_tender',      // New: how refund is given (Cash, KBZPay, Store Credit, etc.)
         'items_payload',
@@ -78,6 +81,7 @@ class SaleReturn extends Model
         'warehouse_id' => 'integer',
         'cash_register_id' => 'integer',
         'user_id'      => 'integer',
+        'voided_at'    => 'datetime',
     ];
 
     protected $appends = ['items', 'payments'];

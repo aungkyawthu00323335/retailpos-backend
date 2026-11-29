@@ -29,6 +29,8 @@ class TelegramNotificationService
         'Pending', 'pending', 'PENDING',
         'Draft', 'draft', 'DRAFT',
         'Voided', 'voided', 'VOIDED',
+        'Cancelled', 'cancelled', 'CANCELLED',
+        'Canceled', 'canceled', 'CANCELED',
     ];
 
     private const CACHE_KEY_STORE_META = 'telegram:store_meta_v1';
@@ -490,7 +492,7 @@ class TelegramNotificationService
             $outletsData[$key]['purchase_return_variance'] += (float)($row->cost_variance ?? 0);
         }
 
-        // 5. OPERATING EXPENSES (Active only)
+        // 5. OPERATING EXPENSES (Active only — unified with ReportController::applyActiveExpenseFilter)
         $expQuery = DB::table('expenses')
             ->where(function ($q) {
                 $q->whereNull('payment_status')
@@ -498,6 +500,12 @@ class TelegramNotificationService
             })
             ->where('date', '>=', $dateStr)
             ->where('date', '<=', $dateEnd);
+        if ($this->accounting->schemaHasColumn('expenses', 'status')) {
+            $expQuery->where(function ($q) {
+                $q->whereNull('status')
+                    ->orWhereNotIn('status', self::EXCLUDED_EXPENSE_STATUSES);
+            });
+        }
 
         if (!empty($effectiveOutletIds)) {
             $expQuery->whereIn('warehouse_id', $effectiveOutletIds);

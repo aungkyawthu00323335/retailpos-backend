@@ -799,7 +799,9 @@ class ProductCreateService
                 $defaultWarehouse = Outlet::orderBy('id')->first();
                 $defaultWarehouseId = $defaultWarehouse?->id;
                 $fifoService = app(FifoInventoryService::class);
+                $unitService = app(ProductUnitConversionService::class);
                 $recordedVariantOpening = false;
+                $updateWarehouseGroups = [];
 
                 foreach ($data['opening_stocks'] as $stockEntry) {
                     $qty = (float) ($stockEntry['quantity'] ?? 0);
@@ -818,7 +820,6 @@ class ProductCreateService
                         $vId = $variantModel->id;
                     }
 
-                    $unitService = app(ProductUnitConversionService::class);
                     $resolvedUnit = $unitService->resolve(
                         $product,
                         $stockEntry['unit_type'] ?? 'base',
@@ -848,48 +849,132 @@ class ProductCreateService
 
                     // Product/variant cost_price is always in base units; never divide by conversion_rate.
                     if (isset($stockEntry['unit_cost']) && (float)$stockEntry['unit_cost'] > 0) {
-                        $baseUnitCost = $conversionRate > 0 ? round((float)$stockEntry['unit_cost'] / $conversionRate, 8) : (float)$stockEntry['unit_cost'];
+                        $purchaseUnitCost = (float)$stockEntry['unit_cost'];
+                        $baseUnitCost = $conversionRate > 0 ? round($purchaseUnitCost / $conversionRate, 8) : $purchaseUnitCost;
                     } else {
                         $baseUnitCost = (float)($variantModel && $variantModel->cost_price > 0
                             ? $variantModel->cost_price
                             : ($product->cost_price ?: ($product->purchase_price ?: 0.0)));
+                        $purchaseUnitCost = round($baseUnitCost * $conversionRate, 4);
                     }
 
-                    if ($baseQty > 0.0001) {
-                        $fifoService->recordBatch(
-                            warehouseId:     (int)$wId,
-                            productId:       (int)$product->id,
-                            variantId:       $vId ? (int)$vId : null,
-                            baseQuantity:    (float)$baseQty,
-                            baseUnitCost:    (float)$baseUnitCost,
-                            sourceType:      'opening_stock',
-                            sourceReference: 'PROD-' . $product->id,
-                            receivedDate:    now()->toDateTimeString(),
-                            purchaseItemId:  null,
-                            createdBy:       auth()->id(),
-                            notes:           'Opening stock recorded from variant addition'
-                        );
-                        $recordedVariantOpening = true;
+                    if (!isset($updateWarehouseGroups[$wId])) {
+                        $whObj = Outlet::find($wId);
+                        $updateWarehouseGroups[$wId] = [
+                            'warehouse_id' => $wId,
+                            'warehouse_name' => $stockEntry['warehouse_name'] ?? ($whObj?->name ?? 'Main Warehouse'),
+                            'items' => [],
+                        ];
                     }
 
-                    $smVariantData = [
-                        'warehouse_id' => $wId,
+                    $updateWarehouseGroups[$wId]['items'][] = [
                         'product_id' => $product->id,
                         'product_variant_id' => $vId,
-                        'movement_type' => 'opening_stock',
-                        'reference_type' => 'product_update',
-                        'reference_id' => (string) $product->id,
-                        'quantity_in' => $baseQty,
-                        'quantity_out' => 0.0,
+                        'product_code' => $variantModel?->sku ?? $product->code,
+                        'product_name' => $variantModel ? ($product->name . ' (' . $variantModel->name . ')') : $product->name,
+                        'unit_id' => $resolvedUnit['unit_id'],
+                        'unit_name' => $resolvedUnit['unit_name'],
+                        'conversion_rate' => $conversionRate,
+                        'quantity' => $qty,
+                        'base_quantity' => $baseQty,
+                        'unit_cost' => $purchaseUnitCost,
+                        'base_unit_cost' => $baseUnitCost,
+                        'subtotal' => round($baseUnitCost * $baseQty, 2),
                         'balance_after' => (float)$balance->quantity,
-                        'created_by' => auth()->id(),
-                        'note' => 'Opening stock recorded from variant addition',
-                        'created_at' => now(),
                     ];
-                    if (Schema::hasColumn('stock_movements', 'unit_cost')) {
-                        $smVariantData['unit_cost'] = round($baseUnitCost, 4);
+                }
+
+                // BUG-023: Symmetric Opening Stock accounting across create() and update() —
+                // record Opening Stock Purchase header + PurchaseItem + linked FIFO batch + StockMovement per warehouse.
+                foreach ($updateWarehouseGroups as $wGroup) {
+                    if (empty($wGroup['items'])) continue;
+
+                    $grandTotal = 0.0;
+                    foreach ($wGroup['items'] as $itemData) {
+                        $grandTotal += (float)$itemData['subtotal'];
                     }
-                    StockMovement::create($smVariantData);
+                    $grandTotal = round($grandTotal, 2);
+
+                    $refNo = Purchase::generateNextNumericReference();
+                    $supplierName = !empty($product->supplier_name) ? $product->supplier_name : 'Opening Stock';
+                    $openingTimestamp = now()->format('Y-m-d H:i:s');
+
+                    $purchase = Purchase::create([
+                        'reference_no'   => $refNo,
+                        'supplier_id'    => $product->supplier_id,
+                        'supplier_name'  => $supplierName,
+                        'warehouse_id'   => $wGroup['warehouse_id'],
+                        'warehouse_name' => $wGroup['warehouse_name'],
+                        'date'           => $openingTimestamp,
+                        'status'         => 'Received',
+                        'tax_rate'       => 0.0,
+                        'tax_amount'     => 0.0,
+                        'discount'       => 0.0,
+                        'shipping'       => 0.0,
+                        'grand_total'    => $grandTotal,
+                        'paid_amount'    => $grandTotal,
+                        'due_amount'     => 0.0,
+                        'payment_status' => 'Paid',
+                        'payment_type'   => 'Opening Stock',
+                        'notes'          => 'Opening Stock from Product Update: ' . $product->name,
+                        'created_by'     => $product->added_by ?: (auth()->user()?->name ?: 'Admin User'),
+                    ]);
+
+                    foreach ($wGroup['items'] as $itemData) {
+                        $purchaseItem = PurchaseItem::create([
+                            'purchase_id'        => $purchase->id,
+                            'product_id'         => $itemData['product_id'],
+                            'product_variant_id' => $itemData['product_variant_id'],
+                            'unit_id'            => $itemData['unit_id'],
+                            'unit_name'          => $itemData['unit_name'],
+                            'conversion_rate'    => $itemData['conversion_rate'],
+                            'product_code'       => $itemData['product_code'],
+                            'product_name'       => $itemData['product_name'],
+                            'unit_cost'          => $itemData['unit_cost'],
+                            'base_unit_cost'     => $itemData['base_unit_cost'],
+                            'quantity'           => $itemData['quantity'],
+                            'base_quantity'      => $itemData['base_quantity'],
+                            'tax'                => 0.0,
+                            'discount'           => 0.0,
+                            'subtotal'           => $itemData['subtotal'],
+                        ]);
+
+                        if ((float)$itemData['base_quantity'] > 0.0001) {
+                            $fifoService->recordBatch(
+                                warehouseId:     (int)$wGroup['warehouse_id'],
+                                productId:       (int)$itemData['product_id'],
+                                variantId:       !empty($itemData['product_variant_id']) ? (int)$itemData['product_variant_id'] : null,
+                                baseQuantity:    (float)$itemData['base_quantity'],
+                                baseUnitCost:    (float)$itemData['base_unit_cost'],
+                                sourceType:      'opening_stock',
+                                sourceReference: $refNo,
+                                receivedDate:    $openingTimestamp,
+                                purchaseItemId:  (int)$purchaseItem->id,
+                                createdBy:       auth()->id(),
+                                notes:           'Opening stock recorded from product update (PO: ' . $refNo . ')'
+                            );
+                            $recordedVariantOpening = true;
+                        }
+
+                        $smVariantData = [
+                            'warehouse_id'       => $wGroup['warehouse_id'],
+                            'product_id'         => $itemData['product_id'],
+                            'product_variant_id' => $itemData['product_variant_id'],
+                            'movement_type'      => 'opening_stock',
+                            'reference_type'     => 'purchase',
+                            'reference_id'       => (string) $purchase->id,
+                            'quantity_in'        => $itemData['base_quantity'],
+                            'quantity_out'       => 0.0,
+                            'balance_after'      => (float)$itemData['balance_after'],
+                            'created_by'         => auth()->id(),
+                            'note'               => 'Opening stock recorded from product update (PO: ' . $refNo . ')',
+                            'created_at'         => now(),
+                        ];
+                        if (Schema::hasColumn('stock_movements', 'unit_cost')) {
+                            $smVariantData['unit_cost'] = round((float)$itemData['base_unit_cost'], 4);
+                        }
+                        StockMovement::create($smVariantData);
+                    }
                 }
 
                 if ($recordedVariantOpening) {

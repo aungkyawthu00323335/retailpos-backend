@@ -1120,7 +1120,7 @@ class FifoInventoryService
         ?array $incomingBaseQtyByKey = null,
         bool $isFullRemovalOrUnreceive = false
     ): ?string {
-        if ($purchase->status !== 'Received') {
+        if (!in_array($purchase->status, ['Received', 'Completed'], true)) {
             return null;
         }
 
@@ -1687,18 +1687,59 @@ class FifoInventoryService
             ->all();
 
         $allDestIds = array_values(array_unique(array_merge($layerDestIds, $legacyDestIds)));
-        if (empty($allDestIds)) {
-            return null;
+        if (!empty($allDestIds)) {
+            $batches = InventoryBatch::whereIn('id', $allDestIds)->lockForUpdate()->get();
+            foreach ($batches as $batch) {
+                $consumed = round((float)$batch->initial_quantity - (float)$batch->remaining_quantity, 4);
+                $hasDownstream = $this->hasDownstreamBatchConsumption((int)$batch->id);
+
+                if ($consumed > 0.0001 || $hasDownstream) {
+                    $pName = $batch->product?->name ?? ('Product #' . $batch->product_id);
+                    return "Cannot reverse Stock Transfer #{$transfer->reference_no}: destination FIFO batch for '{$pName}' has already been consumed ({$consumed} base units). Void dependent transactions first.";
+                }
+            }
         }
 
-        $batches = InventoryBatch::whereIn('id', $allDestIds)->lockForUpdate()->get();
-        foreach ($batches as $batch) {
-            $consumed = round((float)$batch->initial_quantity - (float)$batch->remaining_quantity, 4);
-            $hasDownstream = $this->hasDownstreamBatchConsumption((int)$batch->id);
+        // BUG-020: Also verify destination physical StockBalance for unbatched / $0-cost transfers
+        // so reversing a transfer whose destination stock was already sold/consumed returns HTTP 422 (never HTTP 500).
+        $transfer->loadMissing('items');
+        $destWhId = $transfer->to_warehouse_id;
+        if ($destWhId && $transfer->items->isNotEmpty()) {
+            $neededBySku = [];
+            $nameBySku = [];
+            foreach ($transfer->items as $item) {
+                $pId = $item->product_id ? (int)$item->product_id : null;
+                if (!$pId && !empty($item->product_code)) {
+                    $pId = (int)(Product::where('code', $item->product_code)->value('id') ?: 0);
+                }
+                if (!$pId) {
+                    continue;
+                }
+                $vId = !empty($item->product_variant_id) ? (int)$item->product_variant_id : null;
+                $baseQty = (float)($item->base_quantity ?? ($item->quantity * ($item->conversion_rate ?? 1.0)));
+                if ($baseQty <= 0.0001) {
+                    continue;
+                }
+                $skuKey = $pId . '_' . ($vId ?? '0');
+                $neededBySku[$skuKey] = round(($neededBySku[$skuKey] ?? 0.0) + $baseQty, 4);
+                $nameBySku[$skuKey] = $item->product_name ?: ('Product #' . $pId);
+            }
 
-            if ($consumed > 0.0001 || $hasDownstream) {
-                $pName = $batch->product?->name ?? ('Product #' . $batch->product_id);
-                return "Cannot reverse Stock Transfer #{$transfer->reference_no}: destination FIFO batch for '{$pName}' has already been consumed ({$consumed} base units). Void dependent transactions first.";
+            foreach ($neededBySku as $skuKey => $neededBase) {
+                [$pIdStr, $vIdStr] = explode('_', $skuKey, 2);
+                $sbQ = \App\Models\StockBalance::where('warehouse_id', (int)$destWhId)
+                    ->where('product_id', (int)$pIdStr);
+                if ($vIdStr !== '0') {
+                    $sbQ->where('product_variant_id', (int)$vIdStr);
+                } else {
+                    $sbQ->whereNull('product_variant_id');
+                }
+                $sb = $sbQ->lockForUpdate()->first();
+                $avail = $sb ? (float)$sb->quantity : 0.0;
+                if ($avail + 0.0001 < $neededBase) {
+                    $pName = $nameBySku[$skuKey] ?? ('Product #' . $pIdStr);
+                    return "Cannot reverse Stock Transfer #{$transfer->reference_no}: destination warehouse '{$transfer->to_warehouse}' has only {$avail} base units remaining for '{$pName}' (required {$neededBase}). Dependent sales or transfers must be voided first.";
+                }
             }
         }
 
