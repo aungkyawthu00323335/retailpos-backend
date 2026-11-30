@@ -21,8 +21,6 @@ class DatabaseSeeder extends Seeder
             CustomerSeeder::class,
             SupplierSeeder::class,
             PaymentMethodSeeder::class,
-            ComprehensiveRetailProductSeeder::class,
-            TenThousandRecordsEnterpriseSeeder::class,
         ]);
     }
 }
