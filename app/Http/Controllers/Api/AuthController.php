@@ -11,6 +11,28 @@ use Illuminate\Support\Str;
 
 class AuthController extends Controller
 {
+    private const NO_STORE_HEADER = 'no-store, no-cache, must-revalidate, private';
+
+    private function formatUserPayload(User $user): array
+    {
+        $permissions = $user->roleModel ? ($user->roleModel->permissions ?? []) : [];
+
+        return [
+            'id' => $user->id,
+            'user_id' => $user->user_id,
+            'name' => $user->name,
+            'email' => $user->email,
+            'phone' => $user->phone,
+            'role_id' => $user->role_id,
+            'role' => $user->role,
+            'is_super_admin' => $user->isSuperAdmin(),
+            'permissions' => $permissions,
+            'branch' => $user->isSuperAdmin() ? 'All Outlets' : $user->branch,
+            'avatar' => $user->avatar,
+            'status' => $user->status,
+            'outlets' => $user->getAllowedOutlets(),
+        ];
+    }
     /**
      * Authenticate user and issue API access token.
      * Supports login via Email, User ID / Code, or Phone Number.
@@ -87,32 +109,12 @@ class AuthController extends Controller
         $user->api_token_created_at = now();
         $user->save();
 
-        $allowedOutlets = $user->getAllowedOutlets();
-        $permissions = $user->roleModel ? ($user->roleModel->permissions ?? []) : [];
-
-        // If Super Admin, grant all permissions
-        $isSuper = $user->isSuperAdmin();
-
         return response()->json([
             'status' => 'success',
             'message' => 'Login successful',
             'token' => $token,
-            'user' => [
-                'id' => $user->id,
-                'user_id' => $user->user_id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'role_id' => $user->role_id,
-                'role' => $user->role,
-                'is_super_admin' => $isSuper,
-                'permissions' => $permissions,
-                'branch' => $user->branch,
-                'avatar' => $user->avatar,
-                'status' => $user->status,
-                'outlets' => $allowedOutlets,
-            ],
-        ]);
+            'user' => $this->formatUserPayload($user),
+        ])->header('Cache-Control', self::NO_STORE_HEADER);
     }
 
     /**
@@ -191,27 +193,10 @@ class AuthController extends Controller
             ], 401);
         }
 
-        $allowedOutlets = $user->getAllowedOutlets();
-        $permissions = $user->roleModel ? ($user->roleModel->permissions ?? []) : [];
-
         return response()->json([
             'status' => 'success',
-            'user' => [
-                'id' => $user->id,
-                'user_id' => $user->user_id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'role_id' => $user->role_id,
-                'role' => $user->role,
-                'is_super_admin' => $user->isSuperAdmin(),
-                'permissions' => $permissions,
-                'branch' => $user->branch,
-                'avatar' => $user->avatar,
-                'status' => $user->status,
-                'outlets' => $allowedOutlets,
-            ],
-        ]);
+            'user' => $this->formatUserPayload($user),
+        ])->header('Cache-Control', self::NO_STORE_HEADER);
     }
 
     /**
@@ -250,7 +235,7 @@ class AuthController extends Controller
             'status' => 'success',
             'message' => 'Password changed successfully.',
             'token' => $newToken,
-        ]);
+        ])->header('Cache-Control', self::NO_STORE_HEADER);
     }
 
     /**
@@ -278,33 +263,25 @@ class AuthController extends Controller
         if ($request->has('phone')) {
             $user->phone = $validated['phone'];
         }
-        if ($request->has('avatar')) {
-            $user->avatar = $validated['avatar'];
+        $previousAvatar = trim((string) ($user->avatar ?? ''));
+        if ($request->exists('avatar')) {
+            $incomingAvatar = trim((string) ($validated['avatar'] ?? ''));
+            $user->avatar = $incomingAvatar !== '' ? $incomingAvatar : null;
         }
 
         $user->save();
 
-        $allowedOutlets = $user->getAllowedOutlets();
-        $permissions = $user->roleModel ? ($user->roleModel->permissions ?? []) : [];
+        if ($request->exists('avatar')) {
+            $nextAvatar = trim((string) ($user->avatar ?? ''));
+            if ($previousAvatar !== '' && $previousAvatar !== $nextAvatar) {
+                app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($previousAvatar);
+            }
+        }
 
         return response()->json([
             'status' => 'success',
             'message' => 'Profile updated successfully.',
-            'user' => [
-                'id' => $user->id,
-                'user_id' => $user->user_id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'role_id' => $user->role_id,
-                'role' => $user->role,
-                'is_super_admin' => $user->isSuperAdmin(),
-                'permissions' => $permissions,
-                'branch' => $user->branch,
-                'avatar' => $user->avatar,
-                'status' => $user->status,
-                'outlets' => $allowedOutlets,
-            ],
-        ]);
+            'user' => $this->formatUserPayload($user),
+        ])->header('Cache-Control', self::NO_STORE_HEADER);
     }
 }

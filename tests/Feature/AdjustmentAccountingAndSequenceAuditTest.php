@@ -301,4 +301,127 @@ class AdjustmentAccountingAndSequenceAuditTest extends TestCase
         $this->assertStringContainsString('Protected', $maskedCsv);
         $this->assertStringNotContainsString('-1000', $maskedCsv);
     }
+
+    public function test_signed_total_value_sort_reason_filters_and_export_accounting_reconciliation(): void
+    {
+        $branchA = $this->createOutlet('Branch A Outlet');
+        $branchB = $this->createOutlet('Branch B Outlet');
+
+        // 1. Non-P&L Opening Stock Addition (+50,000)
+        StockAdjustment::create([
+            'reference_no' => 'ADJ-REC-01',
+            'warehouse_id' => $branchA->id,
+            'warehouse_name' => $branchA->name,
+            'date' => '2026-12-01 09:00:00',
+            'total_products' => 1,
+            'total_quantity' => 10,
+            'net_quantity' => 10,
+            'gross_quantity' => 10,
+            'total_value' => 50000.0,
+            'type' => 'Addition',
+            'reason_code' => 'Opening Stock',
+            'accounting_category' => 'equity_opening_stock',
+            'affects_pnl' => false,
+        ]);
+
+        // 2. P&L Stocktake Surplus Addition (+10,000)
+        StockAdjustment::create([
+            'reference_no' => 'ADJ-REC-02',
+            'warehouse_id' => $branchA->id,
+            'warehouse_name' => $branchA->name,
+            'date' => '2026-12-02 10:00:00',
+            'total_products' => 1,
+            'total_quantity' => 2,
+            'net_quantity' => 2,
+            'gross_quantity' => 2,
+            'total_value' => 10000.0,
+            'type' => 'Addition',
+            'reason_code' => 'Stocktake Surplus',
+            'accounting_category' => 'cycle_count_variance',
+            'affects_pnl' => true,
+        ]);
+
+        // 3. P&L Damaged Subtraction stored with legacy POSITIVE total_value (+30,000 -> -30,000 signed!)
+        StockAdjustment::create([
+            'reference_no' => 'ADJ-REC-03',
+            'warehouse_id' => $branchB->id,
+            'warehouse_name' => $branchB->name,
+            'date' => '2026-12-03 11:00:00',
+            'total_products' => 1,
+            'total_quantity' => -6,
+            'net_quantity' => -6,
+            'gross_quantity' => 6,
+            'total_value' => 30000.0, // Legacy unsigned positive storage
+            'type' => 'Subtraction',
+            'reason_code' => 'Damaged',
+            'accounting_category' => 'inventory_shrinkage_loss',
+            'affects_pnl' => true,
+        ]);
+
+        // 4. P&L General Addition with NULL reason_code (+5,000)
+        StockAdjustment::create([
+            'reference_no' => 'ADJ-REC-04',
+            'warehouse_id' => $branchB->id,
+            'warehouse_name' => $branchB->name,
+            'date' => '2026-12-04 12:00:00',
+            'total_products' => 1,
+            'total_quantity' => 1,
+            'net_quantity' => 1,
+            'gross_quantity' => 1,
+            'total_value' => 5000.0,
+            'type' => 'Addition',
+            'reason_code' => null,
+            'accounting_category' => 'general_adjustment',
+            'affects_pnl' => true,
+        ]);
+
+        // 1. Signed DESC sort must place +50000, +10000, +5000, -30000 (NOT treating Subtraction as +30000!)
+        $sortedRes = $this->getJson('/api/adjustments?sort_by=total_value&sort_order=desc&no_items=1');
+        $sortedRes->assertStatus(200);
+        $this->assertSame(
+            ['ADJ-REC-01', 'ADJ-REC-02', 'ADJ-REC-04', 'ADJ-REC-03'],
+            collect($sortedRes->json('data'))->pluck('reference_no')->all()
+        );
+        $this->assertEquals(
+            [50000.0, 10000.0, 5000.0, -30000.0],
+            collect($sortedRes->json('data'))->pluck('total_value')->map(fn ($v) => (float)$v)->all()
+        );
+
+        // 2. Reason Code filter: Normal / Other matches NULL reason_code cleanly
+        $normalRes = $this->getJson('/api/adjustments?reason_code=' . urlencode('Normal / Other') . '&no_items=1');
+        $normalRes->assertStatus(200);
+        $this->assertSame(['ADJ-REC-04'], collect($normalRes->json('data'))->pluck('reference_no')->all());
+
+        // 3. Combined filter: warehouse + reason_code + type
+        $comboRes = $this->getJson('/api/adjustments?warehouse=' . urlencode('Branch B Outlet') . '&type=subtraction&reason_code=Damaged&no_items=1');
+        $comboRes->assertStatus(200);
+        $this->assertSame(['ADJ-REC-03'], collect($comboRes->json('data'))->pluck('reference_no')->all());
+
+        // 4. Audit-grade Excel CSV Export verification
+        $exportRes = $this->get('/api/adjustments/export?sort_by=total_value&sort_order=desc');
+        $exportRes->assertStatus(200);
+        $csv = $exportRes->streamedContent();
+
+        // Must NOT contain corrupted apostrophe-dash "'-" for null reason_code
+        $this->assertStringNotContainsString("'-", $csv);
+        $this->assertStringContainsString('Normal / Other', $csv);
+
+        // Signed order preserved in export
+        $pos1 = strpos($csv, 'ADJ-REC-01');
+        $pos2 = strpos($csv, 'ADJ-REC-02');
+        $pos4 = strpos($csv, 'ADJ-REC-04');
+        $pos3 = strpos($csv, 'ADJ-REC-03');
+        $this->assertTrue($pos1 !== false && $pos2 !== false && $pos4 !== false && $pos3 !== false);
+        $this->assertTrue($pos1 < $pos2 && $pos2 < $pos4 && $pos4 < $pos3);
+
+        // Senior Accounting Footer Reconciliation:
+        // Additions = +65000, Subtractions = -30000, Net = +35000
+        // P&L Impact = 10000 + 5000 - 30000 = -15000, Non-P&L Equity = +50000 (-15000 + 50000 = +35000)
+        $this->assertStringContainsString('"4 Adjustments"', $csv);
+        $this->assertStringContainsString('35000', $csv);
+        $this->assertStringContainsString('"Total Additions (+)",,,,,,,,,65000', $csv);
+        $this->assertStringContainsString('"Total Subtractions (-)",,,,,,,,,-30000', $csv);
+        $this->assertStringContainsString('"P&L Impact (Affects P&L = Yes)",,,,,,,,,-15000', $csv);
+        $this->assertStringContainsString('"Non-P&L / Equity (Opening Stock & Capital)",,,,,,,,,50000', $csv);
+    }
 }

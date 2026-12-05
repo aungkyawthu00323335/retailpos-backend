@@ -72,10 +72,11 @@ class PurchaseReturnController extends Controller
             });
         }
 
-        $warehouseName = $request->input('warehouse') ?? $request->input('warehouse_name');
-        if (!empty($warehouseName) && $warehouseName !== 'All') {
-            $query->where(function ($q) use ($warehouseName) {
-                $q->where('warehouse_name', $warehouseName);
+        $warehouseName = trim((string)($request->input('warehouse') ?? $request->input('warehouse_name') ?? ''));
+        if ($warehouseName !== '' && strcasecmp($warehouseName, 'All') !== 0) {
+            $warehouseLower = mb_strtolower($warehouseName, 'UTF-8');
+            $query->where(function ($q) use ($warehouseName, $warehouseLower) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(warehouse_name, ''))) = ?", [$warehouseLower]);
                 if (is_numeric($warehouseName)) {
                     $q->orWhere('warehouse_id', (int)$warehouseName)
                       ->orWhere('outlet_id', (int)$warehouseName);
@@ -87,10 +88,11 @@ class PurchaseReturnController extends Controller
         if ($request->filled('supplier_id')) {
             $query->where('supplier_id', (int)$request->input('supplier_id'));
         }
-        $supplier = $request->input('supplier') ?? $request->input('supplier_name');
-        if (!empty($supplier) && $supplier !== 'All') {
-            $query->where(function ($q) use ($supplier) {
-                $q->where('supplier_name', $supplier);
+        $supplier = trim((string)($request->input('supplier') ?? $request->input('supplier_name') ?? ''));
+        if ($supplier !== '' && strcasecmp($supplier, 'All') !== 0) {
+            $supplierLower = mb_strtolower($supplier, 'UTF-8');
+            $query->where(function ($q) use ($supplier, $supplierLower) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(supplier_name, ''))) = ?", [$supplierLower]);
                 if (is_numeric($supplier)) {
                     $q->orWhere('supplier_id', (int)$supplier);
                 }
@@ -98,30 +100,34 @@ class PurchaseReturnController extends Controller
         }
 
         // 3. Return Status filtering (Completed / Received both mean stock/ledger returned, vs Pending)
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $statusFilter = $request->input('status');
-            if (in_array($statusFilter, ['Completed', 'Received'], true)) {
-                $query->whereIn('status', ['Completed', 'Received']);
+        $statusFilter = trim((string)($request->input('status') ?? ''));
+        if ($statusFilter !== '' && strcasecmp($statusFilter, 'All') !== 0) {
+            $statusLower = mb_strtolower($statusFilter, 'UTF-8');
+            if (in_array($statusLower, ['completed', 'received'], true)) {
+                $query->whereIn(DB::raw("LOWER(TRIM(COALESCE(status, '')))"), ['completed', 'received']);
             } else {
-                $query->where('status', $statusFilter);
+                $query->whereRaw("LOWER(TRIM(COALESCE(status, ''))) = ?", [$statusLower]);
             }
         }
 
         // 4. Payment Status filtering (Paid, Partial, Unpaid)
-        $paymentStatus = $request->input('payment_status') ?? $request->input('payment');
-        if (!empty($paymentStatus) && $paymentStatus !== 'All') {
-            $query->where('payment_status', $paymentStatus);
+        $paymentStatus = trim((string)($request->input('payment_status') ?? $request->input('payment') ?? ''));
+        if ($paymentStatus !== '' && strcasecmp($paymentStatus, 'All') !== 0) {
+            $payLower = mb_strtolower($paymentStatus, 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) = ?", [$payLower]);
         }
 
         // 5. Payment Type / Refund Tender filtering (Cash, Bank Transfer, Credit Note, Cheque, Split Payment)
-        $paymentType = $request->input('payment_type') ?? $request->input('payment_method');
-        if (!empty($paymentType) && $paymentType !== 'All') {
-            $accounting->applyPaymentTypeFilter($query, (string)$paymentType, 'payment_type', null, 'payments_payload');
+        $paymentType = trim((string)($request->input('payment_type') ?? $request->input('payment_method') ?? ''));
+        if ($paymentType !== '' && strcasecmp($paymentType, 'All') !== 0) {
+            $accounting->applyPaymentTypeFilter($query, $paymentType, 'payment_type', null, 'payments_payload');
         }
 
         // 6. Return Reason filtering
-        if ($request->filled('return_reason') && $request->input('return_reason') !== 'All') {
-            $query->where('return_reason', $request->input('return_reason'));
+        $reasonFilter = trim((string)($request->input('return_reason') ?? ''));
+        if ($reasonFilter !== '' && strcasecmp($reasonFilter, 'All') !== 0) {
+            $reasonLower = mb_strtolower($reasonFilter, 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(return_reason, ''))) = ?", [$reasonLower]);
         }
 
         // 6b. Linked Purchase Order Reference filtering (used for fast cumulative return checks)
@@ -158,55 +164,136 @@ class PurchaseReturnController extends Controller
             }
         }
 
-        // 8. Staff / Created By filtering
-        $user = $request->input('created_by') ?? $request->input('user') ?? $request->input('user_name');
-        if (!empty($user) && $user !== 'All') {
-            $query->where(function ($q) use ($user) {
-                $q->where('created_by', 'like', "%{$user}%")
-                  ->orWhere('user_name', 'like', "%{$user}%");
+        // 8. Staff / Created By filtering (exact name or "Name (Role)" prefix — prevents false substring bleed)
+        $user = trim((string)($request->input('created_by') ?? $request->input('user') ?? $request->input('user_name') ?? ''));
+        if ($user !== '' && strcasecmp($user, 'All') !== 0) {
+            $userLower = mb_strtolower($user, 'UTF-8');
+            $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+            $userPrefixLike = $escapeLike($userLower) . ' (%';
+            $query->where(function ($q) use ($userLower, $userPrefixLike) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(created_by, ''))) = ?", [$userLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(user_name, ''))) = ?", [$userLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(created_by, ''))) LIKE ? ESCAPE '!'", [$userPrefixLike]);
             });
         }
 
-        // 9. Global Search
+        // 9. Global Search (tokenized multi-word, wildcard-safe, display-prefix & amount aware)
         if ($request->filled('search')) {
             $search = trim((string)$request->input('search'));
-            $altHyphen = str_replace('_', '-', $search);
-            $altUnderscore = str_replace('-', '_', $search);
-            if (preg_match('/^(PR|PRN)[-_]/i', $search)) {
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    $q->where('reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altHyphen}%");
+            $search = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $search) ?? $search;
+            $search = trim(str_replace("\u{00A0}", ' ', $search));
+            $searchNoHash = ltrim($search, "# \t");
+
+            if ($searchNoHash !== '') {
+                $tokens = array_slice(
+                    array_values(array_filter(preg_split('/\s+/u', mb_strtolower($searchNoHash, 'UTF-8')) ?: [])),
+                    0,
+                    6
+                );
+                $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+                $canViewCostForSearch = $accounting->canViewCost($request);
+
+                foreach ($tokens as $tok) {
+                    $cleanTok = ltrim($tok, '#');
+                    if ($cleanTok === '') {
+                        continue;
                     }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altUnderscore}%");
+                    $tokHyphen = str_replace('_', '-', $cleanTok);
+                    $tokUnderscore = str_replace('-', '_', $cleanTok);
+                    $like = '%' . $escapeLike($cleanTok) . '%';
+                    $likeHyphen = '%' . $escapeLike($tokHyphen) . '%';
+                    $likeUnderscore = '%' . $escapeLike($tokUnderscore) . '%';
+
+                    // Extract numeric suffix ONLY when token itself is a return/PO reference code
+                    // (e.g. PR-25000, PR_0025000, PO-10785, PU_0010785) — never strip digits from "Supplier 1".
+                    $refNumericLike = null;
+                    $refNumericTrimmedLike = null;
+                    $refExactId = null;
+                    if (preg_match('/^(?:pr|prn|ret|po|pu|pur|inv)[-_]?(\d+)$/i', $cleanTok, $refMatch)) {
+                        $rawDigits = $refMatch[1];
+                        $trimmedDigits = ltrim($rawDigits, '0');
+                        if (strlen($rawDigits) >= 2) {
+                            $refNumericLike = '%' . $escapeLike($rawDigits) . '%';
+                            if (strlen($trimmedDigits) >= 2 && $trimmedDigits !== $rawDigits) {
+                                $refNumericTrimmedLike = '%' . $escapeLike($trimmedDigits) . '%';
+                            }
+                        }
+                        if ($trimmedDigits !== '' && ctype_digit($trimmedDigits)) {
+                            $refExactId = (int)$trimmedDigits;
+                        }
                     }
-                });
-            } else {
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    if (preg_match('/^#?(\d+)$/', $search, $m)) {
-                        $q->where('id', (int)$m[1])
-                          ->orWhere('reference_no', 'like', "%{$search}%");
-                    } else {
-                        $q->where('reference_no', 'like', "%{$search}%");
+
+                    // Comma-tolerant amount match (e.g. "23,700" or "23700.00") only when user can view costs
+                    $amountSearch = null;
+                    $amountPrefixLike = null;
+                    if ($canViewCostForSearch) {
+                        $amountCandidate = str_replace(',', '', $cleanTok);
+                        if (preg_match('/^\d+(?:\.\d{1,2})?$/', $amountCandidate)) {
+                            $amountSearch = (float)$amountCandidate;
+                            if (strlen(explode('.', $amountCandidate)[0]) >= 3) {
+                                $amountPrefixLike = $escapeLike($amountCandidate) . '%';
+                            }
+                        }
                     }
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('reference_no', 'like', "%{$altHyphen}%");
-                    }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('reference_no', 'like', "%{$altUnderscore}%");
-                    }
-                    $q->orWhere('purchase_reference_no', 'like', "%{$search}%")
-                      ->orWhere('supplier_name', 'like', "%{$search}%")
-                      ->orWhere('warehouse_name', 'like', "%{$search}%")
-                      ->orWhere('user_name', 'like', "%{$search}%")
-                      ->orWhere('created_by', 'like', "%{$search}%")
-                      ->orWhere('return_reason', 'like', "%{$search}%")
-                      ->orWhere('payment_type', 'like', "%{$search}%")
-                      ->orWhere('payment_status', 'like', "%{$search}%")
-                      ->orWhere('notes', 'like', "%{$search}%")
-                      ->orWhere('items_payload', 'like', "%{$search}%");
-                });
+
+                    $query->where(function ($q) use (
+                        $cleanTok,
+                        $like,
+                        $likeHyphen,
+                        $likeUnderscore,
+                        $tokHyphen,
+                        $tokUnderscore,
+                        $refNumericLike,
+                        $refNumericTrimmedLike,
+                        $refExactId,
+                        $amountSearch,
+                        $amountPrefixLike
+                    ) {
+                        $q->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(purchase_reference_no, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(supplier_name, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(warehouse_name, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(date, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(status, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(payment_status, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(payment_type, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(return_reason, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(created_by, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(user_name, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(user_role, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(items_payload, '')) LIKE ? ESCAPE '!'", [$like]);
+
+                        if ($tokHyphen !== $cleanTok) {
+                            $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$likeHyphen])
+                              ->orWhereRaw("LOWER(COALESCE(purchase_reference_no, '')) LIKE ? ESCAPE '!'", [$likeHyphen]);
+                        }
+                        if ($tokUnderscore !== $cleanTok) {
+                            $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$likeUnderscore])
+                              ->orWhereRaw("LOWER(COALESCE(purchase_reference_no, '')) LIKE ? ESCAPE '!'", [$likeUnderscore]);
+                        }
+                        if ($refNumericLike !== null) {
+                            $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericLike])
+                              ->orWhereRaw("LOWER(COALESCE(purchase_reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericLike]);
+                        }
+                        if ($refNumericTrimmedLike !== null) {
+                            $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericTrimmedLike])
+                              ->orWhereRaw("LOWER(COALESCE(purchase_reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericTrimmedLike]);
+                        }
+                        if ($refExactId !== null && $refExactId > 0) {
+                            $q->orWhere('id', $refExactId);
+                        }
+                        if (ctype_digit($cleanTok)) {
+                            $q->orWhere('id', (int)$cleanTok);
+                        }
+                        if ($amountSearch !== null) {
+                            $q->orWhereBetween('grand_total', [$amountSearch - 0.005, $amountSearch + 0.005]);
+                            if ($amountPrefixLike !== null) {
+                                $q->orWhereRaw("CAST(grand_total AS CHAR) LIKE ? ESCAPE '!'", [$amountPrefixLike]);
+                            }
+                        }
+                    });
+                }
             }
         }
 
@@ -488,11 +575,15 @@ class PurchaseReturnController extends Controller
         if (isset($sortColumnMap[$sortColumn])) {
             $sortColumn = $sortColumnMap[$sortColumn];
         }
+        $accounting = $this->accounting();
+        $canViewCost = $accounting->canViewCost($request);
         $allowedSorts = [
             'id', 'date', 'reference_no', 'purchase_reference_no', 'supplier_name',
-            'warehouse_name', 'status', 'grand_total', 'paid_amount', 'due_amount',
-            'payment_status', 'payment_type', 'created_by', 'user_name'
+            'warehouse_name', 'status', 'payment_status', 'payment_type', 'created_by', 'user_name',
         ];
+        if ($canViewCost) {
+            $allowedSorts = array_merge($allowedSorts, ['grand_total', 'paid_amount', 'due_amount']);
+        }
         if (!in_array($sortColumn, $allowedSorts, true)) {
             $sortColumn = 'id';
         }
@@ -507,23 +598,21 @@ class PurchaseReturnController extends Controller
         ];
 
         // Metadata labels
-        $warehouseFilter = $request->input('warehouse') ?: ($request->input('warehouse_name') ?: 'All');
-        $statusFilter = $request->input('status') ?: 'All';
-        $paymentFilter = $request->input('payment_status') ?: ($request->input('payment') ?: 'All');
-        $paymentTypeFilter = $request->input('payment_type') ?: ($request->input('payment_method') ?: 'All');
-        $creatorFilter = $request->input('created_by') ?: ($request->input('user') ?: ($request->input('user_name') ?: 'All'));
-        $supplierFilter = $request->input('supplier') ?: ($request->input('supplier_name') ?: 'All');
+        $warehouseFilter = trim((string)($request->input('warehouse') ?: ($request->input('warehouse_name') ?: 'All')));
+        $statusFilter = trim((string)($request->input('status') ?: 'All'));
+        $paymentFilter = trim((string)($request->input('payment_status') ?: ($request->input('payment') ?: 'All')));
+        $paymentTypeFilter = trim((string)($request->input('payment_type') ?: ($request->input('payment_method') ?: 'All')));
+        $creatorFilter = trim((string)($request->input('created_by') ?: ($request->input('user') ?: ($request->input('user_name') ?: 'All'))));
+        $supplierFilter = trim((string)($request->input('supplier') ?: ($request->input('supplier_name') ?: 'All')));
         $fromDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
         $toDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
-        $searchQuery = $request->input('search');
+        $searchQuery = trim((string)($request->input('search') ?? ''));
 
         $query->orderBy($sortColumn, $sortDirection);
         if ($sortColumn !== 'id') {
             $query->orderBy('id', $sortDirection);
         }
 
-        $accounting = $this->accounting();
-        $canViewCost = $accounting->canViewCost($request);
         $currencyCode = $accounting->resolveDefaultCurrencyCode();
 
         $callback = function () use (
@@ -657,10 +746,10 @@ class PurchaseReturnController extends Controller
                     $sn++,
                     $sanitize($ret->reference_no),
                     $sanitize($ret->purchase_reference_no),
-                    $ret->date,
+                    $sanitize($ret->date),
                     $sanitize($ret->supplier_name),
                     $sanitize($ret->warehouse_name),
-                    $ret->status,
+                    $sanitize($ret->status),
                     (string)$itemLines,
                     fmod($returnQty, 1) == 0 ? (string)(int)$returnQty : number_format($returnQty, 2, '.', ''),
                     $canViewCost ? number_format($subtotal, 2, '.', '') : 'Protected',
@@ -671,8 +760,8 @@ class PurchaseReturnController extends Controller
                     $canViewCost ? number_format($grandTotal, 2, '.', '') : 'Protected',
                     $canViewCost ? number_format((float)$ret->paid_amount, 2, '.', '') : 'Protected',
                     $canViewCost ? number_format((float)$ret->due_amount, 2, '.', '') : 'Protected',
-                    $ret->payment_status ?: 'Unpaid',
-                    $ret->payment_type ?: 'Cash',
+                    $sanitize($ret->payment_status ?: 'Unpaid'),
+                    $sanitize($ret->payment_type ?: 'Cash'),
                     $sanitize($ret->return_reason ?: '—'),
                     $sanitize($creator),
                     $sanitize($ret->notes ?: ''),
@@ -740,6 +829,34 @@ class PurchaseReturnController extends Controller
     }
 
     /**
+     * Resolve a linked Purchase Order by primary ID or reference number (supporting hyphen/underscore variants).
+     */
+    private function resolveLinkedPurchase(?int $purchaseId, ?string $purchaseRef, bool $forUpdate = false): ?Purchase
+    {
+        $query = Purchase::query();
+        if ($purchaseId !== null && $purchaseId > 0) {
+            $query->where('id', $purchaseId);
+        } elseif ($purchaseRef !== null && trim($purchaseRef) !== '') {
+            $clean = trim($purchaseRef);
+            $altHyphen = str_replace('_', '-', $clean);
+            $altUnderscore = str_replace('-', '_', $clean);
+            $query->where(function ($q) use ($clean, $altHyphen, $altUnderscore) {
+                $q->where('reference_no', $clean)
+                  ->orWhere('reference_no', $altHyphen)
+                  ->orWhere('reference_no', $altUnderscore);
+            });
+        } else {
+            return null;
+        }
+
+        if ($forUpdate) {
+            $query->lockForUpdate();
+        }
+
+        return $query->first();
+    }
+
+    /**
      * Validate linked PO integrity and cumulative over-return quantities inside active DB lock.
      */
     private function validateOverReturn(
@@ -747,28 +864,24 @@ class PurchaseReturnController extends Controller
         array $items,
         ?int $ignoreReturnId = null,
         ?int $supplierId = null,
-        ?int $warehouseId = null
+        ?int $warehouseId = null,
+        bool $requirePo = false
     ): ?string {
         if (empty($purchaseRef) || trim($purchaseRef) === '') {
-            return null;
+            return $requirePo
+                ? 'Original Purchase Order is required. Every Purchase Return must link to an existing Received/Completed Purchase Order.'
+                : null;
         }
 
         $clean = trim($purchaseRef);
         $altHyphen = str_replace('_', '-', $clean);
         $altUnderscore = str_replace('-', '_', $clean);
 
-        $linkedPurchase = Purchase::where(function ($q) use ($clean, $altHyphen, $altUnderscore) {
-                $q->where('reference_no', $clean)
-                  ->orWhere('reference_no', $altHyphen)
-                  ->orWhere('reference_no', $altUnderscore);
-            })
-            ->with('items')
-            ->lockForUpdate()
-            ->first();
-
+        $linkedPurchase = $this->resolveLinkedPurchase(null, $clean, true);
         if (!$linkedPurchase) {
             return "Linked Purchase Order '{$clean}' was not found.";
         }
+        $linkedPurchase->load('items');
 
         if (!in_array($linkedPurchase->status, ['Received', 'Completed'], true)) {
             return "Cannot return items for Purchase #{$linkedPurchase->reference_no} while status is '{$linkedPurchase->status}'. Goods must be Received first.";
@@ -780,6 +893,10 @@ class PurchaseReturnController extends Controller
 
         if ($warehouseId !== null && $warehouseId > 0 && !empty($linkedPurchase->warehouse_id) && (int)$linkedPurchase->warehouse_id !== $warehouseId) {
             return "Selected warehouse does not match the receiving warehouse of Purchase #{$linkedPurchase->reference_no}.";
+        }
+
+        if (empty($items)) {
+            return null;
         }
 
         if (!$linkedPurchase->items || $linkedPurchase->items->isEmpty()) {
@@ -1112,8 +1229,16 @@ class PurchaseReturnController extends Controller
                 $it['conversion_rate'] = $callerRate > 0.0001 ? $callerRate : 1.0;
             }
 
-            $qty = max(0.0, (float)($it['quantity'] ?? 0.0));
-            $it['base_quantity'] = round($qty * (float)$it['conversion_rate'], 4);
+            $rawQty = (float)($it['quantity'] ?? 0.0);
+            if ($rawQty <= 0.0001) {
+                $label = $it['product_name'] ?? ($product ? $product->name : 'Item');
+                return [
+                    'items' => [],
+                    'error' => "Return quantity must be greater than zero for '{$label}'.",
+                ];
+            }
+            $it['quantity'] = round($rawQty, 4);
+            $it['base_quantity'] = round($it['quantity'] * (float)$it['conversion_rate'], 4);
             $normalized[] = $it;
         }
 
@@ -1798,7 +1923,8 @@ class PurchaseReturnController extends Controller
 
         $validated = $request->validate([
             'reference_no'          => 'nullable|string|max:100',
-            'purchase_reference_no' => 'nullable|string|max:100',
+            'purchase_id'           => 'nullable|integer',
+            'purchase_reference_no' => 'required_without:purchase_id|nullable|string|max:100',
             'supplier_id'           => 'nullable|integer',
             'supplier_name'         => 'required|string|max:255',
             'warehouse_id'          => 'nullable|integer',
@@ -1869,6 +1995,33 @@ class PurchaseReturnController extends Controller
             $warehouseId ? (int)$warehouseId : null,
             $validated['warehouse_name']
         );
+
+        // Strict PO Mandatory enforcement: every new Purchase Return must link to an existing Purchase Order
+        $rawPurchaseId = !empty($validated['purchase_id']) ? (int)$validated['purchase_id'] : null;
+        $rawPurchaseRef = trim((string)($validated['purchase_reference_no'] ?? ''));
+        if ($rawPurchaseId === null && $rawPurchaseRef === '') {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Original Purchase Order is required. Every Purchase Return must link to an existing Received/Completed Purchase Order.',
+                'errors'  => ['purchase_reference_no' => ['Original Purchase Order reference is required.']],
+            ], 422);
+        }
+        $preLinkedPo = $this->resolveLinkedPurchase($rawPurchaseId, $rawPurchaseRef !== '' ? $rawPurchaseRef : null, false);
+        if (!$preLinkedPo) {
+            $missingLabel = $rawPurchaseRef !== '' ? "'{$rawPurchaseRef}'" : "#{$rawPurchaseId}";
+            return response()->json([
+                'status'  => 'error',
+                'message' => "Linked Purchase Order {$missingLabel} was not found.",
+                'errors'  => ['purchase_reference_no' => ["Linked Purchase Order {$missingLabel} was not found."]],
+            ], 422);
+        }
+        $accounting->assertOutletAccess(
+            $request,
+            $preLinkedPo->warehouse_id ? (int)$preLinkedPo->warehouse_id : null,
+            (string)($preLinkedPo->warehouse_name ?? '')
+        );
+        $canonicalPurchaseRef = (string)$preLinkedPo->reference_no;
+        $validated['purchase_reference_no'] = $canonicalPurchaseRef;
 
         $canViewCost = $accounting->canViewCost($request);
         $canPay = $accounting->canRecordPayment($request, 'purchase_returns.pay');
@@ -2033,19 +2186,18 @@ class PurchaseReturnController extends Controller
                 }
             }
 
-            // 1. Atomic cumulative Over-Return & PO Status/Supplier/Warehouse/SKU validation inside transaction lock
-            if (!empty($items) && is_array($items)) {
-                $overReturnError = $this->validateOverReturn(
-                    $purchaseRef,
-                    $items,
-                    null,
-                    $resolvedSupplierId,
-                    $warehouseId ? (int)$warehouseId : null
-                );
-                if ($overReturnError) {
-                    DB::rollBack();
-                    return response()->json(['status' => 'error', 'message' => $overReturnError], 422);
-                }
+            // 1. Atomic cumulative Over-Return & Strict PO Status/Supplier/Warehouse/SKU validation inside transaction lock
+            $overReturnError = $this->validateOverReturn(
+                $purchaseRef,
+                is_array($items) ? $items : [],
+                null,
+                $resolvedSupplierId,
+                $warehouseId ? (int)$warehouseId : null,
+                true
+            );
+            if ($overReturnError) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => $overReturnError], 422);
             }
 
             // 2. Atomic locked warehouse stock check if status is Completed
@@ -2152,6 +2304,7 @@ class PurchaseReturnController extends Controller
 
         $validated = $request->validate([
             'reference_no'          => 'nullable|string|max:100',
+            'purchase_id'           => 'nullable|integer',
             'purchase_reference_no' => 'nullable|string|max:100',
             'supplier_id'           => 'nullable|integer',
             'supplier_name'         => 'sometimes|required|string|max:255',
@@ -2202,9 +2355,46 @@ class PurchaseReturnController extends Controller
                 $return->warehouse_name
             );
 
-            $newPurchaseRef = array_key_exists('purchase_reference_no', $validated)
-                ? $validated['purchase_reference_no']
-                : $return->purchase_reference_no;
+            $hadLinkedPo = trim((string)($return->purchase_reference_no ?? '')) !== '';
+            $rawUpdPoId = !empty($validated['purchase_id']) ? (int)$validated['purchase_id'] : null;
+            if (array_key_exists('purchase_reference_no', $validated)) {
+                $trimmedPoRef = trim((string)($validated['purchase_reference_no'] ?? ''));
+                if ($trimmedPoRef !== '') {
+                    $newPurchaseRef = $trimmedPoRef;
+                } elseif ($rawUpdPoId !== null) {
+                    $resolvedPo = $this->resolveLinkedPurchase($rawUpdPoId, null, true);
+                    if (!$resolvedPo) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => 'error',
+                            'message' => "Linked Purchase Order #{$rawUpdPoId} was not found.",
+                        ], 422);
+                    }
+                    $newPurchaseRef = (string)$resolvedPo->reference_no;
+                } else {
+                    $newPurchaseRef = null;
+                }
+            } elseif ($rawUpdPoId !== null) {
+                $resolvedPo = $this->resolveLinkedPurchase($rawUpdPoId, null, true);
+                if (!$resolvedPo) {
+                    DB::rollBack();
+                    return response()->json([
+                        'status'  => 'error',
+                        'message' => "Linked Purchase Order #{$rawUpdPoId} was not found.",
+                    ], 422);
+                }
+                $newPurchaseRef = (string)$resolvedPo->reference_no;
+            } else {
+                $newPurchaseRef = $return->purchase_reference_no;
+            }
+            if ($hadLinkedPo && trim((string)($newPurchaseRef ?? '')) === '') {
+                DB::rollBack();
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => 'Every Purchase Return must remain linked to a valid Purchase Order.',
+                    'errors'  => ['purchase_reference_no' => ['Purchase Order reference cannot be cleared.']],
+                ], 422);
+            }
             $newWarehouseId = $validated['warehouse_id'] ?? $validated['outlet_id'] ?? $return->warehouse_id;
             if ((!$newWarehouseId || isset($validated['warehouse_name'])) && empty($validated['warehouse_id']) && empty($validated['outlet_id']) && !empty($validated['warehouse_name'])) {
                 $unitService = app(ProductUnitConversionService::class);
@@ -2291,18 +2481,17 @@ class PurchaseReturnController extends Controller
             }
 
             // Check cumulative over-return & PO constraints (ignoring this return's own prior items) inside lock
-            if (!empty($newItems) && is_array($newItems)) {
-                $overReturnError = $this->validateOverReturn(
-                    $newPurchaseRef,
-                    $newItems,
-                    (int)$return->id,
-                    $newSupplierId,
-                    $newWarehouseId ? (int)$newWarehouseId : null
-                );
-                if ($overReturnError) {
-                    DB::rollBack();
-                    return response()->json(['status' => 'error', 'message' => $overReturnError], 422);
-                }
+            $overReturnError = $this->validateOverReturn(
+                $newPurchaseRef,
+                is_array($newItems) ? $newItems : [],
+                (int)$return->id,
+                $newSupplierId,
+                $newWarehouseId ? (int)$newWarehouseId : null,
+                $hadLinkedPo
+            );
+            if ($overReturnError) {
+                DB::rollBack();
+                return response()->json(['status' => 'error', 'message' => $overReturnError], 422);
             }
 
             // Calculate updated financial totals (preserve masked header charges & refund payments when caller is cost-blind)

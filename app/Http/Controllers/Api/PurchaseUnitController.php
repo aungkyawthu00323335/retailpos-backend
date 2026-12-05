@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesLinkedUnits;
+use App\Http\Controllers\Concerns\ValidatesUniqueMasterName;
 use App\Http\Controllers\Controller;
 use App\Models\ProductUnit;
 use App\Models\PurchaseUnit;
@@ -11,117 +13,25 @@ use Illuminate\Support\Facades\DB;
 
 class PurchaseUnitController extends Controller
 {
+    use PaginatesLinkedUnits;
+    use ValidatesUniqueMasterName;
+
     private const CACHE_KEY = 'api_purchase_units_list';
     private const CACHE_TTL_SECONDS = 300;
+    private const LISTING_CONFIG = [
+        'table' => 'purchase_units',
+        'alias' => 'pu',
+        'productFk' => 'purchase_unit_id',
+        'linkType' => 'purchase',
+        'itemsTable' => 'purchase_items',
+        'itemsCountField' => 'purchases_count',
+        'legacyItemsCountField' => 'purchase_items_count',
+        'usageSortKey' => 'purchases',
+    ];
 
     public function index(Request $request)
     {
-        $hasSearch = $request->filled('search');
-        $hasStatus = $request->filled('status') && $request->input('status') !== 'All';
-
-        if (! $hasSearch && ! $hasStatus) {
-            $units = $this->formatListingRows(
-                $this->buildListingQuery()->get()
-            );
-
-            return response()->json([
-                'status' => 'success',
-                'data' => $units,
-            ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-        }
-
-        $query = $this->buildListingQuery();
-
-        if ($hasSearch) {
-            $search = trim((string) $request->input('search'));
-            $query->where(function ($q) use ($search) {
-                $q->where('pu.name', 'like', "%{$search}%")
-                    ->orWhere('pu.base_unit_name', 'like', "%{$search}%")
-                    ->orWhere('bu.name', 'like', "%{$search}%")
-                    ->orWhere('pu.description', 'like', "%{$search}%");
-            });
-        }
-
-        if ($hasStatus) {
-            $query->where('pu.status', $request->input('status'));
-        }
-
-        return response()->json([
-            'status' => 'success',
-            'data' => $this->formatListingRows($query->get()),
-        ]);
-    }
-
-    private function buildListingQuery()
-    {
-        $productCountsSub = DB::table('products')
-            ->selectRaw('purchase_unit_id, COUNT(*) as products_count')
-            ->whereNull('deleted_at')
-            ->whereNotNull('purchase_unit_id')
-            ->groupBy('purchase_unit_id');
-
-        $linkCountsSub = DB::table('product_unit_links')
-            ->selectRaw('unit_id, COUNT(DISTINCT product_id) as links_count')
-            ->where('unit_type', 'purchase')
-            ->groupBy('unit_id');
-
-        $purchaseItemCountsSub = DB::table('purchase_items')
-            ->selectRaw('unit_id, COUNT(*) as purchases_count')
-            ->whereNotNull('unit_id')
-            ->groupBy('unit_id');
-
-        return DB::table('purchase_units as pu')
-            ->leftJoin('product_units as bu', 'pu.base_unit_id', '=', 'bu.id')
-            ->leftJoinSub($productCountsSub, 'p_counts', function ($join) {
-                $join->on('pu.id', '=', 'p_counts.purchase_unit_id');
-            })
-            ->leftJoinSub($linkCountsSub, 'pul_counts', function ($join) {
-                $join->on('pu.id', '=', 'pul_counts.unit_id');
-            })
-            ->leftJoinSub($purchaseItemCountsSub, 'pi_counts', function ($join) {
-                $join->on('pu.id', '=', 'pi_counts.unit_id');
-            })
-            ->select([
-                'pu.id',
-                'pu.name',
-                'pu.base_unit_id',
-                'pu.base_unit_name',
-                'bu.name as base_unit_rel_name',
-                'pu.description',
-                'pu.status',
-                'pu.created_at',
-                'pu.updated_at',
-                DB::raw('GREATEST(COALESCE(p_counts.products_count, 0), COALESCE(pul_counts.links_count, 0)) as products_count'),
-                DB::raw('COALESCE(pi_counts.purchases_count, 0) as purchases_count'),
-            ])
-            ->orderByDesc('pu.id');
-    }
-
-    private function formatListingRows($rows): array
-    {
-        return collect($rows)->map(static function ($row) {
-            $baseUnitId = $row->base_unit_id !== null ? (int) $row->base_unit_id : null;
-            $baseUnitName = $row->base_unit_name ?? $row->base_unit_rel_name;
-            $purchasesCount = (int) ($row->purchases_count ?? 0);
-
-            return [
-                'id' => (int) $row->id,
-                'name' => $row->name,
-                'base_unit_id' => $baseUnitId,
-                'base_unit_name' => $baseUnitName,
-                'base_unit' => $baseUnitId !== null ? [
-                    'id' => $baseUnitId,
-                    'name' => $row->base_unit_rel_name ?? $baseUnitName,
-                ] : null,
-                'description' => $row->description,
-                'status' => $row->status,
-                'products_count' => (int) ($row->products_count ?? 0),
-                'purchases_count' => $purchasesCount,
-                'purchase_items_count' => $purchasesCount,
-                'created_at' => $row->created_at,
-                'updated_at' => $row->updated_at,
-            ];
-        })->all();
+        return $this->executeLinkedUnitIndex($request, self::LISTING_CONFIG);
     }
 
     private function clearListCache(): void
@@ -132,6 +42,12 @@ class PurchaseUnitController extends Controller
 
     public function store(Request $request)
     {
+        if ($request->has('name')) {
+            $request->merge([
+                'name' => $this->normalizeMasterName((string) $request->input('name')),
+            ]);
+        }
+
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'base_unit_id' => 'required|integer|exists:product_units,id',
@@ -139,6 +55,10 @@ class PurchaseUnitController extends Controller
             'description' => 'nullable|string',
             'status' => 'nullable|string|in:Active,Inactive',
         ]);
+
+        if ($dup = $this->ensureUniqueMasterName('purchase_units', $validated['name'], 'Purchase unit')) {
+            return $dup;
+        }
 
         if (empty($validated['base_unit_name']) && !empty($validated['base_unit_id'])) {
             $baseUnit = ProductUnit::find($validated['base_unit_id']);
@@ -156,6 +76,8 @@ class PurchaseUnitController extends Controller
         ]);
 
         $unit->load('baseUnit');
+        $unit->setAttribute('products_count', 0);
+        $unit->setAttribute('purchases_count', 0);
 
         $this->clearListCache();
 
@@ -194,6 +116,12 @@ class PurchaseUnitController extends Controller
             ], 404);
         }
 
+        if ($request->has('name')) {
+            $request->merge([
+                'name' => $this->normalizeMasterName((string) $request->input('name')),
+            ]);
+        }
+
         $validated = $request->validate([
             'name' => 'sometimes|required|string|max:255',
             'base_unit_id' => 'sometimes|required|integer|exists:product_units,id',
@@ -201,6 +129,12 @@ class PurchaseUnitController extends Controller
             'description' => 'nullable|string',
             'status' => 'nullable|string|in:Active,Inactive',
         ]);
+
+        if (array_key_exists('name', $validated)) {
+            if ($dup = $this->ensureUniqueMasterName('purchase_units', $validated['name'], 'Purchase unit', (int) $unit->id)) {
+                return $dup;
+            }
+        }
 
         if (array_key_exists('base_unit_id', $validated)) {
             if (!empty($validated['base_unit_id']) && empty($validated['base_unit_name'])) {
@@ -211,8 +145,35 @@ class PurchaseUnitController extends Controller
             }
         }
 
-        $unit->update($validated);
+        $oldName = $unit->name;
+        DB::transaction(function () use ($unit, $validated, $oldName): void {
+            $unit->update($validated);
+            if (array_key_exists('name', $validated) && $oldName !== $unit->name) {
+                DB::table('products')
+                    ->where('purchase_unit_id', $unit->id)
+                    ->update(['purchase_unit' => $unit->name]);
+                DB::table('product_unit_links')
+                    ->where('unit_type', 'purchase')
+                    ->where('unit_id', $unit->id)
+                    ->update(['unit_name' => $unit->name]);
+            }
+        });
         $unit->load('baseUnit');
+        $liveLinkCount = DB::table('product_unit_links as pul')
+            ->join('products as p', 'pul.product_id', '=', 'p.id')
+            ->where('pul.unit_type', 'purchase')
+            ->where('pul.unit_id', $unit->id)
+            ->where('pul.is_active', true)
+            ->whereNull('p.deleted_at')
+            ->distinct('pul.product_id')
+            ->count('pul.product_id');
+        $livePurchasesCount = DB::table('purchase_items as li')
+            ->join('purchases as p', 'li.purchase_id', '=', 'p.id')
+            ->where('li.unit_id', $unit->id)
+            ->whereNotIn('p.status', ['Cancelled', 'Void', 'Voided'])
+            ->count();
+        $unit->setAttribute('products_count', max($unit->products()->count(), (int) $liveLinkCount));
+        $unit->setAttribute('purchases_count', (int) $livePurchasesCount);
 
         $this->clearListCache();
 
@@ -260,9 +221,21 @@ class PurchaseUnitController extends Controller
         }
 
         // Senior Accountant & Business Analyst Safeguard:
-        // Check active dependencies before allowing deletion.
-        $productsCount = max($unit->products()->count(), $unit->productUnitLinks()->count());
-        $purchasesCount = $unit->purchaseItems()->count();
+        // Check active non-deleted product dependencies and non-cancelled purchase ledger items.
+        $liveLinkCount = DB::table('product_unit_links as pul')
+            ->join('products as p', 'pul.product_id', '=', 'p.id')
+            ->where('pul.unit_type', 'purchase')
+            ->where('pul.unit_id', $unit->id)
+            ->where('pul.is_active', true)
+            ->whereNull('p.deleted_at')
+            ->distinct('pul.product_id')
+            ->count('pul.product_id');
+        $productsCount = max($unit->products()->count(), (int) $liveLinkCount);
+        $purchasesCount = (int) DB::table('purchase_items as li')
+            ->join('purchases as p', 'li.purchase_id', '=', 'p.id')
+            ->where('li.unit_id', $unit->id)
+            ->whereNotIn('p.status', ['Cancelled', 'Void', 'Voided'])
+            ->count();
 
         if ($productsCount > 0 || $purchasesCount > 0) {
             return response()->json([

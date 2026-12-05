@@ -44,7 +44,7 @@ class CustomerStatementAccountingTest extends TestCase
 
     public function test_customer_statement_reconciles_double_entry_ar_credit_balance_and_pending_returns(): void
     {
-        [, $token] = $this->createAuthorizedAdmin();
+        [$admin, $token] = $this->createAuthorizedAdmin();
 
         $outletA = Outlet::create([
             'name' => 'Yangon Main',
@@ -56,6 +56,7 @@ class CustomerStatementAccountingTest extends TestCase
             'code' => 'MDY',
             'status' => 'Active',
         ]);
+        $admin->outlets()->sync([$outletA->id, $outletB->id]);
 
         $customer = Customer::create([
             'customer_id' => 'CUST-9001',

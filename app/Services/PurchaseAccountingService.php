@@ -1560,11 +1560,15 @@ class PurchaseAccountingService
 
     /**
      * Compute net supplier Accounts Payable matching AP Aging Report semantics:
-     * sums open PO due amounts per supplier and subtracts unallocated Completed/Received
-     * Purchase Return credits (clamped at 0 per supplier).
+     * sums open PO due amounts per supplier (reconciled against active purchase_return_allocations),
+     * includes supplier opening balances when unscoped, and subtracts unallocated Completed/Received
+     * Purchase Return credits (clamped at 0 per supplier per IAS 1.32).
      */
-    public function computeNetSupplierPayable(?string $warehouse = null, ?array $allowedOutlets = null): float
-    {
+    public function computeNetSupplierPayable(
+        ?string $warehouse = null,
+        ?array $allowedOutlets = null,
+        ?int $warehouseId = null
+    ): float {
         if ($allowedOutlets === []) {
             return 0.0;
         }
@@ -1572,37 +1576,125 @@ class PurchaseAccountingService
         $hasWarehouse = $warehouse !== null && $warehouse !== '' && $warehouse !== 'All';
         $hasOutlets = !empty($allowedOutlets);
 
-        $purchaseRows = DB::table('purchases')
-            ->whereIn('status', ['Received', 'Completed'])
+        if ($warehouseId === null && $hasWarehouse) {
+            if (is_numeric($warehouse)) {
+                $warehouseId = (int)$warehouse;
+            } elseif ($this->schemaHasTable('outlets')) {
+                $resolved = DB::table('outlets')->where('name', trim($warehouse))->value('id');
+                $warehouseId = $resolved !== null ? (int)$resolved : null;
+            }
+        }
+        if ($hasOutlets && $warehouseId !== null && !in_array($warehouseId, $allowedOutlets, true)) {
+            return 0.0;
+        }
+
+        $applyWh = static function ($q, string $idCol, string $nameCol) use ($hasWarehouse, $warehouse, $warehouseId): void {
+            if (!$hasWarehouse && $warehouseId === null) {
+                return;
+            }
+            if ($warehouseId !== null) {
+                if (!$hasWarehouse || is_numeric($warehouse)) {
+                    $q->where($idCol, $warehouseId);
+                } else {
+                    $q->where(function ($sub) use ($idCol, $nameCol, $warehouseId, $warehouse) {
+                        $sub->where($idCol, $warehouseId)
+                            ->orWhere(function ($legacy) use ($idCol, $nameCol, $warehouse) {
+                                $legacy->whereNull($idCol)->where($nameCol, $warehouse);
+                            });
+                    });
+                }
+            } elseif ($hasWarehouse) {
+                $q->where($nameCol, $warehouse);
+            }
+        };
+
+        $hasPraTable = $this->schemaHasTable('purchase_return_allocations');
+        $hasReleasedAt = $hasPraTable && $this->schemaHasColumn('purchase_return_allocations', 'released_at');
+        $hasAnyPra = $hasPraTable && DB::table('purchase_return_allocations')->limit(1)->exists();
+
+        // 1. Open PO Due reconciled against authoritative purchase_return_allocations (matching apAgingReport!)
+        $poBase = DB::table('purchases as p')
+            ->whereIn('p.status', ['Received', 'Completed'])
             ->where(function ($q) {
-                $q->whereNull('payment_type')
-                  ->orWhere('payment_type', '!=', 'Opening Stock');
+                $q->whereNull('p.payment_type')
+                  ->orWhere('p.payment_type', '!=', 'Opening Stock');
             })
-            ->when($hasOutlets, fn($q) => $q->whereIn('warehouse_id', $allowedOutlets))
-            ->when($hasWarehouse, fn($q) => $q->where('warehouse_name', $warehouse))
-            ->where('due_amount', '>', 0)
+            ->when($hasOutlets, fn($q) => $q->whereIn('p.warehouse_id', $allowedOutlets))
+            ->where('p.due_amount', '>', 0.001);
+        $applyWh($poBase, 'p.warehouse_id', 'p.warehouse_name');
+
+        if ($hasAnyPra) {
+            $poAllocSub = DB::table('purchase_return_allocations as pra')
+                ->when($hasReleasedAt, fn($q) => $q->whereNull('pra.released_at'))
+                ->select('pra.purchase_id', DB::raw('COALESCE(SUM(pra.amount), 0) as alloc_sum'))
+                ->groupBy('pra.purchase_id');
+            $poBase->leftJoinSub($poAllocSub, 'poa', 'poa.purchase_id', '=', 'p.id');
+            $effDueExpr = 'CASE WHEN poa.purchase_id IS NOT NULL THEN (CASE WHEN (COALESCE(p.grand_total, 0) - COALESCE(p.paid_amount, 0) - COALESCE(poa.alloc_sum, 0)) > 0 THEN (COALESCE(p.grand_total, 0) - COALESCE(p.paid_amount, 0) - COALESCE(poa.alloc_sum, 0)) ELSE 0 END) ELSE COALESCE(p.due_amount, 0) END';
+        } else {
+            $effDueExpr = 'COALESCE(p.due_amount, 0)';
+        }
+
+        $purchaseRows = $poBase
             ->select([
-                'supplier_id',
-                'supplier_name',
-                DB::raw('COALESCE(SUM(due_amount), 0) as total_due'),
+                'p.supplier_id',
+                'p.supplier_name',
+                DB::raw("COALESCE(SUM({$effDueExpr}), 0) as total_due"),
             ])
-            ->groupBy('supplier_id', 'supplier_name')
+            ->groupBy('p.supplier_id', 'p.supplier_name')
             ->get();
+
+        $supIdByName = [];
+        if ($this->schemaHasTable('suppliers')) {
+            foreach (DB::table('suppliers')->select(['id', 'name'])->get() as $supRow) {
+                $nk = strtolower(trim((string)($supRow->name ?? '')));
+                if ($nk !== '' && !isset($supIdByName[$nk])) {
+                    $supIdByName[$nk] = (int)$supRow->id;
+                }
+            }
+        }
+        $resolveSupKey = static function ($rawSid, ?string $rawName) use ($supIdByName): string {
+            $sId = (int)($rawSid ?: 0);
+            $sName = trim((string)($rawName ?? '')) ?: 'General Supplier';
+            if ($sId <= 0) {
+                $sId = $supIdByName[strtolower($sName)] ?? 0;
+            }
+            return $sId > 0 ? (string)$sId : ('name_' . strtolower($sName));
+        };
 
         $supplierDueByKey = [];
         foreach ($purchaseRows as $p) {
-            $key = ($p->supplier_id ?: 0) > 0
-                ? (string)$p->supplier_id
-                : 'name_' . ($p->supplier_name ?: 'General Supplier');
-            $supplierDueByKey[$key] = ($supplierDueByKey[$key] ?? 0.0) + (float)$p->total_due;
+            $dueVal = (float)$p->total_due;
+            if ($dueVal <= 0.001) {
+                continue;
+            }
+            $key = $resolveSupKey($p->supplier_id, $p->supplier_name);
+            $supplierDueByKey[$key] = ($supplierDueByKey[$key] ?? 0.0) + $dueVal;
         }
 
-        if (!$hasWarehouse && !$hasOutlets) {
-            $openAdjustments = $this->computeSupplierOpeningBalanceAdjustments([], null);
-            foreach ($openAdjustments as $supId => $entry) {
-                if (($entry['opening_adjustment'] ?? 0.0) > 0.005) {
-                    $key = (string)$supId;
-                    $supplierDueByKey[$key] = ($supplierDueByKey[$key] ?? 0.0) + (float)$entry['opening_adjustment'];
+        // 2. Include supplier opening balance adjustments ONLY when unscoped AND at least one supplier
+        //    has a non-zero balance_due or opening_balance (mathematically identical when all are 0, saves ~250ms!)
+        if (!$hasWarehouse && $warehouseId === null && !$hasOutlets && $this->schemaHasTable('suppliers')) {
+            $hasOpeningCol = $this->schemaHasColumn('suppliers', 'opening_balance');
+            $hasNonZeroSupplierBal = DB::table('suppliers')
+                ->where(function ($q) use ($hasOpeningCol) {
+                    $q->where('balance_due', '>', 0.005)
+                      ->orWhere('balance_due', '<', -0.005);
+                    if ($hasOpeningCol) {
+                        $q->orWhere('opening_balance', '>', 0.005)
+                          ->orWhere('opening_balance', '<', -0.005);
+                    }
+                })
+                ->limit(1)
+                ->exists();
+
+            if ($hasNonZeroSupplierBal) {
+                $openAdjustments = $this->computeSupplierOpeningBalanceAdjustments([], null);
+                foreach ($openAdjustments as $supId => $entry) {
+                    $adj = round((float)($entry['opening_adjustment'] ?? 0.0), 2);
+                    if (abs($adj) > 0.005) {
+                        $key = (string)$supId;
+                        $supplierDueByKey[$key] = ($supplierDueByKey[$key] ?? 0.0) + $adj;
+                    }
                 }
             }
         }
@@ -1611,26 +1703,33 @@ class PurchaseAccountingService
             return 0.0;
         }
 
-        $hasReleasedAt = $this->schemaHasColumn('purchase_return_allocations', 'released_at');
-        $allocSub = DB::table('purchase_return_allocations as pra')
-            ->join('purchases as p', 'pra.purchase_id', '=', 'p.id')
-            ->whereIn('p.status', ['Received', 'Completed'])
-            ->when($hasOutlets, fn($q) => $q->whereIn('p.warehouse_id', $allowedOutlets))
-            ->when($hasWarehouse, fn($q) => $q->where('p.warehouse_name', $warehouse))
-            ->when($hasReleasedAt, fn($q) => $q->whereNull('pra.released_at'))
-            ->select('pra.purchase_return_id', DB::raw('COALESCE(SUM(pra.amount), 0) as allocated'))
-            ->groupBy('pra.purchase_return_id');
-
-        $openCreditRows = DB::table('purchase_returns as pr')
-            ->leftJoinSub($allocSub, 'alloc', 'alloc.purchase_return_id', '=', 'pr.id')
+        // 3. Subtract unallocated Completed/Received Purchase Return credits per supplier (clamped at 0)
+        $openCreditQ = DB::table('purchase_returns as pr')
             ->whereIn('pr.status', ['Completed', 'Received'])
             ->when($hasOutlets, fn($q) => $q->whereIn('pr.warehouse_id', $allowedOutlets))
-            ->when($hasWarehouse, fn($q) => $q->where('pr.warehouse_name', $warehouse))
-            ->whereRaw('COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) > 0.001')
+            ->whereRaw('COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) > 0.001');
+        $applyWh($openCreditQ, 'pr.warehouse_id', 'pr.warehouse_name');
+
+        if ($hasAnyPra) {
+            $allocSub = DB::table('purchase_return_allocations as pra')
+                ->join('purchases as p', 'pra.purchase_id', '=', 'p.id')
+                ->whereIn('p.status', ['Received', 'Completed'])
+                ->when($hasOutlets, fn($q) => $q->whereIn('p.warehouse_id', $allowedOutlets))
+                ->when($hasReleasedAt, fn($q) => $q->whereNull('pra.released_at'))
+                ->select('pra.purchase_return_id', DB::raw('COALESCE(SUM(pra.amount), 0) as allocated'))
+                ->groupBy('pra.purchase_return_id');
+            $applyWh($allocSub, 'p.warehouse_id', 'p.warehouse_name');
+            $openCreditQ->leftJoinSub($allocSub, 'alloc', 'alloc.purchase_return_id', '=', 'pr.id');
+            $unallocExpr = 'CASE WHEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) - COALESCE(alloc.allocated, 0)) > 0.001 THEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) - COALESCE(alloc.allocated, 0)) ELSE 0 END';
+        } else {
+            $unallocExpr = 'CASE WHEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0)) > 0.001 THEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0)) ELSE 0 END';
+        }
+
+        $openCreditRows = $openCreditQ
             ->select([
                 'pr.supplier_id',
                 'pr.supplier_name',
-                DB::raw('COALESCE(SUM(CASE WHEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) - COALESCE(alloc.allocated, 0)) > 0.001 THEN (COALESCE(pr.grand_total, 0) - COALESCE(pr.paid_amount, 0) - COALESCE(alloc.allocated, 0)) ELSE 0 END), 0) as unalloc_sum'),
+                DB::raw("COALESCE(SUM({$unallocExpr}), 0) as unalloc_sum"),
             ])
             ->groupBy('pr.supplier_id', 'pr.supplier_name')
             ->get();
@@ -1640,15 +1739,20 @@ class PurchaseAccountingService
             if ($unalloc <= 0.001) {
                 continue;
             }
-            $cKey = ($cr->supplier_id ?: 0) > 0
-                ? (string)$cr->supplier_id
-                : 'name_' . ($cr->supplier_name ?: 'General Supplier');
+            $cKey = $resolveSupKey($cr->supplier_id, $cr->supplier_name);
             if (isset($supplierDueByKey[$cKey])) {
                 $supplierDueByKey[$cKey] = max(0.0, $supplierDueByKey[$cKey] - $unalloc);
             }
         }
 
-        return round(array_sum($supplierDueByKey), 2);
+        $totalPayable = 0.0;
+        foreach ($supplierDueByKey as $dueAmt) {
+            if ($dueAmt > 0.001) {
+                $totalPayable += $dueAmt;
+            }
+        }
+
+        return round($totalPayable, 2);
     }
 
     /**
@@ -2382,19 +2486,23 @@ class PurchaseAccountingService
         ?string $jsonPayloadCol = null
     ): void {
         $pt = trim($paymentType);
-        if ($pt === '' || $pt === 'All') {
+        if ($pt === '' || strcasecmp($pt, 'All') === 0) {
             return;
         }
-        $query->where(function ($q) use ($pt, $typeCol, $relationName, $jsonPayloadCol) {
-            $q->where($typeCol, $pt);
+        $ptLower = mb_strtolower($pt, 'UTF-8');
+        $query->where(function ($q) use ($ptLower, $typeCol, $relationName, $jsonPayloadCol) {
+            $q->whereRaw("LOWER(TRIM(COALESCE({$typeCol}, ''))) = ?", [$ptLower]);
             if ($relationName !== null) {
-                $q->orWhereHas($relationName, function ($rq) use ($pt) {
-                    $rq->where('payment_type', $pt);
+                $q->orWhereHas($relationName, function ($rq) use ($ptLower) {
+                    $rq->whereRaw("LOWER(TRIM(COALESCE(payment_type, ''))) = ?", [$ptLower]);
                 });
             }
             if ($jsonPayloadCol !== null) {
-                $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $pt);
-                $q->orWhere($jsonPayloadCol, 'like', '%"payment_type":"' . $escaped . '"%');
+                $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $ptLower);
+                $q->orWhereRaw(
+                    "LOWER(COALESCE({$jsonPayloadCol}, '')) LIKE ? ESCAPE '!'",
+                    ['%"payment_type":"' . $escaped . '"%']
+                );
             }
         });
     }

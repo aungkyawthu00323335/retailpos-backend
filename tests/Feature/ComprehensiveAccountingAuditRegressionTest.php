@@ -3388,4 +3388,360 @@ class ComprehensiveAccountingAuditRegressionTest extends TestCase
         $this->assertEqualsWithDelta(50.0, (float)$mg['net_revenue'], 0.01);
         $this->assertEqualsWithDelta(50.0, (float)$res->json('summary.total_net_revenue'), 0.01);
     }
+
+    public function test_top_selling_report_supports_multi_token_barcode_variant_sku_and_wildcard_safe_search(): void
+    {
+        $prod = Product::create([
+            'code' => 'PRD-TS-99',
+            'sku' => 'PRD-TS-99',
+            'barcode' => '8850000099999',
+            'name' => 'Aloe Vera 100% Soothing Gel #99',
+            'alternative_name' => 'ရှားစောင်းလက်ပပ် ဂျယ် #99',
+            'brand_name' => 'BotanicX',
+            'category_name' => 'Skincare',
+            'cost_price' => 5000.0,
+            'retail_price' => 9000.0,
+            'stock_quantity' => 40.0,
+            'has_variants' => true,
+        ]);
+        $variant = \App\Models\ProductVariant::create([
+            'product_id' => $prod->id,
+            'name' => 'Large 500ml',
+            'sku' => 'VAR-TS-99-LG',
+            'barcode' => '8859999900001',
+            'cost_price' => 5000.0,
+            'selling_price' => 9000.0,
+            'stock_quantity' => 40.0,
+            'is_active' => true,
+        ]);
+
+        $sale = Sale::create([
+            'reference_no' => 'SL-TS-SEARCH-01',
+            'customer_name' => 'Walk-in',
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-04-02 10:00:00',
+            'status' => 'Completed',
+            'subtotal' => 45000.0,
+            'discount' => 0.0,
+            'grand_total' => 45000.0,
+            'paid_amount' => 45000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+        ]);
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $prod->id,
+            'product_variant_id' => $variant->id,
+            'product_name' => $prod->name,
+            'product_code' => $prod->code,
+            'quantity' => 5.0,
+            'base_quantity' => 5.0,
+            'unit_price' => 9000.0,
+            'subtotal' => 45000.0,
+            'total_cogs' => 25000.0,
+        ]);
+
+        // Return 2 units (net 3 units, 27,000 revenue, 15,000 COGS)
+        SaleReturn::create([
+            'reference_no' => 'SR-TS-SEARCH-01',
+            'sale_id' => $sale->id,
+            'sale_reference_no' => $sale->reference_no,
+            'customer_name' => 'Walk-in',
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-04-02 12:00:00',
+            'status' => 'Completed',
+            'subtotal' => 18000.0,
+            'discount' => 0.0,
+            'grand_total' => 18000.0,
+            'paid_amount' => 18000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+            'items_payload' => json_encode([
+                [
+                    'product_id' => $prod->id,
+                    'product_variant_id' => $variant->id,
+                    'product_name' => $prod->name,
+                    'product_code' => $prod->code,
+                    'quantity' => 2.0,
+                    'base_quantity' => 2.0,
+                    'unit_price' => 9000.0,
+                    'subtotal' => 18000.0,
+                    'total_cost' => 10000.0,
+                ],
+            ]),
+        ]);
+
+        foreach ([
+            'Aloe 99',
+            '8850000099999',
+            'VAR-TS-99-LG',
+            '8859999900001',
+            'ရှားစောင်းလက်ပပ် 99',
+            '100%',
+        ] as $query) {
+            $res = $this->withToken($this->admin->api_token)
+                ->getJson('/api/reports/top-selling?search=' . urlencode($query) . '&limit=50')
+                ->assertStatus(200);
+            $this->assertCount(1, $res->json('data'), "Expected 1 match for search '{$query}'");
+            $this->assertEquals('PRD-TS-99', $res->json('data.0.code'));
+            $this->assertEquals('8850000099999', $res->json('data.0.barcode'));
+            $this->assertEqualsWithDelta(3.0, (float)$res->json('data.0.total_sold_quantity'), 0.001);
+            $this->assertEqualsWithDelta(27000.0, (float)$res->json('data.0.total_sales_revenue'), 0.01);
+            $this->assertEqualsWithDelta(15000.0, (float)$res->json('data.0.total_cost'), 0.01);
+        }
+
+        // Literal '%' wildcard must NOT match unrelated products
+        $unrelated = Product::create([
+            'code' => 'UNREL-01',
+            'name' => 'Plain Water Bottle',
+            'cost_price' => 500.0,
+            'retail_price' => 1000.0,
+            'stock_quantity' => 10.0,
+        ]);
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $unrelated->id,
+            'product_name' => $unrelated->name,
+            'product_code' => $unrelated->code,
+            'quantity' => 1.0,
+            'base_quantity' => 1.0,
+            'unit_price' => 1000.0,
+            'subtotal' => 1000.0,
+            'total_cogs' => 500.0,
+        ]);
+        $pctRes = $this->withToken($this->admin->api_token)
+            ->getJson('/api/reports/top-selling?search=' . urlencode('100%') . '&limit=50')
+            ->assertStatus(200);
+        $this->assertCount(1, $pctRes->json('data'));
+        $this->assertEquals('PRD-TS-99', $pctRes->json('data.0.code'));
+    }
+
+    public function test_stock_and_low_stock_export_stream_accuracy_empty_branch_restock_cost_and_category_alias(): void
+    {
+        $prodSkincare = Product::create([
+            'code' => 'EXP-SKN-01',
+            'sku' => 'EXP-SKN-01',
+            'name' => 'Hydrating Serum 50ml',
+            'category_name' => 'Skincare',
+            'brand_name' => 'GlowLab',
+            'unit_name' => 'Bottle',
+            'cost_price' => 2500.0,
+            'purchase_price' => 2500.0,
+            'selling_price' => 4000.0,
+            'retail_price' => 4000.0,
+            'stock_quantity' => 50.0,
+            'alert_quantity' => 10.0,
+            'is_active' => true,
+        ]);
+        $prodAudio = Product::create([
+            'code' => 'EXP-AUD-01',
+            'sku' => 'EXP-AUD-01',
+            'name' => 'Studio Monitor Speaker',
+            'category_name' => 'Audio',
+            'brand_name' => 'SoundPro',
+            'unit_name' => 'Pcs',
+            'cost_price' => 10000.0,
+            'purchase_price' => 10000.0,
+            'selling_price' => 15000.0,
+            'retail_price' => 15000.0,
+            'stock_quantity' => 20.0,
+            'alert_quantity' => 5.0,
+            'is_active' => true,
+        ]);
+
+        // Stock exists ONLY in wh1; wh3 has ZERO stock_balances rows (simulating empty branch like aa branch)
+        StockBalance::create([
+            'warehouse_id' => $this->wh1->id,
+            'product_id' => $prodSkincare->id,
+            'quantity' => 50.0,
+        ]);
+        StockBalance::create([
+            'warehouse_id' => $this->wh1->id,
+            'product_id' => $prodAudio->id,
+            'quantity' => 20.0,
+        ]);
+
+        // 1. Both category and category_name query aliases work on GET /api/reports/stock
+        foreach (['category=Skincare', 'category_name=Skincare'] as $param) {
+            $res = $this->withToken($this->admin->api_token)
+                ->getJson("/api/reports/stock?warehouse_id={$this->wh1->id}&{$param}")
+                ->assertStatus(200);
+            $codes = collect($res->json('data.items'))->pluck('code')->all();
+            $this->assertSame(['EXP-SKN-01'], $codes);
+        }
+
+        // 2. Low Stock export for wh3 (0 stock_balances rows) MUST export ALL out-of-stock SKUs
+        //    with human-readable branch name ("Regression WH3", NOT numeric ID), Deficit Qty & Estimated Restock Cost!
+        $lowCsvRes = $this->withToken($this->admin->api_token)
+            ->get("/api/reports/stock/export?warehouse_id={$this->wh3->id}&stock_status=low_stock")
+            ->assertStatus(200);
+        $lowCsv = $lowCsvRes->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $lowCsv);
+        $this->assertStringContainsString('"Deficit Qty",Status,"Cost Price","Estimated Restock Cost",Warehouse', $lowCsv);
+        $this->assertStringContainsString('"Regression WH3"', $lowCsv);
+        $this->assertStringContainsString('EXP-SKN-01', $lowCsv);
+        $this->assertStringContainsString('EXP-AUD-01', $lowCsv);
+        // Skincare in wh3: stock=0, alert=10 -> deficit=10, cost=2500, restock cost=25000
+        $this->assertStringContainsString(',0,Bottle,10,10,"Out of Stock",2500,25000,"Regression WH3"', $lowCsv);
+
+        // 3. Regular Stock export for wh1 + category_name=Skincare includes Cost/Retail/Value (50 * 2500 = 125000)
+        $stockCsvRes = $this->withToken($this->admin->api_token)
+            ->get("/api/reports/stock/export?warehouse_id={$this->wh1->id}&category_name=Skincare")
+            ->assertStatus(200);
+        $stockCsv = $stockCsvRes->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $stockCsv);
+        $this->assertStringContainsString('"Regression WH1"', $stockCsv);
+        $this->assertStringContainsString('EXP-SKN-01', $stockCsv);
+        $this->assertStringNotContainsString('EXP-AUD-01', $stockCsv);
+        $this->assertStringContainsString('2500,4000,125000', $stockCsv);
+
+        // 4. Scoped user WITHOUT products.view_cost gets 'Protected' in cost & restock cost columns
+        $noCostUser = $this->makeScopedUser(
+            'export-no-cost-' . uniqid(),
+            ['report_stock.view', 'report_stock.export'],
+            [$this->wh3->id]
+        );
+        $maskedCsv = $this->withToken($noCostUser->api_token)
+            ->get("/api/reports/stock/export?warehouse_id={$this->wh3->id}&stock_status=low_stock")
+            ->assertStatus(200)
+            ->streamedContent();
+        $this->assertStringContainsString('Protected,Protected', $maskedCsv);
+        $this->assertStringNotContainsString(',25000,', $maskedCsv);
+    }
+
+    public function test_top_selling_export_stream_accounting_parity_filters_and_rbac(): void
+    {
+        $prodShoe = Product::create([
+            'code' => 'TS-EXP-SHOE',
+            'sku' => 'TS-EXP-SHOE',
+            'name' => 'Runner Pro Shoe',
+            'alternative_name' => 'အပြေးဖိနပ်',
+            'category_name' => 'Footwear',
+            'brand_name' => 'Stride',
+            'cost_price' => 3000.0,
+            'retail_price' => 5000.0,
+            'selling_price' => 5000.0,
+            'stock_quantity' => 25.0,
+            'is_active' => true,
+        ]);
+        $prodHeadset = Product::create([
+            'code' => 'TS-EXP-AUD',
+            'sku' => 'TS-EXP-AUD',
+            'name' => 'Studio Headset',
+            'category_name' => 'Audio',
+            'brand_name' => 'Wave',
+            'cost_price' => 6000.0,
+            'retail_price' => 9000.0,
+            'selling_price' => 9000.0,
+            'stock_quantity' => 15.0,
+            'is_active' => true,
+        ]);
+
+        $sale = Sale::create([
+            'reference_no' => 'SL-TSEXP-01',
+            'customer_name' => 'Walk-in',
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-04-05 10:00:00',
+            'status' => 'Completed',
+            'subtotal' => 43000.0,
+            'grand_total' => 43000.0,
+            'paid_amount' => 43000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+        ]);
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $prodShoe->id,
+            'product_code' => $prodShoe->code,
+            'product_name' => $prodShoe->name,
+            'quantity' => 5.0,
+            'base_quantity' => 5.0,
+            'unit_price' => 5000.0,
+            'subtotal' => 25000.0,
+            'total_cogs' => 15000.0,
+        ]);
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $prodHeadset->id,
+            'product_code' => $prodHeadset->code,
+            'product_name' => $prodHeadset->name,
+            'quantity' => 2.0,
+            'base_quantity' => 2.0,
+            'unit_price' => 9000.0,
+            'subtotal' => 18000.0,
+            'total_cogs' => 12000.0,
+        ]);
+
+        // Return 1 shoe -> Net Footwear = 4 units, 20000.00 revenue
+        SaleReturn::create([
+            'reference_no' => 'SR-TSEXP-01',
+            'sale_id' => $sale->id,
+            'sale_reference_no' => $sale->reference_no,
+            'customer_name' => 'Walk-in',
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-04-05 14:00:00',
+            'status' => 'Completed',
+            'subtotal' => 5000.0,
+            'grand_total' => 5000.0,
+            'paid_amount' => 5000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+            'items_payload' => json_encode([
+                [
+                    'product_id' => $prodShoe->id,
+                    'product_code' => $prodShoe->code,
+                    'product_name' => $prodShoe->name,
+                    'quantity' => 1.0,
+                    'base_quantity' => 1.0,
+                    'unit_price' => 5000.0,
+                    'subtotal' => 5000.0,
+                    'total_cost' => 3000.0,
+                ],
+            ]),
+        ]);
+
+        // 1. Both category & category_name aliases filter accurately on JSON endpoint
+        $jsonAlias = $this->withToken($this->admin->api_token)
+            ->getJson("/api/reports/top-selling?warehouse_name={$this->wh1->id}&category=Audio")
+            ->assertStatus(200);
+        $this->assertCount(1, $jsonAlias->json('data'));
+        $this->assertSame('TS-EXP-AUD', $jsonAlias->json('data.0.code'));
+
+        // 2. Streamed CSV export with category=Footwear reflects net revenue after return & totals row
+        $csvRes = $this->withToken($this->admin->api_token)
+            ->get("/api/reports/top-selling/export?warehouse_name={$this->wh1->id}&category=Footwear&limit=50")
+            ->assertStatus(200);
+        $csv = $csvRes->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
+        $this->assertStringContainsString('"Report Title","Top Selling Products Performance Report"', $csv);
+        $this->assertStringContainsString('"Warehouse / Outlet","Regression WH1"', $csv);
+        $this->assertStringContainsString('Category,Footwear', $csv);
+        $this->assertStringContainsString('TS-EXP-SHOE', $csv);
+        $this->assertStringNotContainsString('TS-EXP-AUD', $csv);
+        // Net sold = 4, Net revenue = 20000.00, Revenue Share = 100.0%
+        $this->assertStringContainsString(',4,20000.00,100.0%', $csv);
+        $this->assertStringContainsString('TOTAL,"1 Products"', $csv);
+
+        // 3. RBAC: user without export permission gets 403; scoped exporter can export wh1 (200) but NOT wh2 (403)
+        $viewOnlyUser = $this->makeScopedUser('ts-view-only-' . uniqid(), ['report_top_selling.view'], [$this->wh1->id]);
+        $this->withToken($viewOnlyUser->api_token)
+            ->get("/api/reports/top-selling/export?warehouse_name={$this->wh1->id}")
+            ->assertStatus(403);
+
+        $scopedExporter = $this->makeScopedUser('ts-export-wh1-' . uniqid(), ['report_top_selling.view', 'report_top_selling.export'], [$this->wh1->id]);
+        $this->withToken($scopedExporter->api_token)
+            ->get("/api/reports/top-selling/export?warehouse_name={$this->wh1->id}")
+            ->assertStatus(200);
+        $this->withToken($scopedExporter->api_token)
+            ->get("/api/reports/top-selling/export?warehouse_name={$this->wh2->id}")
+            ->assertStatus(403);
+    }
 }

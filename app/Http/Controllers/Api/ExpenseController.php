@@ -302,6 +302,66 @@ class ExpenseController extends Controller
         return response()->json($this->peekNextSequentialCode('expense'));
     }
 
+    private function isActiveFilterValue($value): bool
+    {
+        $v = trim((string) ($value ?? ''));
+        return $v !== '' && strcasecmp($v, 'all') !== 0;
+    }
+
+    private function escapeLike(string $value): string
+    {
+        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
+    }
+
+    /**
+     * Normalize search input into up to 6 non-empty whitespace-delimited tokens,
+     * stripping zero-width artifacts and non-breaking spaces.
+     *
+     * @return array<int, string>
+     */
+    private function normalizeSearchTokens(string $rawSearch): array
+    {
+        $cleaned = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $rawSearch) ?? $rawSearch;
+        $cleaned = str_replace("\xC2\xA0", ' ', $cleaned);
+        $cleaned = trim($cleaned);
+        if ($cleaned === '') {
+            return [];
+        }
+        $tokens = preg_split('/\s+/u', $cleaned, -1, PREG_SPLIT_NO_EMPTY);
+        if (!is_array($tokens)) {
+            return [];
+        }
+        return array_slice($tokens, 0, 6);
+    }
+
+    private function resolveExpenseSortColumn(string $rawSort, string $default = 'id'): string
+    {
+        static $sortColumnMap = [
+            'ref' => 'reference_no',
+            'reference' => 'reference_no',
+            'warehouse' => 'warehouse_name',
+            'category' => 'expense_category_name',
+            'due' => 'due_amount',
+            'paid' => 'paid_amount',
+            'paymentMethod' => 'payment_method',
+            'payment_method' => 'payment_method',
+            'paymentStatus' => 'payment_status',
+            'payment_status' => 'payment_status',
+            'createdBy' => 'created_by',
+            'created_by' => 'created_by',
+            'user' => 'created_by',
+        ];
+        static $allowedSorts = [
+            'id', 'date', 'amount', 'paid_amount', 'due_amount', 'title',
+            'reference_no', 'warehouse_name', 'expense_category_name',
+            'payment_method', 'payment_status', 'created_by', 'user_name',
+        ];
+
+        $trimmed = trim($rawSort);
+        $mapped = $sortColumnMap[$trimmed] ?? $trimmed;
+        return in_array($mapped, $allowedSorts, true) ? $mapped : $default;
+    }
+
     public function buildFilteredQuery(Request $request, bool $forExport = false)
     {
         $selectCols = [
@@ -323,92 +383,195 @@ class ExpenseController extends Controller
             ]);
         }
 
+        // Strict RBAC outlet isolation: non-null empty or sentinel [-1] MUST return 0 rows
         $allowed = app(PurchaseAccountingService::class)->extractAllowedOutletIds($request);
-        if (!empty($allowed)) {
-            $query->whereIn('warehouse_id', $allowed);
+        if ($allowed !== null) {
+            if (empty($allowed) || in_array(-1, $allowed, true)) {
+                $query->whereRaw('1 = 0');
+            } else {
+                $query->whereIn('warehouse_id', $allowed);
+            }
         }
 
-        if ($request->filled('warehouse_id') && $request->input('warehouse_id') !== 'All') {
-            $query->where('warehouse_id', (int)$request->input('warehouse_id'));
+        $whIdInput = $request->input('warehouse_id');
+        if ($this->isActiveFilterValue($whIdInput) && is_numeric(trim((string) $whIdInput))) {
+            $query->where('warehouse_id', (int) trim((string) $whIdInput));
         }
 
-        $warehouseFilter = $request->input('warehouse') ?: $request->input('warehouse_name');
-        if (!empty($warehouseFilter) && $warehouseFilter !== 'All') {
-            $query->where('warehouse_name', $warehouseFilter);
+        $warehouseFilter = $request->filled('warehouse')
+            ? $request->input('warehouse')
+            : $request->input('warehouse_name');
+        if ($this->isActiveFilterValue($warehouseFilter)) {
+            $wh = trim((string) $warehouseFilter);
+            if (is_numeric($wh)) {
+                $query->where('warehouse_id', (int) $wh);
+            } else {
+                $query->whereRaw("LOWER(TRIM(COALESCE(warehouse_name, ''))) = ?", [mb_strtolower($wh, 'UTF-8')]);
+            }
         }
 
-        $catId = $request->input('category_id') ?: $request->input('expense_category_id');
-        if (!empty($catId) && $catId !== 'All') {
-            $query->where('expense_category_id', (int)$catId);
+        $catId = $request->filled('category_id')
+            ? $request->input('category_id')
+            : $request->input('expense_category_id');
+        if ($this->isActiveFilterValue($catId) && is_numeric(trim((string) $catId))) {
+            $query->where('expense_category_id', (int) trim((string) $catId));
         }
 
-        $catName = $request->input('category_name') ?: ($request->input('category') ?: $request->input('expense_category_name'));
-        if (!empty($catName) && $catName !== 'All') {
-            $query->where('expense_category_name', $catName);
+        $catName = $request->filled('category_name')
+            ? $request->input('category_name')
+            : ($request->filled('category') ? $request->input('category') : $request->input('expense_category_name'));
+        if ($this->isActiveFilterValue($catName)) {
+            $cn = trim((string) $catName);
+            if (is_numeric($cn)) {
+                $query->where('expense_category_id', (int) $cn);
+            } else {
+                $query->whereRaw("LOWER(TRIM(COALESCE(expense_category_name, ''))) = ?", [mb_strtolower($cn, 'UTF-8')]);
+            }
         }
 
-        $pm = $request->input('payment_method') ?: $request->input('payment_type');
-        if (!empty($pm) && $pm !== 'All') {
-            app(PurchaseAccountingService::class)->applyPaymentTypeFilter(
-                $query,
-                (string)$pm,
-                'payment_method',
-                'payments'
-            );
+        $pm = $request->filled('payment_method')
+            ? $request->input('payment_method')
+            : $request->input('payment_type');
+        if ($this->isActiveFilterValue($pm)) {
+            $pmLower = mb_strtolower(trim((string) $pm), 'UTF-8');
+            $query->where(function ($q) use ($pmLower) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(payment_method, ''))) = ?", [$pmLower])
+                  ->orWhereHas('payments', function ($rq) use ($pmLower) {
+                      $rq->whereRaw("LOWER(TRIM(COALESCE(payment_type, ''))) = ?", [$pmLower]);
+                  });
+            });
         }
 
-        if ($request->filled('payment_status') && $request->input('payment_status') !== 'All') {
-            $query->where('payment_status', $request->input('payment_status'));
+        $payStatus = $request->input('payment_status');
+        if ($this->isActiveFilterValue($payStatus)) {
+            $query->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) = ?", [mb_strtolower(trim((string) $payStatus), 'UTF-8')]);
         }
 
         $fromDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
         $toDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
         app(PurchaseAccountingService::class)->applyDateRangeFilter(
             $query,
-            $fromDate ? (string)$fromDate : null,
-            $toDate ? (string)$toDate : null,
+            $fromDate !== null && trim((string) $fromDate) !== '' ? trim((string) $fromDate) : null,
+            $toDate !== null && trim((string) $toDate) !== '' ? trim((string) $toDate) : null,
             'date'
         );
 
-        $userFilter = $request->input('created_by') ?: ($request->input('user') ?: $request->input('user_name'));
-        if (!empty($userFilter) && $userFilter !== 'All') {
-            $filterUser = trim((string)$userFilter);
-            $query->where(function ($q) use ($filterUser) {
-                $q->where('created_by', $filterUser)
-                  ->orWhere('created_by', 'like', $filterUser . ' (%')
-                  ->orWhere('user_name', $filterUser);
+        $userFilter = $request->filled('created_by')
+            ? $request->input('created_by')
+            : ($request->filled('user') ? $request->input('user') : $request->input('user_name'));
+        if ($this->isActiveFilterValue($userFilter)) {
+            $cbLower = mb_strtolower(trim((string) $userFilter), 'UTF-8');
+            $escapedPrefix = $this->escapeLike($cbLower) . ' (%';
+            $query->where(function ($q) use ($cbLower, $escapedPrefix) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(created_by, ''))) = ?", [$cbLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(user_name, ''))) = ?", [$cbLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(created_by, ''))) LIKE ? ESCAPE '!'", [$escapedPrefix]);
             });
         }
 
-        if ($request->filled('user_role') && $request->input('user_role') !== 'All') {
-            $query->where('user_role', $request->input('user_role'));
+        $userRole = $request->input('user_role');
+        if ($this->isActiveFilterValue($userRole)) {
+            $query->whereRaw("LOWER(TRIM(COALESCE(user_role, ''))) = ?", [mb_strtolower(trim((string) $userRole), 'UTF-8')]);
         }
 
         if ($request->filled('search')) {
-            $search = trim($request->input('search'));
-            if (preg_match('/^EXP[-_]/i', $search)) {
-                $altHyphen = str_replace('_', '-', $search);
-                $altUnderscore = str_replace('-', '_', $search);
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    $q->where('reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altHyphen}%");
+            $tokens = $this->normalizeSearchTokens((string) $request->input('search'));
+            foreach ($tokens as $token) {
+                // Explicit #ID token (e.g. "#29999" or "#1"): match exact PK or literal "#..."
+                // without matching date substrings like "-11-".
+                if (preg_match('/^#(\d+)$/', $token, $hashIdMatch)) {
+                    $explicitId = (int) $hashIdMatch[1];
+                    $literalHashLike = '%' . $this->escapeLike(mb_strtolower($token, 'UTF-8')) . '%';
+                    $query->where(function ($q) use ($explicitId, $literalHashLike) {
+                        $q->where('id', $explicitId)
+                          ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$literalHashLike])
+                          ->orWhereRaw("LOWER(COALESCE(title, '')) LIKE ? ESCAPE '!'", [$literalHashLike])
+                          ->orWhereRaw("LOWER(COALESCE(details, '')) LIKE ? ESCAPE '!'", [$literalHashLike]);
+                    });
+                    continue;
+                }
+
+                $trimmed = ltrim($token, '#');
+                if ($trimmed === '') {
+                    $trimmed = $token;
+                }
+                $lower = mb_strtolower($trimmed, 'UTF-8');
+                $escapedLike = '%' . $this->escapeLike($lower) . '%';
+                $compact = preg_replace('/[-_\s]/u', '', $lower) ?? $lower;
+                $escapedCompactLike = ($compact !== '' && $compact !== $lower)
+                    ? ('%' . $this->escapeLike($compact) . '%')
+                    : null;
+
+                $refDigits = null;
+                if (preg_match('/^exp[-_]?0*(\d+)$/i', $trimmed, $refMatch)) {
+                    $stripped = ltrim($refMatch[1], '0');
+                    $refDigits = $stripped === '' ? '0' : $stripped;
+                }
+
+                $isoDateFromDmy = null;
+                if (preg_match('/^(\d{2})[-\/](\d{2})[-\/](\d{4})$/', $trimmed, $dateMatch)) {
+                    $isoDateFromDmy = "{$dateMatch[3]}-{$dateMatch[2]}-{$dateMatch[1]}";
+                }
+
+                $exactId = preg_match('/^\d+$/', $trimmed) ? (int) $trimmed : null;
+                $numericAmount = preg_match('/^\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^\d+(?:\.\d+)?$/', $trimmed)
+                    ? (float) str_replace(',', '', $trimmed)
+                    : null;
+
+                $query->where(function ($q) use (
+                    $escapedLike,
+                    $escapedCompactLike,
+                    $refDigits,
+                    $isoDateFromDmy,
+                    $exactId,
+                    $numericAmount
+                ) {
+                    $q->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$escapedLike]);
+                    if ($escapedCompactLike !== null) {
+                        $q->orWhereRaw(
+                            "LOWER(REPLACE(REPLACE(COALESCE(reference_no, ''), '_', ''), '-', '')) LIKE ? ESCAPE '!'",
+                            [$escapedCompactLike]
+                        );
                     }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altUnderscore}%");
+                    if ($refDigits !== null) {
+                        $escDigits = $this->escapeLike($refDigits);
+                        $q->orWhere(function ($rq) use ($escDigits) {
+                            $rq->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE 'exp%'")
+                               ->where(function ($dq) use ($escDigits) {
+                                   $dq->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%0' . $escDigits])
+                                      ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%!_' . $escDigits])
+                                      ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%-' . $escDigits]);
+                               });
+                        });
                     }
-                });
-            } else {
-                $query->where(function ($q) use ($search) {
-                    $q->where('reference_no', 'like', "%{$search}%")
-                      ->orWhere('title', 'like', "%{$search}%")
-                      ->orWhere('warehouse_name', 'like', "%{$search}%")
-                      ->orWhere('expense_category_name', 'like', "%{$search}%")
-                      ->orWhere('payment_method', 'like', "%{$search}%")
-                      ->orWhere('created_by', 'like', "%{$search}%")
-                      ->orWhere('user_name', 'like', "%{$search}%")
-                      ->orWhere('user_role', 'like', "%{$search}%")
-                      ->orWhere('details', 'like', "%{$search}%");
+
+                    $q->orWhereRaw("LOWER(COALESCE(title, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(warehouse_name, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(expense_category_name, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(payment_method, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(payment_status, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(date, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(created_by, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(user_name, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(user_role, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(details, '')) LIKE ? ESCAPE '!'", [$escapedLike]);
+
+                    if ($refDigits === null && $isoDateFromDmy === null && $numericAmount === null) {
+                        $q->orWhereHas('payments', function ($pq) use ($escapedLike) {
+                            $pq->whereRaw("LOWER(COALESCE(payment_type, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                               ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$escapedLike]);
+                        });
+                    }
+
+                    if ($isoDateFromDmy !== null) {
+                        $q->orWhere('date', 'like', $isoDateFromDmy . '%');
+                    }
+                    if ($exactId !== null) {
+                        $q->orWhere('id', $exactId);
+                    }
+                    if ($numericAmount !== null) {
+                        $q->orWhereBetween('amount', [$numericAmount - 0.005, $numericAmount + 0.005]);
+                    }
                 });
             }
         }
@@ -445,7 +608,11 @@ class ExpenseController extends Controller
 
         foreach ($filterKeys as [$key, $ignoreAll]) {
             $val = $request->input($key);
-            if ($val !== null && trim((string)$val) !== '' && (!$ignoreAll || $val !== 'All')) {
+            if ($ignoreAll) {
+                if ($this->isActiveFilterValue($val)) {
+                    return true;
+                }
+            } elseif ($val !== null && trim((string) $val) !== '') {
                 return true;
             }
         }
@@ -465,84 +632,106 @@ class ExpenseController extends Controller
             COUNT(*) as total_records,
             MAX(updated_at) as max_updated_at,
             COALESCE(SUM(amount), 0) as total_amount,
-            COALESCE(SUM(CASE
-                WHEN LOWER(TRIM(COALESCE(payment_status, ''))) = 'unpaid' THEN 0
-                ELSE COALESCE(paid_amount, CASE WHEN COALESCE(due_amount, 0) > 0 THEN (CASE WHEN amount - due_amount > 0 THEN amount - due_amount ELSE 0 END) ELSE amount END)
-            END), 0) as total_paid,
+            COALESCE(SUM(COALESCE(paid_amount, amount)), 0) as total_paid,
             COALESCE(SUM(COALESCE(due_amount, 0)), 0) as total_due
         ")->first();
 
-        $expenseIdSubquery = (clone $query)->without(['category', 'payments'])->toBase();
-        $expenseIdSubquery->columns = ['id'];
-        $expenseIdSubquery->orders = null;
+        $totalRecords = (int) ($agg->total_records ?? 0);
+        if ($totalRecords === 0) {
+            return [
+                'total_amount'   => 0.0,
+                'total_paid'     => 0.0,
+                'total_due'      => 0.0,
+                'cash_total'     => 0.0,
+                'digital_total'  => 0.0,
+                'total_records'  => 0,
+                'max_updated_at' => '',
+            ];
+        }
 
-        $payAgg = DB::table('expense_payments')
-            ->whereIn('expense_id', $expenseIdSubquery)
-            ->selectRaw("
-                COALESCE(SUM(CASE WHEN {$payCashCond} THEN amount ELSE 0 END), 0) as cash_total,
-                COALESCE(SUM(CASE WHEN NOT ({$payCashCond}) AND LOWER(TRIM(COALESCE(payment_type, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN amount ELSE 0 END), 0) as digital_total
-            ")->first();
+        $matchedIds = null;
+        if ($totalRecords <= 1000) {
+            $idQuery = (clone $query)->without(['category', 'payments'])->toBase();
+            $idQuery->columns = ['id'];
+            $idQuery->orders = null;
+            $matchedIds = $idQuery->pluck('id')->all();
+        }
 
-        $legacyQuery = (clone $query)->without(['category', 'payments'])->toBase();
-        $legacyQuery->columns = null;
-        $legacyQuery->orders = null;
-        $legacyAgg = $legacyQuery
-            ->whereNotExists(function ($q) {
-                $q->select(DB::raw(1))
-                  ->from('expense_payments')
-                  ->whereColumn('expense_payments.expense_id', 'expenses.id');
-            })
-            ->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) != 'unpaid'")
-            ->whereRaw('COALESCE(paid_amount, 0) > 0')
-            ->selectRaw("
-                COALESCE(SUM(CASE WHEN {$expCashCond} THEN paid_amount ELSE 0 END), 0) as cash_total,
-                COALESCE(SUM(CASE WHEN NOT ({$expCashCond}) AND LOWER(TRIM(COALESCE(payment_method, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN paid_amount ELSE 0 END), 0) as digital_total
-            ")->first();
+        if ($matchedIds !== null) {
+            $payAgg = DB::table('expense_payments')
+                ->whereIn('expense_id', $matchedIds)
+                ->selectRaw("
+                    COALESCE(SUM(CASE WHEN {$payCashCond} THEN amount ELSE 0 END), 0) as cash_total,
+                    COALESCE(SUM(CASE WHEN NOT ({$payCashCond}) AND LOWER(TRIM(COALESCE(payment_type, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN amount ELSE 0 END), 0) as digital_total
+                ")->first();
+
+            $legacyAgg = DB::table('expenses')
+                ->whereIn('id', $matchedIds)
+                ->whereNotExists(function ($q) {
+                    $q->select(DB::raw(1))
+                      ->from('expense_payments')
+                      ->whereColumn('expense_payments.expense_id', 'expenses.id');
+                })
+                ->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) != 'unpaid'")
+                ->whereRaw('COALESCE(paid_amount, amount, 0) > 0')
+                ->selectRaw("
+                    COALESCE(SUM(CASE WHEN {$expCashCond} THEN COALESCE(paid_amount, amount) ELSE 0 END), 0) as cash_total,
+                    COALESCE(SUM(CASE WHEN NOT ({$expCashCond}) AND LOWER(TRIM(COALESCE(payment_method, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN COALESCE(paid_amount, amount) ELSE 0 END), 0) as digital_total
+                ")->first();
+        } else {
+            $expenseIdSubquery = (clone $query)->without(['category', 'payments'])->toBase();
+            $expenseIdSubquery->columns = ['id'];
+            $expenseIdSubquery->orders = null;
+
+            $payAgg = DB::table('expense_payments')
+                ->whereIn('expense_id', $expenseIdSubquery)
+                ->selectRaw("
+                    COALESCE(SUM(CASE WHEN {$payCashCond} THEN amount ELSE 0 END), 0) as cash_total,
+                    COALESCE(SUM(CASE WHEN NOT ({$payCashCond}) AND LOWER(TRIM(COALESCE(payment_type, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN amount ELSE 0 END), 0) as digital_total
+                ")->first();
+
+            $legacyQuery = (clone $query)->without(['category', 'payments'])->toBase();
+            $legacyQuery->columns = null;
+            $legacyQuery->orders = null;
+            $legacyAgg = $legacyQuery
+                ->whereNotExists(function ($q) {
+                    $q->select(DB::raw(1))
+                      ->from('expense_payments')
+                      ->whereColumn('expense_payments.expense_id', 'expenses.id');
+                })
+                ->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) != 'unpaid'")
+                ->whereRaw('COALESCE(paid_amount, amount, 0) > 0')
+                ->selectRaw("
+                    COALESCE(SUM(CASE WHEN {$expCashCond} THEN COALESCE(paid_amount, amount) ELSE 0 END), 0) as cash_total,
+                    COALESCE(SUM(CASE WHEN NOT ({$expCashCond}) AND LOWER(TRIM(COALESCE(payment_method, ''))) NOT IN ('', 'unpaid', 'n/a', 'split payment') THEN COALESCE(paid_amount, amount) ELSE 0 END), 0) as digital_total
+                ")->first();
+        }
 
         return [
-            'total_amount'   => (float)($agg->total_amount ?? 0),
-            'total_paid'     => (float)($agg->total_paid ?? 0),
-            'total_due'      => (float)($agg->total_due ?? 0),
-            'cash_total'     => (float)($payAgg->cash_total ?? 0) + (float)($legacyAgg->cash_total ?? 0),
-            'digital_total'  => (float)($payAgg->digital_total ?? 0) + (float)($legacyAgg->digital_total ?? 0),
-            'total_records'  => (int)($agg->total_records ?? 0),
-            'max_updated_at' => (string)($agg->max_updated_at ?? ''),
+            'total_amount'   => round((float) ($agg->total_amount ?? 0), 2),
+            'total_paid'     => round((float) ($agg->total_paid ?? 0), 2),
+            'total_due'      => round((float) ($agg->total_due ?? 0), 2),
+            'cash_total'     => round((float) ($payAgg->cash_total ?? 0) + (float) ($legacyAgg->cash_total ?? 0), 2),
+            'digital_total'  => round((float) ($payAgg->digital_total ?? 0) + (float) ($legacyAgg->digital_total ?? 0), 2),
+            'total_records'  => $totalRecords,
+            'max_updated_at' => (string) ($agg->max_updated_at ?? ''),
         ];
     }
 
     public function index(Request $request)
     {
-        $accounting = app(PurchaseAccountingService::class);
         $isAll = $request->boolean('all') || $request->input('per_page') === 'all';
-        $noItems = $request->boolean('no_items');
         $skipSummary = $request->boolean('skip_summary');
-        $knownTotal = $request->filled('known_total') ? max(0, (int)$request->input('known_total')) : null;
+        $knownTotal = $request->filled('known_total') ? max(0, (int) $request->input('known_total')) : null;
 
         // High-performance sorting
-        $sortColumn = $request->input('sort_by', 'id');
-        $sortDirection = strtolower((string)$request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $sortColumnMap = [
-            'ref' => 'reference_no',
-            'reference' => 'reference_no',
-            'warehouse' => 'warehouse_name',
-            'category' => 'expense_category_name',
-            'due' => 'due_amount',
-            'paid' => 'paid_amount',
-            'paymentMethod' => 'payment_method',
-            'createdBy' => 'created_by',
-            'user' => 'created_by',
-        ];
-        if (isset($sortColumnMap[$sortColumn])) {
-            $sortColumn = $sortColumnMap[$sortColumn];
-        }
+        $sortColumn = $this->resolveExpenseSortColumn((string) $request->input('sort_by', 'id'), 'id');
+        $sortDirection = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
         $allowedSorts = [
             'id', 'date', 'amount', 'paid_amount', 'due_amount', 'title',
             'reference_no', 'warehouse_name', 'expense_category_name',
-            'payment_method', 'payment_status', 'created_by', 'user_name'
+            'payment_method', 'payment_status', 'created_by', 'user_name',
         ];
-        if (!in_array($sortColumn, $allowedSorts, true)) {
-            $sortColumn = 'id';
-        }
 
         $perPage = max(1, min(1000, (int)$request->input('per_page', 50)));
         $page = max(1, (int)$request->input('page', 1));
@@ -647,30 +836,8 @@ class ExpenseController extends Controller
 
         $query = $this->buildFilteredQuery($request, true);
 
-        $sortColumn = $request->input('sort_by', 'id');
-        $sortDirection = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $sortColumnMap = [
-            'ref' => 'reference_no',
-            'reference' => 'reference_no',
-            'warehouse' => 'warehouse_name',
-            'category' => 'expense_category_name',
-            'due' => 'due_amount',
-            'paid' => 'paid_amount',
-            'paymentMethod' => 'payment_method',
-            'createdBy' => 'created_by',
-            'user' => 'created_by',
-        ];
-        if (isset($sortColumnMap[$sortColumn])) {
-            $sortColumn = $sortColumnMap[$sortColumn];
-        }
-        $allowedSorts = [
-            'id', 'date', 'amount', 'paid_amount', 'due_amount', 'title',
-            'reference_no', 'warehouse_name', 'expense_category_name',
-            'payment_method', 'payment_status', 'created_by', 'user_name'
-        ];
-        if (!in_array($sortColumn, $allowedSorts, true)) {
-            $sortColumn = 'id';
-        }
+        $sortColumn = $this->resolveExpenseSortColumn((string) $request->input('sort_by', 'id'), 'id');
+        $sortDirection = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
         $query->orderBy($sortColumn, $sortDirection);
         if ($sortColumn !== 'id') {
             $query->orderBy('id', $sortDirection);
@@ -685,14 +852,19 @@ class ExpenseController extends Controller
             'Expires' => '0',
         ];
 
-        $warehouseFilter = $request->input('warehouse') ?: ($request->input('warehouse_name') ?: 'All');
-        $categoryFilter = $request->input('category_name') ?: ($request->input('category') ?: 'All');
-        $paymentMethodFilter = $request->input('payment_method') ?: ($request->input('payment_type') ?: 'All');
-        $paymentStatusFilter = $request->input('payment_status', 'All');
-        $userFilter = $request->input('created_by') ?: ($request->input('user') ?: 'All');
-        $fromDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
-        $toDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
-        $search = $request->input('search');
+        $rawWh = $request->filled('warehouse') ? $request->input('warehouse') : ($request->input('warehouse_name') ?: 'All');
+        $warehouseFilter = $this->isActiveFilterValue($rawWh) ? trim((string) $rawWh) : 'All';
+        $rawCat = $request->filled('category_name') ? $request->input('category_name') : ($request->input('category') ?: ($request->input('expense_category_name') ?: 'All'));
+        $categoryFilter = $this->isActiveFilterValue($rawCat) ? trim((string) $rawCat) : 'All';
+        $rawPm = $request->filled('payment_method') ? $request->input('payment_method') : ($request->input('payment_type') ?: 'All');
+        $paymentMethodFilter = $this->isActiveFilterValue($rawPm) ? trim((string) $rawPm) : 'All';
+        $rawPayStatus = $request->input('payment_status');
+        $paymentStatusFilter = $this->isActiveFilterValue($rawPayStatus) ? trim((string) $rawPayStatus) : null;
+        $rawUser = $request->filled('created_by') ? $request->input('created_by') : ($request->input('user') ?: ($request->input('user_name') ?: 'All'));
+        $userFilter = $this->isActiveFilterValue($rawUser) ? trim((string) $rawUser) : 'All';
+        $fromDate = trim((string) ($request->input('from_date') ?: ($request->input('date_from') ?: ($request->input('start_date') ?: ''))));
+        $toDate = trim((string) ($request->input('to_date') ?: ($request->input('date_to') ?: ($request->input('end_date') ?: ''))));
+        $search = trim((string) ($request->input('search') ?? ''));
 
         $callback = function () use ($query, $warehouseFilter, $categoryFilter, $paymentMethodFilter, $paymentStatusFilter, $userFilter, $fromDate, $toDate, $search) {
             $output = fopen('php://output', 'w');
@@ -706,15 +878,17 @@ class ExpenseController extends Controller
             fputcsv($output, ['Warehouse Filter', $this->escapeCsvCell($warehouseFilter)]);
             fputcsv($output, ['Category Filter', $this->escapeCsvCell($categoryFilter)]);
             fputcsv($output, ['Payment Method Filter', $this->escapeCsvCell($paymentMethodFilter)]);
-            fputcsv($output, ['Payment Status Filter', $this->escapeCsvCell($paymentStatusFilter)]);
+            if ($paymentStatusFilter !== null) {
+                fputcsv($output, ['Payment Status Filter', $this->escapeCsvCell($paymentStatusFilter)]);
+            }
             fputcsv($output, ['Created By Filter', $this->escapeCsvCell($userFilter)]);
-            fputcsv($output, ['Date Range', ($fromDate ?: 'Beginning') . ' to ' . ($toDate ?: 'Present')]);
-            if (!empty($search)) {
+            fputcsv($output, ['Date Range', ($fromDate !== '' ? $fromDate : 'Beginning') . ' to ' . ($toDate !== '' ? $toDate : 'Present')]);
+            if ($search !== '') {
                 fputcsv($output, ['Search Query', $this->escapeCsvCell($search)]);
             }
             fputcsv($output, []); // Blank separator line
 
-            // 3. Table Column Headers (15 Columns)
+            // 3. Table Column Headers (12 Columns)
             fputcsv($output, [
                 'SN',
                 'Reference No',
@@ -722,9 +896,6 @@ class ExpenseController extends Controller
                 'Expense Category',
                 'Expense Title',
                 'Amount',
-                'Paid Amount',
-                'Due Amount',
-                'Payment Status',
                 'Payment Method',
                 'Created By',
                 'User Role',
@@ -736,34 +907,24 @@ class ExpenseController extends Controller
             // 4. Stream Data via toBase()->cursor() (Zero Eloquent Hydration, O(N) streaming)
             $sn = 1;
             $totalAmount = 0.0;
-            $totalPaid = 0.0;
-            $totalDue = 0.0;
             $flushCounter = 0;
 
             foreach ($query->toBase()->cursor() as $exp) {
-                $amount = (float)$exp->amount;
-                $paidAmt = strtolower(trim((string)($exp->payment_status ?? ''))) === 'unpaid'
-                    ? 0.0
-                    : (float)($exp->paid_amount ?? ($exp->due_amount > 0 ? max(0.0, $amount - (float)$exp->due_amount) : $amount));
-                $dueAmt = max(0.0, (float)($exp->due_amount ?? ($amount - $paidAmt)));
-                $payStatus = $exp->payment_status ?: ($paidAmt <= 0.001 ? 'Unpaid' : ($dueAmt <= 0.001 ? 'Paid' : 'Partial'));
-
+                $amount = (float) $exp->amount;
                 $totalAmount += $amount;
-                $totalPaid += $paidAmt;
-                $totalDue += $dueAmt;
 
                 $userName = $exp->user_name ?: ($exp->created_by ?: 'System');
                 $userRole = $exp->user_role ?: 'Cashier';
 
-                $dateOnly = $exp->date ? explode(' ', trim($exp->date))[0] : '';
+                $dateOnly = $exp->date ? explode(' ', trim((string) $exp->date))[0] : '';
                 $timeStr = '';
-                if ($exp->created_at) {
-                    $timeStr = date('H:i:s', strtotime($exp->created_at));
-                } elseif ($exp->date && strpos($exp->date, ' ') !== false) {
-                    $timeStr = explode(' ', trim($exp->date))[1];
+                if ($exp->date && strpos((string) $exp->date, ' ') !== false) {
+                    $timeStr = explode(' ', trim((string) $exp->date))[1];
+                } elseif ($exp->created_at) {
+                    $timeStr = date('H:i:s', strtotime((string) $exp->created_at));
                 }
 
-                $effectivePm = $exp->payment_method ?: ($payStatus === 'Unpaid' ? 'Unpaid' : 'N/A');
+                $effectivePm = $exp->payment_method ?: 'Cash';
 
                 fputcsv($output, [
                     $sn++,
@@ -772,14 +933,11 @@ class ExpenseController extends Controller
                     $this->escapeCsvCell($exp->expense_category_name ?: 'General'),
                     $this->escapeCsvCell($exp->title),
                     number_format($amount, 2, '.', ''),
-                    number_format($paidAmt, 2, '.', ''),
-                    number_format($dueAmt, 2, '.', ''),
-                    $this->escapeCsvCell($payStatus),
                     $this->escapeCsvCell($effectivePm),
                     $this->escapeCsvCell($userName),
                     $this->escapeCsvCell($userRole),
-                    $dateOnly,
-                    $timeStr,
+                    $this->escapeCsvCell($dateOnly),
+                    $this->escapeCsvCell($timeStr),
                     $this->escapeCsvCell($exp->details ?: ''),
                 ]);
 
@@ -796,9 +954,6 @@ class ExpenseController extends Controller
                 '—',
                 '—',
                 number_format($totalAmount, 2, '.', ''),
-                number_format($totalPaid, 2, '.', ''),
-                number_format($totalDue, 2, '.', ''),
-                '—',
                 '—',
                 '—',
                 '—',
@@ -871,6 +1026,19 @@ class ExpenseController extends Controller
             );
             $actor = $this->resolveExpenseActor($request, $validated);
 
+            if (isset($validated['payment_status']) && strcasecmp(trim((string)$validated['payment_status']), 'Paid') !== 0) {
+                $this->throwValidationError(
+                    'payment_status',
+                    'Expenses must be fully paid. Partial or unpaid expenses are not allowed.'
+                );
+            }
+            if (isset($validated['due_amount']) && round((float)$validated['due_amount'], 2) > 0.01) {
+                $this->throwValidationError(
+                    'due_amount',
+                    'Due amount is not allowed in the Expense module. Expenses must be fully paid.'
+                );
+            }
+
             if (!empty($paymentsList)) {
                 $totalPaid = round(array_sum(array_map(static fn($p) => round((float)$p['amount'], 2), $paymentsList)), 2);
                 if ($totalPaid > $amount + 0.01) {
@@ -879,42 +1047,48 @@ class ExpenseController extends Controller
                         'Payment amount (' . number_format($totalPaid, 2) . ') cannot exceed expense amount (' . number_format($amount, 2) . ').'
                     );
                 }
-                // Clamp any sub-cent/1-cent tolerance excess on the last payment leg so paid_amount <= amount strictly
-                // and cash_registers.expected_cash is never over-deducted.
-                if ($totalPaid > $amount) {
-                    $excess = round($totalPaid - $amount, 2);
-                    $lastIdx = count($paymentsList) - 1;
-                    $paymentsList[$lastIdx]['amount'] = max(0.0, round((float)$paymentsList[$lastIdx]['amount'] - $excess, 2));
-                    $totalPaid = $amount;
+                if ($totalPaid < $amount - 0.01) {
+                    $this->throwValidationError(
+                        'payments',
+                        'Split payment total (' . number_format($totalPaid, 2) . ') must equal the full expense amount (' . number_format($amount, 2) . '). Partial or unpaid expenses are not allowed.'
+                    );
                 }
-                $dueAmount       = max(0.0, round($amount - $totalPaid, 2));
-                $paymentStatus   = $dueAmount <= 0.001 ? 'Paid' : ($totalPaid > 0.001 ? 'Partial' : 'Unpaid');
+                // Reconcile any sub-cent/1-cent tolerance diff on the last payment leg so sum == amount strictly
+                // and cash_registers.expected_cash matches exact disbursement.
+                if (abs($totalPaid - $amount) > 0.0001) {
+                    $diff = round($amount - $totalPaid, 2);
+                    $lastIdx = count($paymentsList) - 1;
+                    $paymentsList[$lastIdx]['amount'] = max(0.0, round((float)$paymentsList[$lastIdx]['amount'] + $diff, 2));
+                }
+                $totalPaid       = $amount;
+                $dueAmount       = 0.0;
+                $paymentStatus   = 'Paid';
                 $uniqueTypes     = collect($paymentsList)->pluck('payment_type')->filter()->unique();
-                $effectiveMethod = $totalPaid <= 0.001
-                    ? 'Unpaid'
-                    : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?: ($validated['payment_method'] ?? 'Cash')));
+                $effectiveMethod = $uniqueTypes->count() > 1
+                    ? 'Split Payment'
+                    : ($uniqueTypes->first() ?: ($validated['payment_method'] ?? 'Cash'));
             } else {
                 if (isset($validated['paid_amount'])) {
-                    $totalPaid = round((float)$validated['paid_amount'], 2);
-                    if ($totalPaid > $amount + 0.01) {
+                    $submittedPaid = round((float)$validated['paid_amount'], 2);
+                    if ($submittedPaid > $amount + 0.01) {
                         $this->throwValidationError(
                             'paid_amount',
-                            'Paid amount (' . number_format($totalPaid, 2) . ') cannot exceed expense amount (' . number_format($amount, 2) . ').'
+                            'Paid amount (' . number_format($submittedPaid, 2) . ') cannot exceed expense amount (' . number_format($amount, 2) . ').'
                         );
                     }
-                    $totalPaid     = min($totalPaid, $amount);
-                    $dueAmount     = max(0.0, round($amount - $totalPaid, 2));
-                    $paymentStatus = $totalPaid <= 0.001 ? 'Unpaid' : ($dueAmount <= 0.001 ? 'Paid' : 'Partial');
-                } elseif (isset($validated['payment_status']) && strcasecmp(trim($validated['payment_status']), 'Unpaid') === 0) {
-                    $totalPaid     = 0.0;
-                    $dueAmount     = $amount;
-                    $paymentStatus = 'Unpaid';
-                } else {
-                    $totalPaid     = $amount;
-                    $dueAmount     = 0.0;
-                    $paymentStatus = 'Paid';
+                    if ($submittedPaid < $amount - 0.01) {
+                        $this->throwValidationError(
+                            'paid_amount',
+                            'Paid amount (' . number_format($submittedPaid, 2) . ') must equal expense amount (' . number_format($amount, 2) . '). Partial or unpaid expenses are not allowed.'
+                        );
+                    }
                 }
-                $effectiveMethod = $totalPaid <= 0.001 ? 'Unpaid' : (!empty($validated['payment_method']) ? $validated['payment_method'] : 'Cash');
+                $totalPaid       = $amount;
+                $dueAmount       = 0.0;
+                $paymentStatus   = 'Paid';
+                $effectiveMethod = (!empty($validated['payment_method']) && strcasecmp(trim((string)$validated['payment_method']), 'Unpaid') !== 0)
+                    ? $validated['payment_method']
+                    : 'Cash';
             }
 
             $refNo           = $this->acquireUniqueReference('expense', $validated['reference_no'] ?? null);
@@ -1068,6 +1242,9 @@ class ExpenseController extends Controller
             'expense_category_name'      => 'sometimes|required|string|max:255',
             'title'                      => 'sometimes|required|string|max:255',
             'amount'                     => 'sometimes|required|numeric|min:0.01',
+            'paid_amount'                => 'sometimes|nullable|numeric|min:0',
+            'due_amount'                 => 'sometimes|nullable|numeric|min:0',
+            'payment_status'             => 'sometimes|nullable|string|in:Paid,Partial,Unpaid',
             'payment_method'             => 'sometimes|nullable|string|max:255',
             'payment_method_id'          => 'sometimes|nullable|integer',
             'cash_register_id'           => 'sometimes|nullable|integer',
@@ -1098,7 +1275,10 @@ class ExpenseController extends Controller
                 static fn($p) => !empty($p['amount']) && (float)$p['amount'] > 0.0001
             ))
             : [];
-        unset($validated['payments']);
+        $submittedPaidParam   = $validated['paid_amount'] ?? null;
+        $submittedDueParam    = $validated['due_amount'] ?? null;
+        $submittedStatusParam = $validated['payment_status'] ?? null;
+        unset($validated['payments'], $validated['paid_amount'], $validated['due_amount'], $validated['payment_status']);
 
         if (array_key_exists('date', $validated)) {
             $validated['date'] = $this->normalizeDateTimeString($validated['date']);
@@ -1171,6 +1351,25 @@ class ExpenseController extends Controller
             $headerCashRegId = !empty($validated['cash_register_id']) ? (int)$validated['cash_register_id'] : null;
             unset($validated['cash_register_id']);
 
+            if ($submittedStatusParam !== null && strcasecmp(trim((string)$submittedStatusParam), 'Paid') !== 0) {
+                $this->throwValidationError(
+                    'payment_status',
+                    'Expenses must be fully paid. Partial or unpaid expenses are not allowed.'
+                );
+            }
+            if ($submittedDueParam !== null && round((float)$submittedDueParam, 2) > 0.01) {
+                $this->throwValidationError(
+                    'due_amount',
+                    'Due amount is not allowed in the Expense module. Expenses must be fully paid.'
+                );
+            }
+            if ($submittedPaidParam !== null && abs(round((float)$submittedPaidParam, 2) - $newAmount) > 0.01) {
+                $this->throwValidationError(
+                    'paid_amount',
+                    'Paid amount (' . number_format((float)$submittedPaidParam, 2) . ') must equal expense amount (' . number_format($newAmount, 2) . ').'
+                );
+            }
+
             if ($hasPaymentsParam) {
                 // Enforce RBAC for payment mutations inside update() while still permitting unchanged metadata edits
                 $authUser = User::resolveFromRequest($request);
@@ -1225,10 +1424,16 @@ class ExpenseController extends Controller
                         'Payment amount (' . number_format($submittedTotal, 2) . ') cannot exceed expense amount (' . number_format($newAmount, 2) . ').'
                     );
                 }
-                if ($submittedTotal > $newAmount && !empty($submittedPayments)) {
-                    $excess  = round($submittedTotal - $newAmount, 2);
+                if (empty($submittedPayments) || $submittedTotal < $newAmount - 0.01) {
+                    $this->throwValidationError(
+                        'payments',
+                        'Split payment total (' . number_format($submittedTotal, 2) . ') must equal the full expense amount (' . number_format($newAmount, 2) . '). Partial or unpaid expenses are not allowed.'
+                    );
+                }
+                if (abs($submittedTotal - $newAmount) > 0.0001 && !empty($submittedPayments)) {
+                    $diff    = round($newAmount - $submittedTotal, 2);
                     $lastIdx = count($submittedPayments) - 1;
-                    $submittedPayments[$lastIdx]['amount'] = max(0.0, round((float)$submittedPayments[$lastIdx]['amount'] - $excess, 2));
+                    $submittedPayments[$lastIdx]['amount'] = max(0.0, round((float)$submittedPayments[$lastIdx]['amount'] + $diff, 2));
                 }
 
                 // Resolve cash registers for new payment legs and verify no closed-shift cash total changes
@@ -1336,18 +1541,15 @@ class ExpenseController extends Controller
                 $validated['cash_register_id'] = $firstCashRegId;
                 $allPayments = ExpensePayment::where('expense_id', $expense->id)->get();
                 $totalPaid   = round((float)$allPayments->sum('amount'), 2);
-            } else {
-                // Protect legacy payment-less paid expenses from being wiped to 0
-                $totalPaid = $allPayments->isNotEmpty()
-                    ? round((float)$allPayments->sum('amount'), 2)
-                    : round((float)$expense->paid_amount, 2);
-
-                if ($newAmount < $totalPaid - 0.01) {
+            } elseif ($allPayments->count() > 1) {
+                $existingLegsSum = round((float)$allPayments->sum('amount'), 2);
+                if (abs($newAmount - $existingLegsSum) > 0.01) {
                     $this->throwValidationError(
-                        'amount',
-                        'Cannot reduce expense amount below already paid amount (' . number_format($totalPaid, 2) . '). Delete excess payments first.'
+                        'payments',
+                        'Please provide updated split payment legs matching the new expense amount (' . number_format($newAmount, 2) . ').'
                     );
                 }
+                $totalPaid = $newAmount;
 
                 // If warehouse changed on an expense with open-register cash legs, re-attribute registers cleanly
                 if ($warehouseChanged) {
@@ -1372,15 +1574,101 @@ class ExpenseController extends Controller
                                 $movedCash += round((float)$existingLeg->amount, 2);
                             }
                         }
-                        if ($allPayments->isEmpty() && $totalPaid > 0.001 && $accountingService->isCashPaymentType($expense->payment_method)) {
-                            $movedCash = $totalPaid;
-                        }
                         if ($newWhRegId && $movedCash > 0.001) {
                             $accountingService->adjustOpenRegisterExpectedCash((int)$newWhRegId, -$movedCash);
                         }
                         $validated['cash_register_id'] = $newWhRegId;
                     }
                 }
+            } else {
+                // Single-method expense: always synchronize the single payment leg to 100% of $newAmount
+                $beforeCashByReg = $this->extractExpenseCashByRegister($expense);
+                $existingLeg     = $allPayments->first();
+                $requestedMethod = array_key_exists('payment_method', $validated) ? trim((string)$validated['payment_method']) : '';
+                $singleMethod    = ($requestedMethod !== '' && !in_array(strtolower($requestedMethod), ['unpaid', 'split payment'], true))
+                    ? $requestedMethod
+                    : ($existingLeg?->payment_type ?: ((!empty($expense->payment_method) && !in_array(strtolower(trim((string)$expense->payment_method)), ['unpaid', 'split payment'], true))
+                        ? $expense->payment_method
+                        : 'Cash'));
+
+                $isCash   = $accountingService->isCashPaymentType($singleMethod);
+                $legRegId = null;
+                if ($isCash) {
+                    $candidateRegId = $headerCashRegId
+                        ?: ((!$warehouseChanged && $existingLeg?->cash_register_id) ? (int)$existingLeg->cash_register_id : ((!$warehouseChanged && $expense->cash_register_id) ? (int)$expense->cash_register_id : null));
+                    if ($candidateRegId && !$warehouseChanged) {
+                        $existingReg = CashRegister::lockForUpdate()->find($candidateRegId);
+                        if ($existingReg && !in_array(strtolower(trim((string)$existingReg->status)), ['open', 'opened'], true)) {
+                            $legRegId = (int)$existingReg->id;
+                        } else {
+                            $legRegId = $this->resolveActiveOpenCashRegisterId(
+                                $candidateRegId,
+                                $effectiveWhId,
+                                $effectiveWhName,
+                                $actor['user_id'],
+                                $actor['user_name'],
+                                true,
+                                $request
+                            );
+                        }
+                    } else {
+                        $legRegId = $this->resolveActiveOpenCashRegisterId(
+                            $headerCashRegId,
+                            $effectiveWhId,
+                            $effectiveWhName,
+                            $actor['user_id'],
+                            $actor['user_name'],
+                            $headerCashRegId !== null,
+                            $request
+                        );
+                    }
+                }
+
+                $afterCashByReg = ($isCash && $legRegId) ? [$legRegId => $newAmount] : [];
+                if ($regErr = $accountingService->assertCashRegisterDeltaMutable($beforeCashByReg, $afterCashByReg)) {
+                    $this->throwValidationError('amount', $regErr);
+                }
+
+                $legDate = $validated['date'] ?? $this->normalizeDateTimeString($expense->date);
+                if ($existingLeg) {
+                    $existingLeg->update([
+                        'cash_register_id' => $legRegId,
+                        'payment_date'     => $legDate,
+                        'payment_type'     => $singleMethod,
+                        'amount'           => $newAmount,
+                        'received_amount'  => $newAmount,
+                        'notes'            => $validated['details'] ?? $existingLeg->notes,
+                    ]);
+                } else {
+                    ExpensePayment::create([
+                        'expense_id'       => $expense->id,
+                        'cash_register_id' => $legRegId,
+                        'reference_no'     => $this->generateUniqueExpensePaymentRef($expense->reference_no, 1),
+                        'payment_date'     => $legDate,
+                        'payment_time'     => date('h:i A'),
+                        'payment_type'     => $singleMethod,
+                        'amount'           => $newAmount,
+                        'received_amount'  => $newAmount,
+                        'change_amount'    => 0,
+                        'notes'            => $validated['details'] ?? ($expense->details ?? 'Initial disbursement'),
+                        'created_by'       => $actor['user_name'],
+                        'user_id'          => $actor['user_id'],
+                        'user_name'        => $actor['user_name'],
+                        'user_role'        => $actor['user_role'],
+                    ]);
+                }
+
+                $allRegIds = array_unique(array_merge(array_keys($beforeCashByReg), array_keys($afterCashByReg)));
+                foreach ($allRegIds as $rId) {
+                    $delta = round(($beforeCashByReg[$rId] ?? 0.0) - ($afterCashByReg[$rId] ?? 0.0), 2);
+                    if (abs($delta) > 0.001) {
+                        $accountingService->adjustOpenRegisterExpectedCash((int)$rId, $delta);
+                    }
+                }
+
+                $validated['cash_register_id'] = $legRegId;
+                $allPayments = ExpensePayment::where('expense_id', $expense->id)->get();
+                $totalPaid   = $newAmount;
             }
 
             $validated['created_by'] = $actor['user_name'];
@@ -1390,12 +1678,13 @@ class ExpenseController extends Controller
 
             $expense->update($validated);
 
-            $newDue           = max(0.0, round((float)$expense->amount - $totalPaid, 2));
-            $newStatus        = $totalPaid <= 0.001 ? 'Unpaid' : ($newDue <= 0.001 ? 'Paid' : 'Partial');
+            $totalPaid        = round((float)$expense->amount, 2);
+            $newDue           = 0.0;
+            $newStatus        = 'Paid';
             $uniqueTypes      = $allPayments->pluck('payment_type')->filter()->unique();
-            $newPaymentMethod = $totalPaid <= 0.001
-                ? 'Unpaid'
-                : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?: $expense->payment_method));
+            $newPaymentMethod = ($allPayments->count() > 1 || $uniqueTypes->count() > 1)
+                ? 'Split Payment'
+                : ($uniqueTypes->first() ?: ($expense->payment_method ?: 'Cash'));
 
             $expense->update([
                 'paid_amount'    => $totalPaid,
@@ -1565,6 +1854,12 @@ class ExpenseController extends Controller
             }
 
             $this->assertExpenseOutletAccess($request, $expense->warehouse_id);
+
+            DB::rollBack();
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Expenses are always fully paid. Due payments are disabled; edit the expense to change split payment methods.',
+            ], 422);
 
             // Preserve legacy payment-less paid balance before adding new legs so summing ExpensePayment never wipes it.
             if ($expense->payments->isEmpty() && (float)$expense->paid_amount > 0.001) {
@@ -1788,6 +2083,12 @@ class ExpenseController extends Controller
             }
 
             $this->assertExpenseOutletAccess($request, $expense->warehouse_id);
+
+            DB::rollBack();
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Expenses are always fully paid. Deleting individual payments into a due balance is disabled; edit the expense to change split payment methods.',
+            ], 422);
 
             $targetRegId = $payment->cash_register_id
                 ? (int)$payment->cash_register_id

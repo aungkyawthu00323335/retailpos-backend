@@ -177,6 +177,7 @@ class SaleReturnSeeder extends Seeder
                 'status' => 'Completed',
                 'tax_rate' => 0.0,
                 'tax_amount' => 0.0,
+                'line_tax_total' => 0.0,
                 'discount' => 0.0,
                 'shipping' => 0.0,
                 'subtotal' => $lineSubtotal,

@@ -242,6 +242,65 @@ class TransferController extends Controller
         return null;
     }
 
+    private function isActiveFilterValue($value): bool
+    {
+        $v = trim((string) ($value ?? ''));
+        return $v !== '' && strcasecmp($v, 'all') !== 0;
+    }
+
+    private function escapeLike(string $value): string
+    {
+        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
+    }
+
+    /**
+     * Normalize search input into up to 6 non-empty whitespace-delimited tokens,
+     * stripping zero-width artifacts and non-breaking spaces.
+     *
+     * @return array<int, string>
+     */
+    private function normalizeSearchTokens(string $rawSearch): array
+    {
+        $cleaned = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $rawSearch) ?? $rawSearch;
+        $cleaned = str_replace("\xC2\xA0", ' ', $cleaned);
+        $cleaned = trim($cleaned);
+        if ($cleaned === '') {
+            return [];
+        }
+        $tokens = preg_split('/\s+/u', $cleaned, -1, PREG_SPLIT_NO_EMPTY);
+        if (!is_array($tokens)) {
+            return [];
+        }
+        return array_slice($tokens, 0, 6);
+    }
+
+    private function resolveTransferSortColumn(string $rawSort, string $default = 'date'): string
+    {
+        static $sortMap = [
+            'id' => 'id',
+            'reference' => 'reference_no',
+            'reference_no' => 'reference_no',
+            'fromWarehouse' => 'from_warehouse',
+            'from_warehouse' => 'from_warehouse',
+            'toWarehouse' => 'to_warehouse',
+            'to_warehouse' => 'to_warehouse',
+            'date' => 'date',
+            'items' => 'items_count',
+            'items_count' => 'items_count',
+            'total_quantity' => 'total_quantity',
+            'shipping' => 'shipping_charge',
+            'shipping_charge' => 'shipping_charge',
+            'shippingStatus' => 'shipping_charge',
+            'shipping_status' => 'shipping_charge',
+            'shipping_payment_status' => 'shipping_charge',
+            'status' => 'status',
+            'createdBy' => 'created_by',
+            'created_by' => 'created_by',
+            'created_at' => 'created_at',
+        ];
+        return $sortMap[trim($rawSort)] ?? $default;
+    }
+
     private function buildFilteredQuery(Request $request, bool $noItems = false)
     {
         $accounting = app(PurchaseAccountingService::class);
@@ -261,95 +320,208 @@ class TransferController extends Controller
             ]);
         }
 
+        // Strict RBAC outlet isolation: non-null empty or sentinel [-1] MUST return 0 rows
         $allowed = $accounting->extractAllowedOutletIds($request);
-        if (!empty($allowed)) {
-            $query->where(function ($q) use ($allowed) {
-                $q->whereIn('from_warehouse_id', $allowed)->orWhereIn('to_warehouse_id', $allowed);
-            });
+        if ($allowed !== null) {
+            if (empty($allowed) || in_array(-1, $allowed, true)) {
+                $query->whereRaw('1 = 0');
+            } else {
+                $query->where(function ($q) use ($allowed) {
+                    $q->whereIn('from_warehouse_id', $allowed)
+                      ->orWhereIn('to_warehouse_id', $allowed);
+                });
+            }
         }
 
         $whInput = $request->filled('warehouse_id') ? $request->input('warehouse_id') : $request->input('warehouse');
-        if (!empty($whInput) && $whInput !== 'All') {
+        if ($this->isActiveFilterValue($whInput)) {
             $wh = trim((string) $whInput);
             $query->where(function ($q) use ($wh) {
                 if (is_numeric($wh)) {
-                    $q->where('from_warehouse_id', (int)$wh)->orWhere('to_warehouse_id', (int)$wh);
+                    $q->where('from_warehouse_id', (int) $wh)
+                      ->orWhere('to_warehouse_id', (int) $wh);
                 } else {
-                    $q->where('from_warehouse', $wh)->orWhere('to_warehouse', $wh);
+                    $whLower = mb_strtolower($wh, 'UTF-8');
+                    $q->whereRaw("LOWER(TRIM(COALESCE(from_warehouse, ''))) = ?", [$whLower])
+                      ->orWhereRaw("LOWER(TRIM(COALESCE(to_warehouse, ''))) = ?", [$whLower]);
                 }
             });
         }
 
-        $fromWh = $request->filled('from_warehouse_id') ? $request->input('from_warehouse_id') : $request->input('from_warehouse');
-        if (!empty($fromWh) && $fromWh !== 'All') {
+        $fromWhInput = $request->filled('from_warehouse_id') ? $request->input('from_warehouse_id') : $request->input('from_warehouse');
+        if ($this->isActiveFilterValue($fromWhInput)) {
+            $fromWh = trim((string) $fromWhInput);
             if (is_numeric($fromWh)) {
-                $query->where('from_warehouse_id', (int)$fromWh);
+                $query->where('from_warehouse_id', (int) $fromWh);
             } else {
-                $query->where('from_warehouse', $fromWh);
+                $query->whereRaw("LOWER(TRIM(COALESCE(from_warehouse, ''))) = ?", [mb_strtolower($fromWh, 'UTF-8')]);
             }
         }
 
-        $toWh = $request->filled('to_warehouse_id') ? $request->input('to_warehouse_id') : $request->input('to_warehouse');
-        if (!empty($toWh) && $toWh !== 'All') {
+        $toWhInput = $request->filled('to_warehouse_id') ? $request->input('to_warehouse_id') : $request->input('to_warehouse');
+        if ($this->isActiveFilterValue($toWhInput)) {
+            $toWh = trim((string) $toWhInput);
             if (is_numeric($toWh)) {
-                $query->where('to_warehouse_id', (int)$toWh);
+                $query->where('to_warehouse_id', (int) $toWh);
             } else {
-                $query->where('to_warehouse', $toWh);
+                $query->whereRaw("LOWER(TRIM(COALESCE(to_warehouse, ''))) = ?", [mb_strtolower($toWh, 'UTF-8')]);
             }
         }
 
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $query->where('status', $request->input('status'));
+        $statusInput = $request->input('status');
+        if ($this->isActiveFilterValue($statusInput)) {
+            $query->whereRaw("LOWER(TRIM(COALESCE(status, ''))) = ?", [mb_strtolower(trim((string) $statusInput), 'UTF-8')]);
         }
 
-        $userFilter = $request->input('created_by') ?: $request->input('user');
-        if (!empty($userFilter) && $userFilter !== 'All') {
-            $cb = trim((string)$userFilter);
-            $query->where(function ($q) use ($cb) {
-                $q->where('created_by', $cb)
-                  ->orWhere('created_by', 'like', $cb . ' (%')
-                  ->orWhere('user_name', $cb);
+        $shipStatusInput = $request->filled('shipping_status')
+            ? $request->input('shipping_status')
+            : $request->input('shipping_payment_status');
+        if ($this->isActiveFilterValue($shipStatusInput)) {
+            $shipStatus = mb_strtolower(trim((string) $shipStatusInput), 'UTF-8');
+            if ($shipStatus === 'free') {
+                $query->where(function ($q) {
+                    $q->whereNull('shipping_charge')->orWhere('shipping_charge', '<=', 0);
+                });
+            } elseif ($shipStatus === 'paid') {
+                $query->where('shipping_charge', '>', 0);
+            } else {
+                $query->whereRaw('1 = 0');
+            }
+        }
+
+        $userFilter = $request->filled('created_by') ? $request->input('created_by') : $request->input('user');
+        if ($this->isActiveFilterValue($userFilter)) {
+            $cbLower = mb_strtolower(trim((string) $userFilter), 'UTF-8');
+            $escapedPrefix = $this->escapeLike($cbLower) . ' (%';
+            $query->where(function ($q) use ($cbLower, $escapedPrefix) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(created_by, ''))) = ?", [$cbLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(user_name, ''))) = ?", [$cbLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(created_by, ''))) LIKE ? ESCAPE '!'", [$escapedPrefix]);
             });
         }
-        if ($request->filled('user_id') && $request->input('user_id') !== 'All') {
-            $query->where('user_id', (int)$request->input('user_id'));
+
+        $userIdInput = $request->input('user_id');
+        if ($this->isActiveFilterValue($userIdInput) && is_numeric(trim((string) $userIdInput))) {
+            $query->where('user_id', (int) trim((string) $userIdInput));
         }
 
         $df = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
         $dt = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
-        $accounting->applyDateRangeFilter($query, $df ? (string)$df : null, $dt ? (string)$dt : null, 'date');
+        $accounting->applyDateRangeFilter(
+            $query,
+            $df !== null && trim((string) $df) !== '' ? trim((string) $df) : null,
+            $dt !== null && trim((string) $dt) !== '' ? trim((string) $dt) : null,
+            'date'
+        );
 
         if ($request->filled('search')) {
-            $search = trim((string) $request->input('search'));
-            $cleanSearch = preg_replace('/[-_ ]/', '', $search);
-            $altHyphen = str_replace('_', '-', $search);
-            $altUnderscore = str_replace('-', '_', $search);
-            $query->where(function ($q) use ($search, $cleanSearch, $altHyphen, $altUnderscore) {
-                if (preg_match('/^(TR|TRF)[-_]/i', $search)) {
-                    $q->where('reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altHyphen}%");
-                    }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altUnderscore}%");
-                    }
-                } else {
-                    $q->where('reference_no', 'like', "%{$search}%");
-                    if (!empty($cleanSearch)) {
-                        $q->orWhereRaw("REPLACE(REPLACE(reference_no, '_', ''), '-', '') LIKE ?", ["%{$cleanSearch}%"]);
-                    }
-                    $q->orWhere('from_warehouse', 'like', "%{$search}%")
-                      ->orWhere('to_warehouse', 'like', "%{$search}%")
-                      ->orWhere('notes', 'like', "%{$search}%")
-                      ->orWhere('created_by', 'like', "%{$search}%")
-                      ->orWhere('user_name', 'like', "%{$search}%")
-                      ->orWhere('user_role', 'like', "%{$search}%")
-                      ->orWhereHas('items', function ($iq) use ($search) {
-                          $iq->where('product_name', 'like', "%{$search}%")
-                             ->orWhere('product_code', 'like', "%{$search}%");
-                      });
+            $tokens = $this->normalizeSearchTokens((string) $request->input('search'));
+            foreach ($tokens as $token) {
+                // Explicit #ID token (e.g. "#1" or "#29999"): match exact PK or literal "#1" in ref/notes
+                // so "#1" never falsely matches every row in November ("2026-11-...").
+                if (preg_match('/^#(\d+)$/', $token, $hashIdMatch)) {
+                    $explicitId = (int) $hashIdMatch[1];
+                    $literalHashLike = '%' . $this->escapeLike(mb_strtolower($token, 'UTF-8')) . '%';
+                    $query->where(function ($q) use ($explicitId, $literalHashLike) {
+                        $q->where('id', $explicitId)
+                          ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$literalHashLike])
+                          ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ? ESCAPE '!'", [$literalHashLike]);
+                    });
+                    continue;
                 }
-            });
+
+                $trimmed = ltrim($token, '#');
+                if ($trimmed === '') {
+                    $trimmed = $token;
+                }
+                $lower = mb_strtolower($trimmed, 'UTF-8');
+                $escapedLike = '%' . $this->escapeLike($lower) . '%';
+                $compact = preg_replace('/[-_\s]/u', '', $lower) ?? $lower;
+                $escapedCompactLike = ($compact !== '' && $compact !== $lower)
+                    ? ('%' . $this->escapeLike($compact) . '%')
+                    : null;
+
+                $refDigits = null;
+                if (preg_match('/^(?:tr|trf|tk)[-_]?0*(\d+)$/i', $trimmed, $refMatch)) {
+                    $stripped = ltrim($refMatch[1], '0');
+                    $refDigits = $stripped === '' ? '0' : $stripped;
+                }
+
+                $isoDateFromDmy = null;
+                if (preg_match('/^(\d{2})[-\/](\d{2})[-\/](\d{4})$/', $trimmed, $dateMatch)) {
+                    $isoDateFromDmy = "{$dateMatch[3]}-{$dateMatch[2]}-{$dateMatch[1]}";
+                }
+
+                $exactId = preg_match('/^\d+$/', $trimmed) ? (int) $trimmed : null;
+                $numericAmount = preg_match('/^\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^\d+(?:\.\d+)?$/', $trimmed)
+                    ? (float) str_replace(',', '', $trimmed)
+                    : null;
+
+                $query->where(function ($q) use (
+                    $trimmed,
+                    $lower,
+                    $escapedLike,
+                    $escapedCompactLike,
+                    $refDigits,
+                    $isoDateFromDmy,
+                    $exactId,
+                    $numericAmount
+                ) {
+                    $q->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$escapedLike]);
+                    if ($escapedCompactLike !== null) {
+                        $q->orWhereRaw(
+                            "LOWER(REPLACE(REPLACE(COALESCE(reference_no, ''), '_', ''), '-', '')) LIKE ? ESCAPE '!'",
+                            [$escapedCompactLike]
+                        );
+                    }
+                    if ($refDigits !== null) {
+                        $escDigits = $this->escapeLike($refDigits);
+                        $q->orWhere(function ($rq) use ($escDigits) {
+                            $rq->where(function ($pq) {
+                                $pq->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE 'tr%'")
+                                   ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE 'tk%'");
+                            })->where(function ($dq) use ($escDigits) {
+                                $dq->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%0' . $escDigits])
+                                   ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%!_' . $escDigits])
+                                   ->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", ['%-' . $escDigits]);
+                            });
+                        });
+                    }
+
+                    $q->orWhereRaw("LOWER(COALESCE(from_warehouse, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(to_warehouse, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(date, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(status, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(received_by, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(receiving_notes, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(created_by, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(user_name, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereRaw("LOWER(COALESCE(user_role, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                      ->orWhereHas('items', function ($iq) use ($escapedLike) {
+                          $iq->whereRaw("LOWER(COALESCE(product_name, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                             ->orWhereRaw("LOWER(COALESCE(product_code, '')) LIKE ? ESCAPE '!'", [$escapedLike])
+                             ->orWhereRaw("LOWER(COALESCE(variant_name, '')) LIKE ? ESCAPE '!'", [$escapedLike]);
+                      });
+
+                    if ($isoDateFromDmy !== null) {
+                        $q->orWhere('date', 'like', $isoDateFromDmy . '%');
+                    }
+                    if ($exactId !== null) {
+                        $q->orWhere('id', $exactId);
+                    }
+                    if ($numericAmount !== null) {
+                        $q->orWhereBetween('shipping_charge', [$numericAmount - 0.005, $numericAmount + 0.005]);
+                    }
+                    if ($lower === 'free' || $trimmed === 'အခမဲ့') {
+                        $q->orWhere(function ($sq) {
+                            $sq->whereNull('shipping_charge')->orWhere('shipping_charge', '<=', 0);
+                        });
+                    } elseif ($lower === 'paid' || $trimmed === 'ပေးချေပြီး') {
+                        $q->orWhere('shipping_charge', '>', 0);
+                    }
+                });
+            }
         }
 
         return $query;
@@ -357,23 +529,25 @@ class TransferController extends Controller
 
     private function hasActiveFilters(Request $request): bool
     {
-        return ($request->filled('warehouse') && $request->input('warehouse') !== 'All')
-            || $request->filled('warehouse_id')
-            || ($request->filled('from_warehouse') && $request->input('from_warehouse') !== 'All')
-            || $request->filled('from_warehouse_id')
-            || ($request->filled('to_warehouse') && $request->input('to_warehouse') !== 'All')
-            || $request->filled('to_warehouse_id')
-            || ($request->filled('status') && $request->input('status') !== 'All')
-            || ($request->filled('created_by') && $request->input('created_by') !== 'All')
-            || ($request->filled('user') && $request->input('user') !== 'All')
-            || $request->filled('user_id')
-            || $request->filled('from_date')
-            || $request->filled('date_from')
-            || $request->filled('start_date')
-            || $request->filled('to_date')
-            || $request->filled('date_to')
-            || $request->filled('end_date')
-            || $request->filled('search');
+        return $this->isActiveFilterValue($request->input('warehouse'))
+            || $this->isActiveFilterValue($request->input('warehouse_id'))
+            || $this->isActiveFilterValue($request->input('from_warehouse'))
+            || $this->isActiveFilterValue($request->input('from_warehouse_id'))
+            || $this->isActiveFilterValue($request->input('to_warehouse'))
+            || $this->isActiveFilterValue($request->input('to_warehouse_id'))
+            || $this->isActiveFilterValue($request->input('status'))
+            || $this->isActiveFilterValue($request->input('shipping_status'))
+            || $this->isActiveFilterValue($request->input('shipping_payment_status'))
+            || $this->isActiveFilterValue($request->input('created_by'))
+            || $this->isActiveFilterValue($request->input('user'))
+            || $this->isActiveFilterValue($request->input('user_id'))
+            || trim((string) ($request->input('from_date') ?? '')) !== ''
+            || trim((string) ($request->input('date_from') ?? '')) !== ''
+            || trim((string) ($request->input('start_date') ?? '')) !== ''
+            || trim((string) ($request->input('to_date') ?? '')) !== ''
+            || trim((string) ($request->input('date_to') ?? '')) !== ''
+            || trim((string) ($request->input('end_date') ?? '')) !== ''
+            || !empty($this->normalizeSearchTokens((string) ($request->input('search') ?? '')));
     }
     /**
      * Generate next sequential transfer reference code (e.g. TK_0010001).
@@ -390,28 +564,9 @@ class TransferController extends Controller
 
         $query = $this->buildFilteredQuery($request, true);
 
-        $sortMap = [
-            'id' => 'id',
-            'reference' => 'reference_no',
-            'reference_no' => 'reference_no',
-            'fromWarehouse' => 'from_warehouse',
-            'from_warehouse' => 'from_warehouse',
-            'toWarehouse' => 'to_warehouse',
-            'to_warehouse' => 'to_warehouse',
-            'date' => 'date',
-            'items' => 'items_count',
-            'items_count' => 'items_count',
-            'total_quantity' => 'total_quantity',
-            'shipping' => 'shipping_charge',
-            'shipping_charge' => 'shipping_charge',
-            'status' => 'status',
-            'createdBy' => 'created_by',
-            'created_by' => 'created_by',
-            'created_at' => 'created_at',
-        ];
-        $rawSort = (string)$request->input('sort_by', 'id');
-        $sortColumn = $sortMap[$rawSort] ?? 'id';
-        $sortDirection = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
+        $rawSort = (string) $request->input('sort_by', 'id');
+        $sortColumn = $this->resolveTransferSortColumn($rawSort, 'id');
+        $sortDirection = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
         $query->orderBy($sortColumn, $sortDirection);
         if ($sortColumn !== 'id') {
             $query->orderBy('id', $sortDirection);
@@ -433,29 +588,39 @@ class TransferController extends Controller
             fputcsv($output, ['Stock Transfers Export']);
             fputcsv($output, ['Generated At', date('Y-m-d H:i:s')]);
             $filterMeta = [];
-            if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-                $filterMeta[] = ['Warehouse', $request->input('warehouse')];
+            $whMeta = $request->filled('warehouse_id') ? $request->input('warehouse_id') : $request->input('warehouse');
+            if ($this->isActiveFilterValue($whMeta)) {
+                $filterMeta[] = ['Warehouse', trim((string) $whMeta)];
             }
-            if ($request->filled('from_warehouse') && $request->input('from_warehouse') !== 'All') {
-                $filterMeta[] = ['From Warehouse', $request->input('from_warehouse')];
+            $fromWhMeta = $request->filled('from_warehouse_id') ? $request->input('from_warehouse_id') : $request->input('from_warehouse');
+            if ($this->isActiveFilterValue($fromWhMeta)) {
+                $filterMeta[] = ['From Warehouse', trim((string) $fromWhMeta)];
             }
-            if ($request->filled('to_warehouse') && $request->input('to_warehouse') !== 'All') {
-                $filterMeta[] = ['To Warehouse', $request->input('to_warehouse')];
+            $toWhMeta = $request->filled('to_warehouse_id') ? $request->input('to_warehouse_id') : $request->input('to_warehouse');
+            if ($this->isActiveFilterValue($toWhMeta)) {
+                $filterMeta[] = ['To Warehouse', trim((string) $toWhMeta)];
             }
-            if ($request->filled('status') && $request->input('status') !== 'All') {
-                $filterMeta[] = ['Status', $request->input('status')];
+            if ($this->isActiveFilterValue($request->input('status'))) {
+                $filterMeta[] = ['Status', trim((string) $request->input('status'))];
             }
-            $uFilter = $request->input('created_by') ?: $request->input('user');
-            if (!empty($uFilter) && $uFilter !== 'All') {
-                $filterMeta[] = ['Created By', $uFilter];
+            $shipStatusMeta = $request->filled('shipping_status')
+                ? $request->input('shipping_status')
+                : $request->input('shipping_payment_status');
+            if ($this->isActiveFilterValue($shipStatusMeta)) {
+                $filterMeta[] = ['Shipping Status', trim((string) $shipStatusMeta)];
             }
-            $fDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
-            $tDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
-            if (!empty($fDate) || !empty($tDate)) {
-                $filterMeta[] = ['Date Range', trim(($fDate ?: 'Start') . ' to ' . ($tDate ?: 'End'))];
+            $uFilter = $request->filled('created_by') ? $request->input('created_by') : $request->input('user');
+            if ($this->isActiveFilterValue($uFilter)) {
+                $filterMeta[] = ['Created By', trim((string) $uFilter)];
             }
-            if ($request->filled('search')) {
-                $filterMeta[] = ['Search', $request->input('search')];
+            $fDate = trim((string) ($request->input('from_date') ?: ($request->input('date_from') ?: ($request->input('start_date') ?: ''))));
+            $tDate = trim((string) ($request->input('to_date') ?: ($request->input('date_to') ?: ($request->input('end_date') ?: ''))));
+            if ($fDate !== '' || $tDate !== '') {
+                $filterMeta[] = ['Date Range', trim(($fDate !== '' ? $fDate : 'Start') . ' to ' . ($tDate !== '' ? $tDate : 'End'))];
+            }
+            $searchMeta = trim((string) ($request->input('search') ?? ''));
+            if ($searchMeta !== '') {
+                $filterMeta[] = ['Search', $searchMeta];
             }
             foreach ($filterMeta as $fm) {
                 fputcsv($output, [$fm[0], $this->escapeCsvCell($fm[1])]);
@@ -465,27 +630,31 @@ class TransferController extends Controller
             fputcsv($output, [
                 'SN', 'Reference No', 'From Warehouse', 'To Warehouse',
                 'Status', 'Items Count', 'Total Quantity', 'Shipping Charge',
-                'Created By', 'User Role', 'Date', 'Time', 'Notes'
+                'Shipping Status', 'Created By', 'User Role', 'Date', 'Time', 'Notes'
             ]);
 
             $sn = 1;
+            $totalItemsCount = 0;
             $totalQty = 0.0;
             $totalShipping = 0.0;
             $flushCount = 0;
 
             foreach ($query->toBase()->cursor() as $t) {
-                $qty = (float)$t->total_quantity;
-                $shipping = (float)$t->shipping_charge;
+                $itemsCount = (int) ($t->items_count ?: 0);
+                $qty = (float) $t->total_quantity;
+                $shipping = (float) $t->shipping_charge;
+                $shippingStatusLabel = $shipping <= 0 ? 'Free' : 'Paid';
+                $totalItemsCount += $itemsCount;
                 $totalQty += $qty;
                 $totalShipping += $shipping;
 
                 $userName = $t->user_name ?: ($t->created_by ?: 'System');
                 $userRole = $t->user_role ?: 'Warehouse Staff';
 
-                $dateOnly = $t->date ? explode(' ', trim($t->date))[0] : '';
+                $dateOnly = $t->date ? explode(' ', trim((string) $t->date))[0] : '';
                 $timeStr = $t->transfer_time ?: '';
                 if (empty($timeStr) && $t->created_at) {
-                    $timeStr = date('H:i:s', strtotime($t->created_at));
+                    $timeStr = date('H:i:s', strtotime((string) $t->created_at));
                 }
 
                 fputcsv($output, [
@@ -494,13 +663,14 @@ class TransferController extends Controller
                     $this->escapeCsvCell($t->from_warehouse),
                     $this->escapeCsvCell($t->to_warehouse),
                     $this->escapeCsvCell($t->status),
-                    $t->items_count ?: 0,
+                    $itemsCount,
                     number_format($qty, 2, '.', ''),
                     number_format($shipping, 2, '.', ''),
+                    $shippingStatusLabel,
                     $this->escapeCsvCell($userName),
                     $this->escapeCsvCell($userRole),
-                    $dateOnly,
-                    $timeStr,
+                    $this->escapeCsvCell($dateOnly),
+                    $this->escapeCsvCell($timeStr),
                     $this->escapeCsvCell($t->notes ?: ''),
                 ]);
 
@@ -510,10 +680,20 @@ class TransferController extends Controller
             }
 
             fputcsv($output, [
-                'TOTAL', ($sn - 1) . ' Transfers', '—', '—', '—', '—',
+                'TOTAL',
+                ($sn - 1) . ' Transfers',
+                '—',
+                '—',
+                '—',
+                $totalItemsCount,
                 number_format($totalQty, 2, '.', ''),
                 number_format($totalShipping, 2, '.', ''),
-                '—', '—', '—', '—', '—'
+                '—',
+                '—',
+                '—',
+                '—',
+                '—',
+                '—',
             ]);
 
             fclose($output);
@@ -531,27 +711,8 @@ class TransferController extends Controller
 
         $query = $this->buildFilteredQuery($request, $noItems);
 
-        $sortMap = [
-            'id' => 'id',
-            'reference' => 'reference_no',
-            'reference_no' => 'reference_no',
-            'fromWarehouse' => 'from_warehouse',
-            'from_warehouse' => 'from_warehouse',
-            'toWarehouse' => 'to_warehouse',
-            'to_warehouse' => 'to_warehouse',
-            'date' => 'date',
-            'items' => 'items_count',
-            'items_count' => 'items_count',
-            'total_quantity' => 'total_quantity',
-            'shipping' => 'shipping_charge',
-            'shipping_charge' => 'shipping_charge',
-            'status' => 'status',
-            'createdBy' => 'created_by',
-            'created_by' => 'created_by',
-            'created_at' => 'created_at',
-        ];
         $rawSort = (string) $request->input('sort_by', 'date');
-        $sortBy = $sortMap[$rawSort] ?? 'date';
+        $sortBy = $this->resolveTransferSortColumn($rawSort, 'date');
         $sortOrder = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
 
         $orderedQuery = (clone $query)->orderBy($sortBy, $sortOrder);
@@ -676,11 +837,16 @@ class TransferController extends Controller
                 $clean = preg_replace('/^(?:TR_|TR-)/', '', $ref);
                 $exp = $expenseByTransferId[(int)$t->id] ?? ($expenseMap[$ref] ?? ($expenseMap[$clean] ?? ($expenseMap['EXP_TRF-' . $ref] ?? null)));
 
+                $expMethod = $exp ? trim((string) ($exp->payment_method ?? '')) : '';
+                $normalizedMethod = ($expMethod !== '' && strtolower($expMethod) !== 'unpaid' && strtoupper($expMethod) !== 'N/A')
+                    ? $expMethod
+                    : 'Cash';
+
                 $arr['payments'] = $noItems ? [] : ($exp ? ($exp->payments ?? []) : []);
-                $arr['shipping_paid'] = $exp ? (float) $exp->paid_amount : 0.0;
-                $arr['shipping_due'] = $exp ? (float) $exp->due_amount : $charge;
-                $arr['shipping_payment_status'] = $exp ? $exp->payment_status : 'Unpaid';
-                $arr['payment_method'] = $exp ? ($exp->payment_method ?: ($arr['shipping_paid'] > 0 ? 'Cash' : 'Unpaid')) : 'Unpaid';
+                $arr['shipping_paid'] = $charge;
+                $arr['shipping_due'] = 0.0;
+                $arr['shipping_payment_status'] = 'Paid';
+                $arr['payment_method'] = $normalizedMethod;
                 return $this->maskTransferCostFields($arr, $canViewCost);
             });
         };
@@ -737,14 +903,25 @@ class TransferController extends Controller
         $expense = $this->findLinkedShippingExpense($transfer);
         $canViewCost = app(PurchaseAccountingService::class)->canViewCost($request);
 
+        $charge = round((float)$transfer->shipping_charge, 2);
         $transferData = $transfer->toArray();
-        $transferData['payments'] = $expense ? $expense->payments : [];
-        $transferData['shipping_paid'] = $expense ? (float)$expense->paid_amount : 0.0;
-        $transferData['shipping_due'] = $expense ? (float)$expense->due_amount : (float)$transfer->shipping_charge;
-        $transferData['shipping_payment_status'] = $expense ? $expense->payment_status : ($transfer->shipping_charge <= 0 ? 'Free' : 'Unpaid');
-        $transferData['payment_method'] = $expense
-            ? ($expense->payment_method ?: ($transferData['shipping_paid'] > 0 ? 'Cash' : 'Unpaid'))
-            : ($transfer->shipping_charge <= 0 ? 'N/A' : 'Unpaid');
+        if ($charge <= 0.001) {
+            $transferData['payments'] = [];
+            $transferData['shipping_paid'] = 0.0;
+            $transferData['shipping_due'] = 0.0;
+            $transferData['shipping_payment_status'] = 'Free';
+            $transferData['payment_method'] = 'N/A';
+        } else {
+            $expMethod = $expense ? trim((string)($expense->payment_method ?? '')) : '';
+            $normalizedMethod = ($expMethod !== '' && strtolower($expMethod) !== 'unpaid' && strtoupper($expMethod) !== 'N/A')
+                ? $expMethod
+                : 'Cash';
+            $transferData['payments'] = $expense ? $expense->payments : [];
+            $transferData['shipping_paid'] = $charge;
+            $transferData['shipping_due'] = 0.0;
+            $transferData['shipping_payment_status'] = 'Paid';
+            $transferData['payment_method'] = $normalizedMethod;
+        }
 
         $transferData = $this->maskTransferCostFields($transferData, $canViewCost);
 
@@ -1217,21 +1394,61 @@ class TransferController extends Controller
                 $this->assertCumulativeSourceStock((int)$fromWarehouseId, $resolvedLines);
             }
 
-            $shippingCharge = round((float)($validated['shipping_charge'] ?? 0), 2);
-            $paymentsList   = array_values(array_filter(
+            $shippingCharge   = round((float)($validated['shipping_charge'] ?? 0), 2);
+            $hasPaymentsParam = $request->has('payments') && is_array($request->input('payments'));
+            $paymentsList     = array_values(array_filter(
                 $validated['payments'] ?? [],
                 static fn($p) => !empty($p['amount']) && (float)$p['amount'] > 0.0001
             ));
-            $totalPaid = round(array_sum(array_map(static fn($p) => (float)$p['amount'], $paymentsList)), 2);
+            $totalPaid = round(array_sum(array_map(static fn($p) => round((float)$p['amount'], 2), $paymentsList)), 2);
 
             if ($shippingCharge <= 0.001 && $totalPaid > 0.001) {
                 $this->throwValidationError('payments', 'Cannot attach shipping payments when shipping charge is zero.');
             }
-            if (!in_array($transferStatus, ['Sent', 'Completed'], true) && $totalPaid > 0.001) {
-                $this->throwValidationError('payments', 'Cannot record shipping payments while stock transfer status is Pending. Dispatch or complete the transfer first.');
-            }
-            if ($shippingCharge > 0.001 && $totalPaid > $shippingCharge + 0.01) {
-                $this->throwValidationError('payments', 'Shipping payments cannot exceed the total shipping charge.');
+
+            if ($shippingCharge > 0.001) {
+                if ($request->filled('shipping_due') && round((float)$request->input('shipping_due'), 2) > 0.01) {
+                    $this->throwValidationError('shipping_due', 'Due amount is not allowed in the Transfer module. Shipping charges must be paid in full.');
+                }
+                if ($request->filled('shipping_payment_status')) {
+                    $reqPayStatus = strtolower(trim((string)$request->input('shipping_payment_status')));
+                    if (!in_array($reqPayStatus, ['paid', 'free'], true)) {
+                        $this->throwValidationError('shipping_payment_status', 'Stock transfer shipping must be paid in full. Partial or unpaid status is not allowed.');
+                    }
+                }
+
+                if ($hasPaymentsParam) {
+                    if (in_array($transferStatus, ['Sent', 'Completed'], true) && empty($paymentsList)) {
+                        $this->throwValidationError('payments', 'Stock transfer shipping must be paid in full. Partial or unpaid due balances are not allowed.');
+                    }
+                    if (!empty($paymentsList)) {
+                        if ($totalPaid > $shippingCharge + 0.01) {
+                            $this->throwValidationError('payments', 'Shipping payments cannot exceed the total shipping charge.');
+                        }
+                        if ($totalPaid < $shippingCharge - 0.01) {
+                            $this->throwValidationError('payments', 'Stock transfer shipping must be paid in full. Partial or unpaid due balances are not allowed.');
+                        }
+                    }
+                } elseif (in_array($transferStatus, ['Sent', 'Completed'], true)) {
+                    $defaultMethod = trim((string)($validated['payment_method'] ?? 'Cash'));
+                    if ($defaultMethod === '' || strtolower($defaultMethod) === 'unpaid' || strtolower($defaultMethod) === 'split payment' || strtoupper($defaultMethod) === 'N/A') {
+                        $defaultMethod = 'Cash';
+                    }
+                    $paymentsList = [[
+                        'amount'           => $shippingCharge,
+                        'payment_type'     => $defaultMethod,
+                        'payment_date'     => $validated['date'] ?? null,
+                        'payment_time'     => $validated['transfer_time'] ?? null,
+                        'cash_register_id' => $validated['cash_register_id'] ?? null,
+                    ]];
+                    $totalPaid = $shippingCharge;
+                }
+
+                if (!empty($paymentsList) && abs($totalPaid - $shippingCharge) > 0.0001) {
+                    $lastIdx = count($paymentsList) - 1;
+                    $paymentsList[$lastIdx]['amount'] = max(0.0, round((float)$paymentsList[$lastIdx]['amount'] + ($shippingCharge - $totalPaid), 2));
+                    $totalPaid = $shippingCharge;
+                }
             }
 
             $refNo  = $this->acquireUniqueReference('transfer', $validated['reference_no'] ?? null);
@@ -1310,17 +1527,15 @@ class TransferController extends Controller
             }
 
             // Auto-create Expense for Shipping Charge ONLY when transfer is dispatched/completed (defer Pending transfers from P&L & Cash Flow)
+            $createdExpense = null;
             if ($shippingCharge > 0.001 && in_array($transferStatus, ['Sent', 'Completed'], true)) {
                 $shippingPrefix = Setting::get('expense_prefix', 'EXP_');
                 $expenseRef     = $shippingPrefix . 'TRF-' . $refNo;
-                $totalPaid      = min($totalPaid, $shippingCharge);
-                $dueAmount      = max(0.0, round($shippingCharge - $totalPaid, 2));
-                $paymentStatus  = $totalPaid <= 0.001 ? 'Unpaid' : ($dueAmount <= 0.001 ? 'Paid' : 'Partial');
 
                 $uniqueTypes   = collect($paymentsList)->pluck('payment_type')->filter()->unique();
-                $paymentMethod = $totalPaid <= 0.001
-                    ? 'Unpaid'
-                    : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?: 'Cash'));
+                $paymentMethod = (count($paymentsList) > 1 || $uniqueTypes->count() > 1)
+                    ? 'Split Payment'
+                    : ($uniqueTypes->first() ?: 'Cash');
 
                 $headerCashRegId = !empty($validated['cash_register_id']) ? (int)$validated['cash_register_id'] : null;
                 $expense = Expense::create([
@@ -1332,9 +1547,9 @@ class TransferController extends Controller
                     'expense_category_name' => 'Transfer Shipping',
                     'title'                 => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
                     'amount'                => $shippingCharge,
-                    'paid_amount'           => $totalPaid,
-                    'due_amount'            => $dueAmount,
-                    'payment_status'        => $paymentStatus,
+                    'paid_amount'           => $shippingCharge,
+                    'due_amount'            => 0.0,
+                    'payment_status'        => 'Paid',
                     'payment_method'        => $paymentMethod,
                     'date'                  => $this->normalizeTransferDateTime($txDate),
                     'details'               => 'Auto-created from Stock Transfer #' . $refNo,
@@ -1343,6 +1558,7 @@ class TransferController extends Controller
                     'user_role'             => $actor['user_role'],
                     'user_id'               => $actor['user_id'],
                 ]);
+                $createdExpense = $expense;
 
                 $pIndex = 1;
                 foreach ($paymentsList as $p) {
@@ -1396,7 +1612,20 @@ class TransferController extends Controller
 
             $canViewCost = $accountingService->canViewCost($request);
             $freshData   = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
-            $freshData   = $this->maskTransferCostFields($freshData, $canViewCost);
+            if ($shippingCharge <= 0.001) {
+                $freshData['payments']                = [];
+                $freshData['shipping_paid']           = 0.0;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Free';
+                $freshData['payment_method']          = 'N/A';
+            } else {
+                $freshData['payments']                = $createdExpense ? $createdExpense->payments()->orderBy('id', 'asc')->get()->toArray() : [];
+                $freshData['shipping_paid']           = $shippingCharge;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Paid';
+                $freshData['payment_method']          = $createdExpense ? $createdExpense->payment_method : 'Cash';
+            }
+            $freshData = $this->maskTransferCostFields($freshData, $canViewCost);
 
             return response()->json([
                 'status'  => 'success',
@@ -1535,14 +1764,43 @@ class TransferController extends Controller
             $beforeCashByReg = $existingExpense ? $this->extractExpenseCashByRegister($existingExpense) : [];
             $warehouseChangedForShipping = ((int)$transfer->from_warehouse_id !== (int)$fromWarehouseId);
             $isPostedTransfer = in_array($newStatus, ['Sent', 'Completed'], true);
-            if ($existingExpense) {
-                $existingPaid = round((float)$existingExpense->payments()->sum('amount'), 2);
-                if (!$hasPaymentsParam && $isPostedTransfer && $shippingCharge > 0.001 && $shippingCharge < $existingPaid - 0.01) {
-                    $this->throwValidationError(
-                        'shipping_charge',
-                        'Cannot reduce shipping charge below already paid amount (' . number_format($existingPaid, 2) . '). Delete payments first.'
-                    );
+
+            if ($shippingCharge <= 0.001 && $hasPaymentsParam && !empty($submittedPayments)) {
+                $this->throwValidationError('payments', 'Cannot attach shipping payments when shipping charge is zero.');
+            }
+            if ($shippingCharge > 0.001) {
+                if ($request->filled('shipping_due') && round((float)$request->input('shipping_due'), 2) > 0.01) {
+                    $this->throwValidationError('shipping_due', 'Due amount is not allowed in the Transfer module. Shipping charges must be paid in full.');
                 }
+                if ($request->filled('shipping_payment_status')) {
+                    $reqPayStatus = strtolower(trim((string)$request->input('shipping_payment_status')));
+                    if (!in_array($reqPayStatus, ['paid', 'free'], true)) {
+                        $this->throwValidationError('shipping_payment_status', 'Stock transfer shipping must be paid in full. Partial or unpaid status is not allowed.');
+                    }
+                }
+                if ($hasPaymentsParam) {
+                    $submittedTotalCheck = round(array_sum(array_map(static fn($p) => round((float)$p['amount'], 2), $submittedPayments)), 2);
+                    if ($isPostedTransfer && empty($submittedPayments)) {
+                        $this->throwValidationError('payments', 'Stock transfer shipping must be paid in full. Partial or unpaid due balances are not allowed.');
+                    }
+                    if (!empty($submittedPayments)) {
+                        if ($submittedTotalCheck > $shippingCharge + 0.01) {
+                            $this->throwValidationError(
+                                'payments',
+                                'Total payment (' . number_format($submittedTotalCheck, 2) . ') cannot exceed shipping charge (' . number_format($shippingCharge, 2) . ').'
+                            );
+                        }
+                        if ($submittedTotalCheck < $shippingCharge - 0.01) {
+                            $this->throwValidationError(
+                                'payments',
+                                'Stock transfer shipping must be paid in full. Partial or unpaid due balances are not allowed.'
+                            );
+                        }
+                    }
+                }
+            }
+
+            if ($existingExpense) {
                 if (!$isPostedTransfer || $shippingCharge <= 0.001 || $warehouseChangedForShipping) {
                     if ($errMsg = $accountingService->assertCashRegisterDeltaMutable($beforeCashByReg, [])) {
                         DB::rollBack();
@@ -1698,10 +1956,10 @@ class TransferController extends Controller
                         'expense_category_name' => 'Transfer Shipping',
                         'title'                 => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
                         'amount'                => $shippingCharge,
-                        'paid_amount'           => 0,
-                        'due_amount'            => $shippingCharge,
-                        'payment_status'        => 'Unpaid',
-                        'payment_method'        => 'Unpaid',
+                        'paid_amount'           => $shippingCharge,
+                        'due_amount'            => 0.0,
+                        'payment_status'        => 'Paid',
+                        'payment_method'        => 'Cash',
                         'date'                  => $normalizedTxDate,
                         'details'               => 'Auto-created from Stock Transfer #' . $refNo,
                         'created_by'            => $actor['user_name'],
@@ -1713,16 +1971,9 @@ class TransferController extends Controller
 
                 if ($hasPaymentsParam) {
                     $submittedTotal = round(array_sum(array_map(static fn($p) => round((float)$p['amount'], 2), $submittedPayments)), 2);
-                    if ($submittedTotal > $shippingCharge + 0.01) {
-                        $this->throwValidationError(
-                            'payments',
-                            'Total payment (' . number_format($submittedTotal, 2) . ') cannot exceed shipping charge (' . number_format($shippingCharge, 2) . ').'
-                        );
-                    }
-                    if ($submittedTotal > $shippingCharge && !empty($submittedPayments)) {
-                        $excess = round($submittedTotal - $shippingCharge, 2);
+                    if (!empty($submittedPayments) && abs($submittedTotal - $shippingCharge) > 0.0001) {
                         $lastIdx = count($submittedPayments) - 1;
-                        $submittedPayments[$lastIdx]['amount'] = max(0.0, round((float)$submittedPayments[$lastIdx]['amount'] - $excess, 2));
+                        $submittedPayments[$lastIdx]['amount'] = max(0.0, round((float)$submittedPayments[$lastIdx]['amount'] + ($shippingCharge - $submittedTotal), 2));
                     }
 
                     $existingLegsById = ExpensePayment::where('expense_id', $existingExpense->id)->lockForUpdate()->get()->keyBy('id');
@@ -1805,11 +2056,10 @@ class TransferController extends Controller
                     }
 
                     $allExpPayments = ExpensePayment::where('expense_id', $existingExpense->id)->get();
-                    $totalPaid      = round((float)$allExpPayments->sum('amount'), 2);
-                    $dueAmount      = max(0.0, round($shippingCharge - $totalPaid, 2));
-                    $paymentStatus  = $totalPaid <= 0.001 ? 'Unpaid' : ($dueAmount <= 0.001 ? 'Paid' : 'Partial');
                     $uniqueTypes    = $allExpPayments->pluck('payment_type')->filter()->unique();
-                    $paymentMethod  = $totalPaid <= 0.001 ? 'Unpaid' : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?: 'Cash'));
+                    $paymentMethod  = ($allExpPayments->count() > 1 || $uniqueTypes->count() > 1)
+                        ? 'Split Payment'
+                        : ($uniqueTypes->first() ?: 'Cash');
 
                     $existingExpense->update([
                         'transfer_id'      => $transfer->id,
@@ -1817,52 +2067,137 @@ class TransferController extends Controller
                         'warehouse_name'   => $fromWarehouseName,
                         'cash_register_id' => $firstCashRegId,
                         'amount'           => $shippingCharge,
-                        'paid_amount'      => $totalPaid,
-                        'due_amount'       => $dueAmount,
-                        'payment_status'   => $paymentStatus,
+                        'paid_amount'      => $shippingCharge,
+                        'due_amount'       => 0.0,
+                        'payment_status'   => 'Paid',
                         'payment_method'   => $paymentMethod,
                         'date'             => $normalizedTxDate,
                         'title'            => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
                         'details'          => 'Auto-created from Stock Transfer #' . $refNo,
                     ]);
                 } else {
-                    // Re-attribute open cash register outflows if source warehouse changed so old branch is never orphaned
-                    $updatedExpRegId = $existingExpense->cash_register_id;
-                    if ($warehouseChangedForShipping && !empty($beforeCashByReg)) {
-                        foreach ($beforeCashByReg as $oldRegId => $oldCashOut) {
-                            $accountingService->adjustOpenRegisterExpectedCash((int)$oldRegId, round((float)$oldCashOut, 2));
-                        }
-                        $newWhRegId = $this->resolveActiveOpenCashRegisterId(null, $fromWarehouseId, $fromWarehouseName, $actor['user_id'], $actor['user_name'], false);
-                        $movedCash  = 0.0;
-                        foreach ($existingExpense->payments()->lockForUpdate()->get() as $ep) {
-                            if ($accountingService->isCashPaymentType($ep->payment_type)) {
-                                $ep->update(['cash_register_id' => $newWhRegId]);
-                                $movedCash += round((float)$ep->amount, 2);
-                            }
-                        }
-                        if ($newWhRegId && $movedCash > 0.001) {
-                            $accountingService->adjustOpenRegisterExpectedCash((int)$newWhRegId, -$movedCash);
-                        }
-                        $updatedExpRegId = $newWhRegId;
+                    $existingLegs = $existingExpense->payments()->lockForUpdate()->orderBy('id', 'asc')->get();
+                    $existingSum  = round((float)$existingLegs->sum('amount'), 2);
+                    if ($existingLegs->count() > 1 && abs($existingSum - $shippingCharge) > 0.01) {
+                        $this->throwValidationError(
+                            'payments',
+                            'When changing the shipping charge of a split-payment transfer, please submit updated split payments totaling the full shipping charge.'
+                        );
                     }
 
-                    $totalPaid     = round((float)$existingExpense->payments()->sum('amount'), 2);
-                    $dueAmount     = max(0.0, round($shippingCharge - $totalPaid, 2));
-                    $paymentStatus = $totalPaid <= 0.001 ? 'Unpaid' : ($dueAmount <= 0.001 ? 'Paid' : 'Partial');
-                    $existingExpense->update([
-                        'transfer_id'      => $transfer->id,
-                        'warehouse_id'     => $fromWarehouseId,
-                        'warehouse_name'   => $fromWarehouseName,
-                        'cash_register_id' => $updatedExpRegId,
-                        'amount'           => $shippingCharge,
-                        'paid_amount'      => $totalPaid,
-                        'due_amount'       => $dueAmount,
-                        'payment_status'   => $paymentStatus,
-                        'payment_method'   => $totalPaid <= 0.001 ? 'Unpaid' : $existingExpense->payment_method,
-                        'date'             => $normalizedTxDate,
-                        'title'            => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
-                        'details'          => 'Auto-created from Stock Transfer #' . $refNo,
-                    ]);
+                    if ($existingLegs->count() > 1) {
+                        // Split legs already match shippingCharge; re-attribute open register if warehouse changed
+                        $updatedExpRegId = $existingExpense->cash_register_id;
+                        if ($warehouseChangedForShipping && !empty($beforeCashByReg)) {
+                            foreach ($beforeCashByReg as $oldRegId => $oldCashOut) {
+                                $accountingService->adjustOpenRegisterExpectedCash((int)$oldRegId, round((float)$oldCashOut, 2));
+                            }
+                            $newWhRegId = $this->resolveActiveOpenCashRegisterId($headerCashRegId, $fromWarehouseId, $fromWarehouseName, $actor['user_id'], $actor['user_name'], false);
+                            $movedCash  = 0.0;
+                            foreach ($existingLegs as $ep) {
+                                if ($accountingService->isCashPaymentType($ep->payment_type)) {
+                                    $ep->update(['cash_register_id' => $newWhRegId]);
+                                    $movedCash += round((float)$ep->amount, 2);
+                                }
+                            }
+                            if ($newWhRegId && $movedCash > 0.001) {
+                                $accountingService->adjustOpenRegisterExpectedCash((int)$newWhRegId, -$movedCash);
+                            }
+                            $updatedExpRegId = $newWhRegId;
+                        }
+                        $existingExpense->update([
+                            'transfer_id'      => $transfer->id,
+                            'warehouse_id'     => $fromWarehouseId,
+                            'warehouse_name'   => $fromWarehouseName,
+                            'cash_register_id' => $updatedExpRegId,
+                            'amount'           => $shippingCharge,
+                            'paid_amount'      => $shippingCharge,
+                            'due_amount'       => 0.0,
+                            'payment_status'   => 'Paid',
+                            'payment_method'   => 'Split Payment',
+                            'date'             => $normalizedTxDate,
+                            'title'            => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
+                            'details'          => 'Auto-created from Stock Transfer #' . $refNo,
+                        ]);
+                    } else {
+                        $singleLeg  = $existingLegs->first();
+                        $singleType = $singleLeg ? ($singleLeg->payment_type ?: 'Cash') : ($existingExpense->payment_method && strtolower($existingExpense->payment_method) !== 'unpaid' ? $existingExpense->payment_method : 'Cash');
+                        $isCash     = $accountingService->isCashPaymentType($singleType);
+                        $legRegId   = null;
+                        $afterCashByReg = [];
+                        if ($isCash) {
+                            $candRegId = ($singleLeg && !$warehouseChangedForShipping && $singleLeg->cash_register_id)
+                                ? (int)$singleLeg->cash_register_id
+                                : $headerCashRegId;
+                            if ($candRegId && !$warehouseChangedForShipping) {
+                                $regObj = CashRegister::lockForUpdate()->find($candRegId);
+                                if ($regObj && !in_array(strtolower(trim((string)$regObj->status)), ['open', 'opened'], true)) {
+                                    $legRegId = (int)$regObj->id;
+                                } else {
+                                    $legRegId = $this->resolveActiveOpenCashRegisterId($candRegId, $fromWarehouseId, $fromWarehouseName, $actor['user_id'], $actor['user_name'], true);
+                                }
+                            } else {
+                                $legRegId = $this->resolveActiveOpenCashRegisterId($headerCashRegId, $fromWarehouseId, $fromWarehouseName, $actor['user_id'], $actor['user_name'], true);
+                            }
+                            if ($legRegId) {
+                                $afterCashByReg[$legRegId] = $shippingCharge;
+                            }
+                        }
+
+                        if ($errMsg = $accountingService->assertCashRegisterDeltaMutable($beforeCashByReg, $afterCashByReg)) {
+                            $this->throwValidationError('shipping_charge', $errMsg);
+                        }
+
+                        if ($singleLeg) {
+                            $singleLeg->update([
+                                'cash_register_id' => $legRegId,
+                                'payment_type'     => $singleType,
+                                'amount'           => $shippingCharge,
+                                'received_amount'  => $shippingCharge,
+                                'payment_date'     => $normalizedTxDate,
+                            ]);
+                        } else {
+                            ExpensePayment::create([
+                                'expense_id'       => $existingExpense->id,
+                                'cash_register_id' => $legRegId,
+                                'reference_no'     => $this->generateUniqueExpensePaymentRef($existingExpense->reference_no, 1),
+                                'payment_date'     => $normalizedTxDate,
+                                'payment_time'     => $validated['transfer_time'] ?? date('h:i A'),
+                                'payment_type'     => $singleType,
+                                'amount'           => $shippingCharge,
+                                'received_amount'  => $shippingCharge,
+                                'change_amount'    => 0.0,
+                                'notes'            => 'Shipping freight payment for #' . $refNo,
+                                'created_by'       => $actor['user_name'],
+                                'user_id'          => $actor['user_id'],
+                                'user_name'        => $actor['user_name'],
+                                'user_role'        => $actor['user_role'],
+                            ]);
+                        }
+
+                        $allRegIds = array_unique(array_merge(array_keys($beforeCashByReg), array_keys($afterCashByReg)));
+                        foreach ($allRegIds as $rId) {
+                            $delta = round(($beforeCashByReg[$rId] ?? 0.0) - ($afterCashByReg[$rId] ?? 0.0), 2);
+                            if (abs($delta) > 0.001) {
+                                $accountingService->adjustOpenRegisterExpectedCash((int)$rId, $delta);
+                            }
+                        }
+
+                        $existingExpense->update([
+                            'transfer_id'      => $transfer->id,
+                            'warehouse_id'     => $fromWarehouseId,
+                            'warehouse_name'   => $fromWarehouseName,
+                            'cash_register_id' => $legRegId,
+                            'amount'           => $shippingCharge,
+                            'paid_amount'      => $shippingCharge,
+                            'due_amount'       => 0.0,
+                            'payment_status'   => 'Paid',
+                            'payment_method'   => $singleType,
+                            'date'             => $normalizedTxDate,
+                            'title'            => 'Shipping for Transfer #' . $refNo . ' → ' . $toWarehouseName,
+                            'details'          => 'Auto-created from Stock Transfer #' . $refNo,
+                        ]);
+                    }
                 }
             } elseif ($existingExpense) {
                 foreach ($beforeCashByReg as $regId => $cashOut) {
@@ -1870,6 +2205,7 @@ class TransferController extends Controller
                 }
                 $existingExpense->payments()->delete();
                 $existingExpense->delete();
+                $existingExpense = null;
             }
 
             DB::commit();
@@ -1877,7 +2213,20 @@ class TransferController extends Controller
 
             $canViewCost = $accountingService->canViewCost($request);
             $freshData   = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
-            $freshData   = $this->maskTransferCostFields($freshData, $canViewCost);
+            if ($shippingCharge <= 0.001) {
+                $freshData['payments']                = [];
+                $freshData['shipping_paid']           = 0.0;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Free';
+                $freshData['payment_method']          = 'N/A';
+            } else {
+                $freshData['payments']                = $existingExpense ? $existingExpense->payments()->orderBy('id', 'asc')->get()->toArray() : [];
+                $freshData['shipping_paid']           = $shippingCharge;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Paid';
+                $freshData['payment_method']          = $existingExpense ? $existingExpense->payment_method : 'Cash';
+            }
+            $freshData = $this->maskTransferCostFields($freshData, $canViewCost);
 
             return response()->json([
                 'status'  => 'success',
@@ -2133,38 +2482,88 @@ class TransferController extends Controller
                 'receiving_notes' => $validated['receiving_notes'] ?? null,
             ]);
 
-            // Recognize deferred Pending transfer shipping expense upon completion
-            if ($wasPending && (float)$transfer->shipping_charge > 0.001 && !$this->findLinkedShippingExpense($transfer, true)) {
+            // Recognize deferred Pending transfer shipping expense upon completion (strictly Fully Paid)
+            $rcvLinkedExpense = $this->findLinkedShippingExpense($transfer, true);
+            if ($wasPending && (float)$transfer->shipping_charge > 0.001 && !$rcvLinkedExpense) {
                 $shippingPrefix = Setting::get('expense_prefix', 'EXP_');
                 $shipAmt        = round((float)$transfer->shipping_charge, 2);
-                Expense::create([
+                $expenseRef     = $shippingPrefix . 'TRF-' . $transfer->reference_no;
+                $actorUserId    = $transfer->user_id ?: ($authUser?->id);
+                $actorUserName  = $transfer->user_name ?: $receiverName;
+                $actorUserRole  = $transfer->user_role ?: 'Branch Manager';
+
+                $legRegId = $this->resolveActiveOpenCashRegisterId(
+                    null,
+                    $fromWarehouseId,
+                    $transfer->from_warehouse,
+                    $actorUserId ? (int)$actorUserId : null,
+                    $actorUserName,
+                    true
+                );
+
+                $rcvLinkedExpense = Expense::create([
                     'transfer_id'           => $transfer->id,
-                    'reference_no'          => $shippingPrefix . 'TRF-' . $transfer->reference_no,
+                    'reference_no'          => $expenseRef,
                     'warehouse_id'          => $fromWarehouseId,
                     'warehouse_name'        => $transfer->from_warehouse,
-                    'cash_register_id'      => null,
+                    'cash_register_id'      => $legRegId,
                     'expense_category_name' => 'Transfer Shipping',
                     'title'                 => 'Shipping for Transfer #' . $transfer->reference_no . ' → ' . $transfer->to_warehouse,
                     'amount'                => $shipAmt,
-                    'paid_amount'           => 0,
-                    'due_amount'            => $shipAmt,
-                    'payment_status'        => 'Unpaid',
-                    'payment_method'        => 'Unpaid',
+                    'paid_amount'           => $shipAmt,
+                    'due_amount'            => 0.0,
+                    'payment_status'        => 'Paid',
+                    'payment_method'        => 'Cash',
                     'date'                  => $rcvDate,
                     'details'               => 'Auto-created from Stock Transfer #' . $transfer->reference_no,
                     'created_by'            => $transfer->created_by ?: $receiverName,
-                    'user_name'             => $transfer->user_name ?: $receiverName,
-                    'user_role'             => $transfer->user_role ?: 'Branch Manager',
-                    'user_id'               => $transfer->user_id ?: ($authUser?->id),
+                    'user_name'             => $actorUserName,
+                    'user_role'             => $actorUserRole,
+                    'user_id'               => $actorUserId,
                 ]);
+
+                ExpensePayment::create([
+                    'expense_id'       => $rcvLinkedExpense->id,
+                    'cash_register_id' => $legRegId,
+                    'reference_no'     => $this->generateUniqueExpensePaymentRef($expenseRef, 1),
+                    'payment_date'     => $rcvDate,
+                    'payment_time'     => Carbon::now()->timezone($timezone)->format('h:i A'),
+                    'payment_type'     => 'Cash',
+                    'amount'           => $shipAmt,
+                    'received_amount'  => $shipAmt,
+                    'change_amount'    => 0.0,
+                    'notes'            => 'Shipping freight payment for #' . $transfer->reference_no,
+                    'created_by'       => $actorUserName,
+                    'user_id'          => $actorUserId,
+                    'user_name'        => $actorUserName,
+                    'user_role'        => $actorUserRole,
+                ]);
+
+                if ($legRegId) {
+                    $accountingService->adjustOpenRegisterExpectedCash((int)$legRegId, -$shipAmt);
+                }
             }
 
             DB::commit();
             $this->clearTransferCache();
 
-            $canViewCost = $accountingService->canViewCost($request);
-            $freshData   = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
-            $freshData   = $this->maskTransferCostFields($freshData, $canViewCost);
+            $canViewCost   = $accountingService->canViewCost($request);
+            $rcvShipCharge = round((float)$transfer->shipping_charge, 2);
+            $freshData     = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
+            if ($rcvShipCharge <= 0.001) {
+                $freshData['payments']                = [];
+                $freshData['shipping_paid']           = 0.0;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Free';
+                $freshData['payment_method']          = 'N/A';
+            } else {
+                $freshData['payments']                = $rcvLinkedExpense ? $rcvLinkedExpense->payments()->orderBy('id', 'asc')->get()->toArray() : [];
+                $freshData['shipping_paid']           = $rcvShipCharge;
+                $freshData['shipping_due']            = 0.0;
+                $freshData['shipping_payment_status'] = 'Paid';
+                $freshData['payment_method']          = $rcvLinkedExpense ? $rcvLinkedExpense->payment_method : 'Cash';
+            }
+            $freshData = $this->maskTransferCostFields($freshData, $canViewCost);
 
             return response()->json([
                 'status'  => 'success',
@@ -2239,439 +2638,92 @@ class TransferController extends Controller
 
         $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
 
-        $expense = $this->findLinkedShippingExpense($transfer, false);
-
+        $expense    = $this->findLinkedShippingExpense($transfer, false);
         $payments   = $expense ? $expense->payments : collect();
-        $grandTotal = (float)($expense ? $expense->amount : $transfer->shipping_charge);
-        $totalPaid  = (float)($expense ? $expense->paid_amount : $payments->sum('amount'));
-        $dueAmount  = (float)($expense ? $expense->due_amount : max(0, $grandTotal - $totalPaid));
+        $grandTotal = round((float)($expense ? $expense->amount : $transfer->shipping_charge), 2);
+        $isFree     = $grandTotal <= 0.001;
+        $expMethod  = $expense ? trim((string)($expense->payment_method ?? '')) : '';
+        $normMethod = $isFree
+            ? 'N/A'
+            : (($expMethod !== '' && strtolower($expMethod) !== 'unpaid' && strtoupper($expMethod) !== 'N/A') ? $expMethod : 'Cash');
 
         return response()->json([
             'status' => 'success',
             'data'   => [
                 'transfer_id'    => $transfer->id,
                 'reference_no'   => $transfer->reference_no,
-                'grand_total'    => $grandTotal,
-                'total_paid'     => $totalPaid,
-                'due_amount'     => $dueAmount,
-                'payment_status' => $expense ? $expense->payment_status : ($grandTotal <= 0.001 || $dueAmount <= 0.001 ? 'Paid' : 'Unpaid'),
-                'payment_method' => $expense ? ($expense->payment_method ?: ($totalPaid <= 0.001 ? 'Unpaid' : 'N/A')) : ($grandTotal <= 0.001 ? 'N/A' : 'Unpaid'),
+                'grand_total'    => $isFree ? 0.0 : $grandTotal,
+                'total_paid'     => $isFree ? 0.0 : $grandTotal,
+                'due_amount'     => 0.0,
+                'payment_status' => $isFree ? 'Free' : 'Paid',
+                'payment_method' => $normMethod,
                 'payments'       => $payments,
             ],
         ]);
     }
 
     /**
-     * Add a payment to a stock transfer's shipping freight expense.
+     * Separate due-payment settlements are disabled in the Transfer module (Fully Paid only).
      */
     public function addPayment(Request $request, $id)
     {
-        $validated = $request->validate([
-            'amount'                      => 'nullable|numeric|min:0',
-            'payment_type'                => 'required|string',
-            'payment_date'                => 'nullable|string',
-            'payment_time'                => 'nullable|string',
-            'notes'                       => 'nullable|string',
-            'received_amount'             => 'nullable|numeric',
-            'change_amount'               => 'nullable|numeric',
-            'cash_register_id'            => 'nullable|integer',
-            'payments'                    => 'nullable|array',
-            'payments.*.amount'           => 'nullable|numeric|min:0',
-            'payments.*.payment_type'     => 'nullable|string',
-            'payments.*.payment_date'     => 'nullable|string',
-            'payments.*.payment_time'     => 'nullable|string',
-            'payments.*.notes'            => 'nullable|string',
-            'payments.*.received_amount'  => 'nullable|numeric',
-            'payments.*.change_amount'    => 'nullable|numeric',
-            'payments.*.cash_register_id' => 'nullable|integer',
-            'reference_no'                => 'nullable|string',
-        ]);
-
-        $authUser = User::resolveFromRequest($request) ?? $request->user();
-        $authRole = $authUser?->roleModel?->name ?? ($authUser?->role ?? null);
-        $userName = $authUser?->name ?? ($request->input('user_name') ?? 'Super Admin');
-        $userRole = $authRole ?? ($request->input('user_role') ?? 'Super Admin');
-        $userId   = $authUser?->id ?? ($request->input('user_id') ? (int)$request->input('user_id') : null);
-
-        $timezone    = Setting::get('timezone', config('app.timezone', 'Asia/Yangon'));
-        $nowTz       = Carbon::now()->timezone($timezone);
-        $defaultDate = $nowTz->format('Y-m-d H:i:s');
-        $defaultTime = $nowTz->format('h:i A');
-
-        $rawPDate = $request->input('payment_date');
-        $pTime    = $request->input('payment_time');
-
-        if (!empty($rawPDate) && strlen(trim((string)$rawPDate)) > 10 && str_contains((string)$rawPDate, ' ') && empty($pTime)) {
-            $parts = explode(' ', trim((string)$rawPDate), 2);
-            try {
-                $pTime = Carbon::parse($parts[1])->timezone($timezone)->format('h:i A');
-            } catch (\Throwable $e) {
-            }
+        $transfer = StockTransfer::where('reference_no', $id)->first();
+        if (!$transfer && is_numeric($id)) {
+            $transfer = StockTransfer::find($id);
+        }
+        if (!$transfer && $request->filled('reference_no')) {
+            $transfer = StockTransfer::where('reference_no', $request->input('reference_no'))->first();
+        }
+        if (!$transfer) {
+            return response()->json(['status' => 'error', 'message' => 'Transfer not found'], 404);
         }
 
-        if (empty($pTime)) {
-            $pTime = $defaultTime;
-        } else {
-            try {
-                $pTime = Carbon::parse($pTime)->timezone($timezone)->format('h:i A');
-            } catch (\Throwable $e) {
-                if (!preg_match('/(AM|PM)/i', (string)$pTime)) {
-                    $pTime = $defaultTime;
-                }
-            }
-        }
-        $pDate = $this->normalizeTransferDateTime($rawPDate ?: $defaultDate, $pTime);
+        $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
 
-        $totalPaying = 0.0;
-        if (!empty($validated['payments']) && is_array($validated['payments'])) {
-            foreach ($validated['payments'] as $p) {
-                $pAmt = (float)($p['amount'] ?? 0);
-                if ($pAmt > 0) {
-                    $totalPaying += $pAmt;
-                }
-            }
-        } else {
-            $totalPaying = (float)($validated['amount'] ?? 0);
-        }
-
-        if ($totalPaying <= 0) {
-            return response()->json(['status' => 'error', 'message' => 'Payment amount must be greater than zero.'], 422);
-        }
-
-        $accountingService = app(PurchaseAccountingService::class);
-
-        DB::beginTransaction();
-        try {
-            $transfer = StockTransfer::where('reference_no', $id)->lockForUpdate()->first();
-            if (!$transfer && is_numeric($id)) {
-                $transfer = StockTransfer::lockForUpdate()->find($id);
-            }
-            if (!$transfer && $request->filled('reference_no')) {
-                $transfer = StockTransfer::where('reference_no', $request->input('reference_no'))->lockForUpdate()->first();
-            }
-            if (!$transfer) {
-                DB::rollBack();
-                return response()->json(['status' => 'error', 'message' => 'Transfer not found'], 404);
-            }
-
-            $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
-
-            if (!in_array($transfer->status, ['Sent', 'Completed'], true)) {
-                DB::rollBack();
-                return response()->json([
-                    'status'  => 'error',
-                    'message' => "Cannot record shipping payment while transfer status is '{$transfer->status}'. Dispatch the transfer ('Sent' or 'Completed') first.",
-                ], 422);
-            }
-
-            $shippingPrefix  = Setting::get('expense_prefix', 'EXP_');
-            $expenseRef      = $shippingPrefix . 'TRF-' . $transfer->reference_no;
-            $headerCashRegId = !empty($validated['cash_register_id']) ? (int)$validated['cash_register_id'] : null;
-
-            $expense = $this->findLinkedShippingExpense($transfer, true);
-
-            if (!$expense) {
-                if ((float)$transfer->shipping_charge <= 0.001) {
-                    DB::rollBack();
-                    return response()->json([
-                        'status'  => 'error',
-                        'message' => 'Transfer has zero shipping charge; no shipping fee is due.',
-                    ], 422);
-                }
-                $expense = Expense::create([
-                    'transfer_id'           => $transfer->id,
-                    'reference_no'          => $expenseRef,
-                    'warehouse_id'          => $transfer->from_warehouse_id,
-                    'warehouse_name'        => $transfer->from_warehouse,
-                    'cash_register_id'      => $headerCashRegId,
-                    'expense_category_name' => 'Transfer Shipping',
-                    'title'                 => 'Shipping for Transfer #' . $transfer->reference_no . ' → ' . $transfer->to_warehouse,
-                    'amount'                => (float)$transfer->shipping_charge,
-                    'paid_amount'           => 0,
-                    'due_amount'            => (float)$transfer->shipping_charge,
-                    'payment_status'        => 'Unpaid',
-                    'payment_method'        => 'Unpaid',
-                    'date'                  => $pDate,
-                    'details'               => 'Auto-created from Stock Transfer #' . $transfer->reference_no,
-                    'created_by'            => $userName,
-                    'user_name'             => $userName,
-                    'user_role'             => $userRole,
-                    'user_id'               => $userId,
-                ]);
-            } elseif (!$expense->transfer_id) {
-                $expense->update(['transfer_id' => $transfer->id]);
-            }
-
-            // Strictly prevent paying more than remaining due shipping fee
-            $currentPaid = (float)$expense->paid_amount;
-            $currentDue  = max(0.0, (float)$expense->amount - $currentPaid);
-
-            if ($totalPaying > $currentDue + 0.01) {
-                DB::rollBack();
-                return response()->json([
-                    'status'  => 'error',
-                    'message' => 'Payment amount (' . number_format($totalPaying, 2) . ') cannot exceed the remaining due shipping fee (' . number_format($currentDue, 2) . ')',
-                ], 422);
-            }
-
-            // Clamp within +0.01 rounding tolerance so transfer shipping paid_amount never exceeds due (BUG-017)
-            $remainingCap = round($currentDue, 2);
-            $legsToCreate = [];
-            if (!empty($validated['payments']) && is_array($validated['payments'])) {
-                foreach ($validated['payments'] as $p) {
-                    $rawPAmount = round((float)($p['amount'] ?? 0), 2);
-                    if ($rawPAmount <= 0 || $remainingCap <= 0.001) {
-                        continue;
-                    }
-                    $pAmount = round(min($rawPAmount, $remainingCap), 2);
-                    $remainingCap = max(0.0, round($remainingCap - $pAmount, 2));
-                    if ($pAmount <= 0) {
-                        continue;
-                    }
-                    $rawItemDate = !empty($p['payment_date']) ? $p['payment_date'] : $pDate;
-                    $itemTime    = !empty($p['payment_time']) ? $p['payment_time'] : $pTime;
-
-                    if (str_contains((string)$rawItemDate, ' ') && empty($p['payment_time'])) {
-                        $parts = explode(' ', trim((string)$rawItemDate), 2);
-                        try {
-                            $itemTime = Carbon::parse($parts[1])->timezone($timezone)->format('h:i A');
-                        } catch (\Throwable $e) {
-                        }
-                    }
-                    try {
-                        $itemTime = Carbon::parse($itemTime)->timezone($timezone)->format('h:i A');
-                    } catch (\Throwable $e) {
-                        if (!preg_match('/(AM|PM)/i', (string)$itemTime)) {
-                            $itemTime = $defaultTime;
-                        }
-                    }
-                    $itemDate = $this->normalizeTransferDateTime($rawItemDate, $itemTime);
-
-                    $legsToCreate[] = [
-                        'payment_type'     => $p['payment_type'] ?? ($p['type'] ?? $validated['payment_type']),
-                        'amount'           => $pAmount,
-                        'received_amount'  => (float)($p['received_amount'] ?? $pAmount),
-                        'change_amount'    => (float)($p['change_amount'] ?? 0),
-                        'payment_date'     => $itemDate,
-                        'payment_time'     => $itemTime,
-                        'notes'            => $p['notes'] ?? ($validated['notes'] ?? ('Shipping payment for #' . $transfer->reference_no)),
-                        'user_name'        => !empty($p['user_name']) ? $p['user_name'] : $userName,
-                        'user_role'        => !empty($p['user_role']) ? $p['user_role'] : $userRole,
-                        'user_id'          => !empty($p['user_id']) ? $p['user_id'] : $userId,
-                        'cash_register_id' => !empty($p['cash_register_id']) ? (int)$p['cash_register_id'] : $headerCashRegId,
-                    ];
-                }
-            } else {
-                $pAmount = round(min((float)$validated['amount'], $remainingCap), 2);
-                $legsToCreate[] = [
-                    'payment_type'     => $validated['payment_type'],
-                    'amount'           => $pAmount,
-                    'received_amount'  => (float)($validated['received_amount'] ?? $pAmount),
-                    'change_amount'    => (float)($validated['change_amount'] ?? 0),
-                    'payment_date'     => $pDate,
-                    'payment_time'     => $pTime,
-                    'notes'            => $validated['notes'] ?? ('Shipping payment for #' . $transfer->reference_no),
-                    'user_name'        => $userName,
-                    'user_role'        => $userRole,
-                    'user_id'          => $userId,
-                    'cash_register_id' => $headerCashRegId,
-                ];
-            }
-
-            $seedIndex = ExpensePayment::where('expense_id', $expense->id)->count() + 1;
-            foreach ($legsToCreate as $leg) {
-                $isCash   = $accountingService->isCashPaymentType($leg['payment_type']);
-                $legRegId = null;
-                if ($isCash) {
-                    $legRegId = $this->resolveActiveOpenCashRegisterId(
-                        $leg['cash_register_id'],
-                        $transfer->from_warehouse_id ? (int)$transfer->from_warehouse_id : ($expense->warehouse_id ? (int)$expense->warehouse_id : null),
-                        $transfer->from_warehouse ?: $expense->warehouse_name,
-                        $leg['user_id'] ? (int)$leg['user_id'] : null,
-                        $leg['user_name'],
-                        true
-                    );
-                }
-
-                ExpensePayment::create([
-                    'expense_id'       => $expense->id,
-                    'cash_register_id' => $legRegId,
-                    'reference_no'     => $this->generateUniqueExpensePaymentRef($expense->reference_no, $seedIndex++),
-                    'payment_date'     => $leg['payment_date'],
-                    'payment_time'     => $leg['payment_time'],
-                    'payment_type'     => $leg['payment_type'],
-                    'amount'           => $leg['amount'],
-                    'received_amount'  => $leg['received_amount'],
-                    'change_amount'    => $leg['change_amount'],
-                    'notes'            => $leg['notes'],
-                    'created_by'       => $leg['user_name'],
-                    'user_id'          => $leg['user_id'],
-                    'user_name'        => $leg['user_name'],
-                    'user_role'        => $leg['user_role'],
-                ]);
-
-                if ($legRegId) {
-                    if (!$expense->cash_register_id) {
-                        $expense->update(['cash_register_id' => $legRegId]);
-                    }
-                    $accountingService->adjustOpenRegisterExpectedCash((int)$legRegId, -$leg['amount']);
-                }
-            }
-
-            // Recalculate expense totals
-            $allPayments      = ExpensePayment::where('expense_id', $expense->id)->get();
-            $newPaid          = round((float)$allPayments->sum('amount'), 2);
-            $newDue           = max(0.0, round((float)$expense->amount - $newPaid, 2));
-            $newStatus        = $newPaid <= 0.001 ? 'Unpaid' : ($newDue <= 0.001 ? 'Paid' : 'Partial');
-            $uniqueTypes      = $allPayments->pluck('payment_type')->filter()->unique();
-            $newPaymentMethod = $newPaid <= 0.001
-                ? 'Unpaid'
-                : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?? $expense->payment_method));
-
-            $expense->update([
-                'paid_amount'    => $newPaid,
-                'due_amount'     => $newDue,
-                'payment_status' => $newStatus,
-                'payment_method' => $newPaymentMethod,
-            ]);
-
-            $transfer->touch();
-
-            DB::commit();
-            $this->clearTransferCache();
-
-            $canViewCost = $accountingService->canViewCost($request);
-            $transferData = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
-            $expense->refresh();
-            $transferData['payments']                = $expense->payments()->orderBy('id', 'asc')->get()->toArray();
-            $transferData['shipping_paid']           = (float)$expense->paid_amount;
-            $transferData['shipping_due']            = (float)$expense->due_amount;
-            $transferData['shipping_payment_status'] = $expense->payment_status;
-            $transferData['payment_method']          = $expense->payment_method;
-            $transferData                            = $this->maskTransferCostFields($transferData, $canViewCost);
-
-            return response()->json([
-                'status'  => 'success',
-                'message' => 'Payment added successfully to shipping expense',
-                'data'    => $transferData,
-            ]);
-        } catch (\Throwable $e) {
-            DB::rollBack();
-            if ($e instanceof ValidationException || $e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
-                throw $e;
-            }
-            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
-        }
+        return response()->json([
+            'status'  => 'error',
+            'message' => 'Stock transfer shipping fees are settled in full upon creation. Separate due payments are disabled; edit the transfer to change split payment methods.',
+        ], 422);
     }
 
     /**
-     * Delete a payment from a stock transfer's shipping freight expense.
+     * Deleting individual shipping payment legs into a due balance is disabled (Fully Paid only).
      */
     public function deletePayment(Request $request, $id, $paymentId)
     {
-        $accountingService = app(PurchaseAccountingService::class);
-
-        DB::beginTransaction();
-        try {
-            $transfer = StockTransfer::where('reference_no', $id)->lockForUpdate()->first();
-            if (!$transfer && is_numeric($id)) {
-                $transfer = StockTransfer::lockForUpdate()->find($id);
-            }
-            if (!$transfer) {
-                DB::rollBack();
-                return response()->json(['status' => 'error', 'message' => 'Transfer not found'], 404);
-            }
-
-            $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
-
-            $expense = $this->findLinkedShippingExpense($transfer, true);
-            if (!$expense) {
-                DB::rollBack();
-                return response()->json(['status' => 'error', 'message' => 'Associated expense not found'], 404);
-            }
-
-            $payment = ExpensePayment::where('expense_id', $expense->id)
-                ->where(function ($q) use ($paymentId) {
-                    if (is_numeric($paymentId)) {
-                        $q->where('id', (int)$paymentId)->orWhere('reference_no', (string)$paymentId);
-                    } else {
-                        $q->where('reference_no', (string)$paymentId);
-                    }
-                })
-                ->lockForUpdate()
-                ->first();
-
-            if (!$payment) {
-                DB::rollBack();
-                return response()->json(['status' => 'error', 'message' => 'Payment record not found'], 404);
-            }
-
-            $targetRegId = $payment->cash_register_id
-                ? (int)$payment->cash_register_id
-                : ($expense->cash_register_id ? (int)$expense->cash_register_id : null);
-
-            if ($errMsg = $accountingService->assertPaymentLegRegisterMutable(
-                $payment->cash_register_id ? (int)$payment->cash_register_id : null,
-                $expense->cash_register_id ? (int)$expense->cash_register_id : null,
-                $payment->payment_type
-            )) {
-                DB::rollBack();
-                return response()->json(['status' => 'error', 'message' => $errMsg], 422);
-            }
-
-            $delAmount = round((float)$payment->amount, 2);
-            $isCash    = $accountingService->isCashPaymentType($payment->payment_type);
-
-            $payment->delete();
-
-            if ($isCash && $targetRegId && $delAmount > 0) {
-                $accountingService->adjustOpenRegisterExpectedCash($targetRegId, $delAmount);
-            }
-
-            // Recalculate expense totals
-            $allPayments      = ExpensePayment::where('expense_id', $expense->id)->orderBy('id', 'asc')->get();
-            $newPaid          = round((float)$allPayments->sum('amount'), 2);
-            $newDue           = max(0.0, round((float)$expense->amount - $newPaid, 2));
-            $newStatus        = $newPaid <= 0.001 ? 'Unpaid' : ($newDue <= 0.001 ? 'Paid' : 'Partial');
-            $uniqueTypes      = $allPayments->pluck('payment_type')->filter()->unique();
-            $newPaymentMethod = $newPaid <= 0.001
-                ? 'Unpaid'
-                : ($uniqueTypes->count() > 1 ? 'Split Payment' : ($uniqueTypes->first() ?: 'Unpaid'));
-
-            $expense->update([
-                'paid_amount'    => $newPaid,
-                'due_amount'     => $newDue,
-                'payment_status' => $newStatus,
-                'payment_method' => $newPaymentMethod,
-            ]);
-
-            $transfer->touch();
-
-            DB::commit();
-            $this->clearTransferCache();
-
-            $canViewCost = $accountingService->canViewCost($request);
-            $transferData = $transfer->fresh(['items.variant.values', 'user:id,name,role'])->toArray();
-            $expense->refresh();
-            $transferData['payments']                = $expense->payments()->orderBy('id', 'asc')->get()->toArray();
-            $transferData['shipping_paid']           = (float)$expense->paid_amount;
-            $transferData['shipping_due']            = (float)$expense->due_amount;
-            $transferData['shipping_payment_status'] = $expense->payment_status;
-            $transferData['payment_method']          = $expense->payment_method;
-            $transferData                            = $this->maskTransferCostFields($transferData, $canViewCost);
-
-            return response()->json([
-                'status'  => 'success',
-                'message' => 'Payment deleted successfully from shipping expense',
-                'data'    => $transferData,
-            ]);
-        } catch (\Throwable $e) {
-            DB::rollBack();
-            if ($e instanceof ValidationException || $e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
-                throw $e;
-            }
-            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+        $transfer = StockTransfer::where('reference_no', $id)->first();
+        if (!$transfer && is_numeric($id)) {
+            $transfer = StockTransfer::find($id);
         }
+        if (!$transfer) {
+            return response()->json(['status' => 'error', 'message' => 'Transfer not found'], 404);
+        }
+
+        $this->assertTransferWarehouseAccess($request, $transfer->from_warehouse_id, $transfer->to_warehouse_id, true);
+
+        $expense = $this->findLinkedShippingExpense($transfer, false);
+        if (!$expense) {
+            return response()->json(['status' => 'error', 'message' => 'Associated expense not found'], 404);
+        }
+
+        $payment = ExpensePayment::where('expense_id', $expense->id)
+            ->where(function ($q) use ($paymentId) {
+                if (is_numeric($paymentId)) {
+                    $q->where('id', (int)$paymentId)->orWhere('reference_no', (string)$paymentId);
+                } else {
+                    $q->where('reference_no', (string)$paymentId);
+                }
+            })
+            ->first();
+
+        if (!$payment) {
+            return response()->json(['status' => 'error', 'message' => 'Payment record not found'], 404);
+        }
+
+        return response()->json([
+            'status'  => 'error',
+            'message' => 'Stock transfer shipping fees are always paid in full. Deleting individual payments into a due balance is disabled; edit the transfer to change split payment methods.',
+        ], 422);
     }
 }
 

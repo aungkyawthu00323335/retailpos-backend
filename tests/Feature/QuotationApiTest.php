@@ -2218,4 +2218,202 @@ class QuotationApiTest extends TestCase
             }
         }
     }
+
+    public function test_senior_accounting_filters_cursor_sort_and_19_col_csv_reconciliation(): void
+    {
+        $outlet = \App\Models\Outlet::create(['name' => 'Yangon Flagship', 'is_warehouse' => true]);
+        $customer = \App\Models\Customer::create(['name' => 'Golden Lotus Co', 'phone' => '09777111222']);
+        $staff = \App\Models\User::factory()->create(['name' => 'Aye Aye', 'role' => 'Manager']);
+
+        // 1. Open Sent quote linked via IDs + legacy "Name (Role)" created_by + date-only date
+        $qOpen = Quotation::create([
+            'reference_no' => 'QUO-AUD-001',
+            'customer_id' => $customer->id,
+            'customer_name' => 'Golden Lotus Co',
+            'warehouse_id' => $outlet->id,
+            'warehouse_name' => 'Yangon Flagship',
+            'user_id' => $staff->id,
+            'user_name' => '',
+            'created_by' => 'Aye Aye (Manager)',
+            'user_role' => 'Manager',
+            'date' => '2026-10-20',
+            'expiry_date' => now()->addDays(15)->toDateString(),
+            'tax_rate' => 5.0,
+            'tax_amount' => 45.0,
+            'discount' => 100.0,
+            'shipping' => 25.0,
+            'grand_total' => 970.0,
+            'status' => 'Sent',
+        ]);
+        QuotationItem::create([
+            'quotation_id' => $qOpen->id,
+            'product_code' => 'QUO-VAR-01',
+            'product_name' => 'Premium Silk',
+            'variant_name' => 'Emerald XL',
+            'unit_price' => 520.0,
+            'quantity' => 2.0,
+            'discount' => 40.0,
+            'subtotal' => 1000.0,
+        ]);
+
+        // 2. Past-due Sent quote (effectively Expired -> Closed Lost)
+        $qPastDue = Quotation::create([
+            'reference_no' => 'QUO-AUD-002',
+            'customer_name' => 'Walk-in Customer',
+            'warehouse_name' => 'Mandalay Depot',
+            'user_name' => 'Ko Min',
+            'created_by' => 'Ko Min',
+            'user_role' => 'Cashier',
+            'date' => '2026-10-21 09:30:00',
+            'expiry_date' => now()->subDays(3)->toDateString(),
+            'tax_rate' => 0.0,
+            'tax_amount' => 10.0,
+            'discount' => 20.0,
+            'shipping' => 5.0,
+            'grand_total' => 495.0,
+            'status' => 'Sent',
+        ]);
+        QuotationItem::create([
+            'quotation_id' => $qPastDue->id,
+            'product_code' => 'SKU-200',
+            'product_name' => 'Office Chair',
+            'variant_name' => 'Charcoal Mesh',
+            'unit_price' => 500.0,
+            'quantity' => 1.0,
+            'discount' => 0.0,
+            'subtotal' => 500.0,
+        ]);
+
+        // 3. Ordered (Converted) quote
+        $qOrdered = Quotation::create([
+            'reference_no' => 'QUO-AUD-003',
+            'customer_id' => $customer->id,
+            'customer_name' => 'Golden Lotus Co',
+            'warehouse_id' => $outlet->id,
+            'warehouse_name' => 'Yangon Flagship',
+            'user_id' => $staff->id,
+            'user_name' => 'Aye Aye',
+            'created_by' => 'Aye Aye',
+            'user_role' => 'Manager',
+            'date' => '2026-10-22 14:15:00',
+            'tax_rate' => 5.0,
+            'tax_amount' => 100.0,
+            'discount' => 50.0,
+            'shipping' => 0.0,
+            'grand_total' => 2050.0,
+            'status' => 'Ordered',
+        ]);
+        QuotationItem::create([
+            'quotation_id' => $qOrdered->id,
+            'product_code' => 'SKU-300',
+            'product_name' => 'Standing Desk',
+            'variant_name' => 'Walnut 140cm',
+            'unit_price' => 1015.0,
+            'quantity' => 2.0,
+            'discount' => 30.0,
+            'subtotal' => 2000.0,
+        ]);
+
+        // Case-insensitive status filter + live expiry enforcement
+        $sentLower = $this->getJson('/api/quotations?status=sent&no_items=1');
+        $sentLower->assertStatus(200);
+        $this->assertSame(1, $sentLower->json('total'));
+        $this->assertSame('QUO-AUD-001', $sentLower->json('data.0.reference_no'));
+
+        $expiredUpper = $this->getJson('/api/quotations?status=EXPIRED&no_items=1');
+        $expiredUpper->assertStatus(200);
+        $this->assertSame(1, $expiredUpper->json('total'));
+        $this->assertSame('QUO-AUD-002', $expiredUpper->json('data.0.reference_no'));
+
+        // Legacy "Aye Aye (Manager)" created_by matched by ?user=Aye Aye + inclusive date-only from_date=2026-10-20
+        $staffDateRes = $this->getJson('/api/quotations?user=Aye%20Aye&from_date=2026-10-20&to_date=2026-10-20&no_items=1');
+        $staffDateRes->assertStatus(200);
+        $this->assertSame(1, $staffDateRes->json('total'));
+        $this->assertSame('QUO-AUD-001', $staffDateRes->json('data.0.reference_no'));
+
+        // Search by variant_name and by QUO-prefixed item product_code
+        $variantSearch = $this->getJson('/api/quotations?search=Emerald%20XL&no_items=1');
+        $variantSearch->assertStatus(200);
+        $this->assertSame(1, $variantSearch->json('total'));
+        $this->assertSame('QUO-AUD-001', $variantSearch->json('data.0.reference_no'));
+
+        $quoCodeSearch = $this->getJson('/api/quotations?search=QUO-VAR-01&no_items=1');
+        $quoCodeSearch->assertStatus(200);
+        $this->assertSame(1, $quoCodeSearch->json('total'));
+        $this->assertSame('QUO-AUD-001', $quoCodeSearch->json('data.0.reference_no'));
+
+        // Cursor pagination sorted by grand_total desc
+        $p1 = $this->getJson('/api/quotations?sort_by=grand_total&sort_order=desc&per_page=2&no_items=1');
+        $p1->assertStatus(200);
+        $this->assertEquals([2050.0, 970.0], array_map(fn($r) => (float)$r['grand_total'], $p1->json('data')));
+        $cursor = $p1->json('pagination.next_cursor');
+        $this->assertNotEmpty($cursor);
+
+        $p2 = $this->getJson('/api/quotations?sort_by=grand_total&sort_order=desc&per_page=2&no_items=1&cursor=' . urlencode($cursor));
+        $p2->assertStatus(200);
+        $this->assertEquals([495.0], array_map(fn($r) => (float)$r['grand_total'], $p2->json('data')));
+
+        // CSV export: exact 19 columns across header, data rows, TOTAL, and all 3 accounting breakdown rows
+        $csvRes = $this->get('/api/quotations/export?sort_by=grand_total&sort_order=desc');
+        $csvRes->assertStatus(200);
+        $csv = $csvRes->streamedContent();
+        $this->assertTrue(str_starts_with($csv, "\xEF\xBB\xBF"));
+
+        $rows = [];
+        $fp = fopen('php://temp', 'r+');
+        fwrite($fp, substr($csv, 3));
+        rewind($fp);
+        while (($r = fgetcsv($fp)) !== false) {
+            $rows[] = $r;
+        }
+        fclose($fp);
+
+        $headerIdx = null;
+        foreach ($rows as $idx => $r) {
+            if (($r[0] ?? '') === 'SN') {
+                $headerIdx = $idx;
+                break;
+            }
+        }
+        $this->assertNotNull($headerIdx);
+        $this->assertCount(19, $rows[$headerIdx], 'CSV header must have exactly 19 columns');
+
+        $summaryByCode = [];
+        for ($i = $headerIdx + 1; $i < count($rows); $i++) {
+            if (count($rows[$i]) === 1 && trim((string)($rows[$i][0] ?? '')) === '') {
+                continue;
+            }
+            $this->assertCount(19, $rows[$i], "CSV row #{$i} ({$rows[$i][0]}) must have exactly 19 columns");
+            if (in_array($rows[$i][0], ['TOTAL', 'PIPELINE (Active Open)', 'ORDERED (Converted)', 'CLOSED LOST'], true)) {
+                $summaryByCode[$rows[$i][0]] = $rows[$i];
+            }
+        }
+
+        $this->assertArrayHasKey('TOTAL', $summaryByCode);
+        $this->assertArrayHasKey('PIPELINE (Active Open)', $summaryByCode);
+        $this->assertArrayHasKey('ORDERED (Converted)', $summaryByCode);
+        $this->assertArrayHasKey('CLOSED LOST', $summaryByCode);
+
+        // Exact accounting reconciliation: Pipeline + Ordered + Closed Lost == TOTAL for every numeric column
+        foreach ([6, 7, 8, 9, 16, 18] as $colIdx) {
+            $totalVal = (float)$summaryByCode['TOTAL'][$colIdx];
+            $sumBuckets = (float)$summaryByCode['PIPELINE (Active Open)'][$colIdx]
+                + (float)$summaryByCode['ORDERED (Converted)'][$colIdx]
+                + (float)$summaryByCode['CLOSED LOST'][$colIdx];
+            $this->assertEqualsWithDelta($totalVal, $sumBuckets, 0.01, "Accounting mismatch on CSV column index {$colIdx}");
+        }
+        $this->assertSame('3515', $summaryByCode['TOTAL'][9]);
+        $this->assertSame('970', $summaryByCode['PIPELINE (Active Open)'][9]);
+        $this->assertSame('2050', $summaryByCode['ORDERED (Converted)'][9]);
+        $this->assertSame('495', $summaryByCode['CLOSED LOST'][9]);
+        $this->assertSame('70', $summaryByCode['TOTAL'][18]);
+
+        // Metadata header must include Created By Filter when passed via ?user=
+        $userExport = $this->get('/api/quotations/export?user=Aye%20Aye&user_role=Manager');
+        $userExport->assertStatus(200);
+        $userCsv = $userExport->streamedContent();
+        $this->assertStringContainsString('"Created By Filter","Aye Aye"', $userCsv);
+        $this->assertStringContainsString('"User Role Filter",Manager', $userCsv);
+        $this->assertStringContainsString('TOTAL,"2 Quotations"', $userCsv);
+    }
 }

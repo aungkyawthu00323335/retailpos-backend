@@ -17,8 +17,10 @@ use App\Models\SaleItem;
 use App\Models\StockAdjustmentItem;
 use App\Models\StockTransferItem;
 use App\Services\FifoInventoryService;
+use App\Services\ImageCleanupService;
 use App\Services\ProductUnitConversionService;
 use App\Services\PurchaseAccountingService;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -66,30 +68,29 @@ class ProductCreateService
                 $costPrice = isset($data['cost_price']) ? (float)$data['cost_price'] : (isset($data['purchase_price']) ? (float)$data['purchase_price'] : 0.0);
                 $sellingPrice = isset($data['selling_price']) ? (float)$data['selling_price'] : (isset($data['retail_price']) ? (float)$data['retail_price'] : 0.0);
                 $rawRetailPrices = $data['retail_prices'] ?? $data['selling_prices'] ?? null;
-                $retailPrices = is_array($rawRetailPrices)
+                $parsedRetailPrices = is_array($rawRetailPrices)
                     ? array_values(array_filter(array_map('floatval', $rawRetailPrices), fn($p) => $p > 0))
                     : [];
-                if ($sellingPrice <= 0 && !empty($retailPrices)) {
-                    $sellingPrice = (float)$retailPrices[0];
+                if ($sellingPrice <= 0 && !empty($parsedRetailPrices)) {
+                    $sellingPrice = (float)$parsedRetailPrices[0];
                 }
-                if (empty($retailPrices) && $sellingPrice > 0) {
-                    $retailPrices = [$sellingPrice];
-                }
+                // Strictly single retail price per product (no multi-tier 2nd/3rd prices)
+                $retailPrices = $sellingPrice > 0 ? [$sellingPrice] : [];
 
                 $wholesalePrice = isset($data['wholesale_price']) ? (float)$data['wholesale_price'] : 0.0;
-                $wholesalePrices = isset($data['wholesale_prices']) && is_array($data['wholesale_prices'])
+                $parsedWholesalePrices = isset($data['wholesale_prices']) && is_array($data['wholesale_prices'])
                     ? array_values(array_filter(array_map('floatval', $data['wholesale_prices']), fn($p) => $p > 0))
                     : [];
-                if ($wholesalePrice <= 0 && !empty($wholesalePrices)) {
-                    $wholesalePrice = (float)$wholesalePrices[0];
+                if ($wholesalePrice <= 0 && !empty($parsedWholesalePrices)) {
+                    $wholesalePrice = (float)$parsedWholesalePrices[0];
                 }
-                if (empty($wholesalePrices) && $wholesalePrice > 0) {
-                    $wholesalePrices = [$wholesalePrice];
-                }
+                // Strictly single wholesale price per product
+                $wholesalePrices = $wholesalePrice > 0 ? [$wholesalePrice] : [];
 
                 $stockAlert = isset($data['stock_alert']) ? (float)$data['stock_alert'] : (isset($data['alert_quantity']) ? (float)$data['alert_quantity'] : 10.0);
                 $hasVariants = !empty($data['has_variants']);
                 $isActive = isset($data['is_active']) ? (bool)$data['is_active'] : (isset($data['status']) ? $data['status'] === 'Active' : true);
+                $refs = $this->reconcileMasterReferences($data);
 
                 // 2. Create Base Product
                 $product = Product::create([
@@ -100,20 +101,20 @@ class ProductCreateService
                     'barcode_symbology' => $data['barcode_symbology'] ?? 'CODE128',
                     'name' => $data['name'],
                     'alternative_name' => $data['alternative_name'] ?? null,
-                    'category_id' => $data['category_id'] ?? null,
-                    'category_name' => $data['category_name'] ?? 'General',
-                    'sub_category_id' => $data['sub_category_id'] ?? $data['subcategory_id'] ?? null,
-                    'sub_category_name' => $data['sub_category_name'] ?? $data['subcategory_name'] ?? null,
-                    'brand_id' => $data['brand_id'] ?? null,
-                    'brand_name' => $data['brand_name'] ?? 'Generic',
-                    'supplier_id' => $data['supplier_id'] ?? null,
-                    'supplier_name' => $data['supplier_name'] ?? null,
-                    'base_unit_id' => $data['base_unit_id'] ?? null,
-                    'unit_name' => $data['unit_name'] ?? 'Piece',
-                    'sale_unit_id' => $data['sale_unit_id'] ?? null,
-                    'sale_unit' => $data['sale_unit'] ?? ($data['unit_name'] ?? 'Piece'),
-                    'purchase_unit_id' => $data['purchase_unit_id'] ?? null,
-                    'purchase_unit' => $data['purchase_unit'] ?? ($data['unit_name'] ?? 'Piece'),
+                    'category_id' => $refs['category_id'],
+                    'category_name' => $refs['category_name'] ?? 'General',
+                    'sub_category_id' => $refs['sub_category_id'],
+                    'sub_category_name' => $refs['sub_category_name'],
+                    'brand_id' => $refs['brand_id'],
+                    'brand_name' => $refs['brand_name'] ?? 'Generic',
+                    'supplier_id' => $refs['supplier_id'],
+                    'supplier_name' => $refs['supplier_name'],
+                    'base_unit_id' => $refs['base_unit_id'],
+                    'unit_name' => $refs['unit_name'] ?? 'Piece',
+                    'sale_unit_id' => $refs['sale_unit_id'],
+                    'sale_unit' => $refs['sale_unit'] ?? ($refs['unit_name'] ?? 'Piece'),
+                    'purchase_unit_id' => $refs['purchase_unit_id'],
+                    'purchase_unit' => $refs['purchase_unit'] ?? ($refs['unit_name'] ?? 'Piece'),
                     'cost_price' => $costPrice,
                     'purchase_price' => $costPrice,
                     'selling_price' => $sellingPrice,
@@ -137,6 +138,7 @@ class ProductCreateService
                     'added_by' => $data['added_by'] ?? auth()->user()?->name ?? 'System',
                     'created_by' => auth()->id(),
                 ]);
+                $this->recordHighWaterSku((string) $sku);
 
                 // 3. Process Product Variants if Variable Product
                 $createdVariants = [];
@@ -154,26 +156,22 @@ class ProductCreateService
                         $vCost = isset($vData['cost_price']) ? (float)$vData['cost_price'] : $costPrice;
                         $vPrice = isset($vData['selling_price']) ? (float)$vData['selling_price'] : (isset($vData['retail_price']) ? (float)$vData['retail_price'] : $sellingPrice);
                         $vRawRetailPrices = $vData['retail_prices'] ?? $vData['selling_prices'] ?? null;
-                        $vRetailPrices = is_array($vRawRetailPrices)
+                        $vParsedRetail = is_array($vRawRetailPrices)
                             ? array_values(array_filter(array_map('floatval', $vRawRetailPrices), fn($p) => $p > 0))
                             : [];
-                        if ($vPrice <= 0 && !empty($vRetailPrices)) {
-                            $vPrice = (float)$vRetailPrices[0];
+                        if ($vPrice <= 0 && !empty($vParsedRetail)) {
+                            $vPrice = (float)$vParsedRetail[0];
                         }
-                        if (empty($vRetailPrices) && $vPrice > 0) {
-                            $vRetailPrices = [$vPrice];
-                        }
+                        $vRetailPrices = $vPrice > 0 ? [$vPrice] : [];
 
                         $vWholesale = isset($vData['wholesale_price']) ? (float)$vData['wholesale_price'] : $wholesalePrice;
-                        $vWholesalePrices = isset($vData['wholesale_prices']) && is_array($vData['wholesale_prices'])
+                        $vParsedWholesale = isset($vData['wholesale_prices']) && is_array($vData['wholesale_prices'])
                             ? array_values(array_filter(array_map('floatval', $vData['wholesale_prices']), fn($p) => $p > 0))
                             : [];
-                        if ($vWholesale <= 0 && !empty($vWholesalePrices)) {
-                            $vWholesale = (float)$vWholesalePrices[0];
+                        if ($vWholesale <= 0 && !empty($vParsedWholesale)) {
+                            $vWholesale = (float)$vParsedWholesale[0];
                         }
-                        if (empty($vWholesalePrices) && $vWholesale > 0) {
-                            $vWholesalePrices = [$vWholesale];
-                        }
+                        $vWholesalePrices = $vWholesale > 0 ? [$vWholesale] : [];
                         $vActive = isset($vData['is_active']) ? (bool)$vData['is_active'] : true;
 
                         $variant = ProductVariant::create([
@@ -571,7 +569,13 @@ class ProductCreateService
                     });
                 }
 
-                return $product->load(['variants.values', 'images', 'unitLinks']);
+                return $product->load([
+                    'variants.values',
+                    'images',
+                    'unitLinks',
+                    'stockBalances:id,product_id,product_variant_id,warehouse_id,quantity',
+                    'stockBalances.warehouse:id,name,is_active',
+                ]);
             });
         } catch (\Throwable $e) {
             // Clean up any uploaded files on transaction rollback
@@ -596,7 +600,17 @@ class ProductCreateService
         return DB::transaction(function () use ($product, $data) {
             $product = Product::query()->lockForUpdate()->findOrFail($product->id);
 
-            $previousImageUrl = (string)$product->image_url;
+            $previousImageUrl = trim((string)($product->image_url ?? ''));
+            $oldImageCandidates = [];
+            if ($previousImageUrl !== '') {
+                $oldImageCandidates[] = $previousImageUrl;
+            }
+            foreach ($product->images()->pluck('path') as $existingPath) {
+                $existingPath = trim((string)$existingPath);
+                if ($existingPath !== '') {
+                    $oldImageCandidates[] = $existingPath;
+                }
+            }
             $fillable = [
                 'code', 'sku', 'barcode', 'barcode_symbology', 'name',
                 'alternative_name', 'category_id', 'category_name',
@@ -609,6 +623,36 @@ class ProductCreateService
                 'image_url', 'status', 'is_active', 'added_by',
             ];
             $updates = array_intersect_key($data, array_flip($fillable));
+            $refKeys = [
+                'category_id', 'category_name', 'sub_category_id', 'sub_category_name',
+                'subcategory_id', 'subcategory_name', 'brand_id', 'brand_name',
+                'supplier_id', 'supplier_name', 'base_unit_id', 'unit_name',
+                'sale_unit_id', 'sale_unit', 'purchase_unit_id', 'purchase_unit',
+            ];
+            if (!empty(array_intersect(array_keys($data), $refKeys))) {
+                $mergedForRefs = array_merge([
+                    'category_id' => $product->category_id,
+                    'category_name' => $product->category_name,
+                    'sub_category_id' => $product->sub_category_id,
+                    'sub_category_name' => $product->sub_category_name,
+                    'brand_id' => $product->brand_id,
+                    'brand_name' => $product->brand_name,
+                    'supplier_id' => $product->supplier_id,
+                    'supplier_name' => $product->supplier_name,
+                    'base_unit_id' => $product->base_unit_id,
+                    'unit_name' => $product->unit_name,
+                    'sale_unit_id' => $product->sale_unit_id,
+                    'sale_unit' => $product->sale_unit,
+                    'purchase_unit_id' => $product->purchase_unit_id,
+                    'purchase_unit' => $product->purchase_unit,
+                ], $data);
+                $refs = $this->reconcileMasterReferences($mergedForRefs);
+                foreach (['category_id', 'category_name', 'sub_category_id', 'sub_category_name', 'brand_id', 'brand_name', 'supplier_id', 'supplier_name', 'base_unit_id', 'unit_name', 'sale_unit_id', 'sale_unit', 'purchase_unit_id', 'purchase_unit'] as $rk) {
+                    if (array_key_exists($rk, $data) || array_key_exists('subcategory_id', $data) || array_key_exists('subcategory_name', $data)) {
+                        $updates[$rk] = $refs[$rk];
+                    }
+                }
+            }
 
             if (array_key_exists('cost_price', $data)) {
                 $updates['cost_price'] = (float)$data['cost_price'];
@@ -629,29 +673,47 @@ class ProductCreateService
                     array_map('floatval', $data['retail_prices']),
                     fn ($price) => $price > 0,
                 ));
-                $updates['retail_prices'] = $rPrices;
-                if (!empty($rPrices)) {
-                    $updates['selling_price'] = (float)$rPrices[0];
-                    $updates['retail_price'] = (float)$rPrices[0];
+                $primaryRetail = (float)($updates['selling_price'] ?? ($rPrices[0] ?? 0));
+                if ($primaryRetail <= 0 && !empty($rPrices)) {
+                    $primaryRetail = (float)$rPrices[0];
+                }
+                $updates['retail_prices'] = $primaryRetail > 0 ? [$primaryRetail] : [];
+                if ($primaryRetail > 0) {
+                    $updates['selling_price'] = $primaryRetail;
+                    $updates['retail_price'] = $primaryRetail;
                 }
             } elseif (array_key_exists('selling_prices', $data) && is_array($data['selling_prices'])) {
                 $rPrices = array_values(array_filter(
                     array_map('floatval', $data['selling_prices']),
                     fn ($price) => $price > 0,
                 ));
-                $updates['retail_prices'] = $rPrices;
-                if (!empty($rPrices)) {
-                    $updates['selling_price'] = (float)$rPrices[0];
-                    $updates['retail_price'] = (float)$rPrices[0];
+                $primaryRetail = (float)($updates['selling_price'] ?? ($rPrices[0] ?? 0));
+                if ($primaryRetail <= 0 && !empty($rPrices)) {
+                    $primaryRetail = (float)$rPrices[0];
                 }
+                $updates['retail_prices'] = $primaryRetail > 0 ? [$primaryRetail] : [];
+                if ($primaryRetail > 0) {
+                    $updates['selling_price'] = $primaryRetail;
+                    $updates['retail_price'] = $primaryRetail;
+                }
+            } elseif (isset($updates['selling_price'])) {
+                $primaryRetail = (float)$updates['selling_price'];
+                $updates['retail_prices'] = $primaryRetail > 0 ? [$primaryRetail] : [];
             }
             if (array_key_exists('wholesale_prices', $data) && is_array($data['wholesale_prices'])) {
                 $prices = array_values(array_filter(
                     array_map('floatval', $data['wholesale_prices']),
                     fn ($price) => $price > 0,
                 ));
-                $updates['wholesale_prices'] = $prices;
-                $updates['wholesale_price'] = (float)($prices[0] ?? $data['wholesale_price'] ?? 0);
+                $primaryWholesale = (float)($data['wholesale_price'] ?? ($prices[0] ?? 0));
+                if ($primaryWholesale <= 0 && !empty($prices)) {
+                    $primaryWholesale = (float)$prices[0];
+                }
+                $updates['wholesale_price'] = $primaryWholesale;
+                $updates['wholesale_prices'] = $primaryWholesale > 0 ? [$primaryWholesale] : [];
+            } elseif (isset($updates['wholesale_price'])) {
+                $primaryWholesale = (float)$updates['wholesale_price'];
+                $updates['wholesale_prices'] = $primaryWholesale > 0 ? [$primaryWholesale] : [];
             }
             if (array_key_exists('stock_alert', $data)) {
                 $alert = (float)$data['stock_alert'];
@@ -700,28 +762,39 @@ class ProductCreateService
                         ? (float)($variantData['cost_price'] ?? $variantData['purchase_price'] ?? 0)
                         : ($variant->exists ? (float)$variant->cost_price : 0.0);
                     $variantSelling = (float)($variantData['selling_price'] ?? $variantData['retail_price'] ?? 0);
-                    $variantRetailPrices = is_array($variantData['retail_prices'] ?? $variantData['selling_prices'] ?? null)
+                    $parsedVariantRetail = is_array($variantData['retail_prices'] ?? $variantData['selling_prices'] ?? null)
                         ? array_values(array_filter(
                             array_map('floatval', $variantData['retail_prices'] ?? $variantData['selling_prices']),
                             fn ($price) => $price > 0,
                         ))
                         : [];
-                    if (!$variantSelling && $variantRetailPrices) {
-                        $variantSelling = (float)$variantRetailPrices[0];
+                    if ($variantSelling <= 0 && !empty($parsedVariantRetail)) {
+                        $variantSelling = (float)$parsedVariantRetail[0];
                     }
-                    if (empty($variantRetailPrices) && $variantSelling > 0) {
-                        $variantRetailPrices = [$variantSelling];
-                    }
+                    $variantRetailPrices = $variantSelling > 0 ? [$variantSelling] : [];
 
-                    $variantWholesalePrices = is_array($variantData['wholesale_prices'] ?? null)
+                    $parsedVariantWholesale = is_array($variantData['wholesale_prices'] ?? null)
                         ? array_values(array_filter(
                             array_map('floatval', $variantData['wholesale_prices']),
                             fn ($price) => $price > 0,
                         ))
                         : [];
-                    $variantWholesale = (float)($variantData['wholesale_price'] ?? ($variantWholesalePrices[0] ?? 0));
-                    if (!$variantWholesale && $variantWholesalePrices) {
-                        $variantWholesale = (float)$variantWholesalePrices[0];
+                    $variantWholesale = (float)($variantData['wholesale_price'] ?? ($parsedVariantWholesale[0] ?? 0));
+                    if ($variantWholesale <= 0 && !empty($parsedVariantWholesale)) {
+                        $variantWholesale = (float)$parsedVariantWholesale[0];
+                    }
+                    $variantWholesalePrices = $variantWholesale > 0 ? [$variantWholesale] : [];
+
+                    $previousVariantImage = trim((string)($variant->image_url ?? ''));
+                    $nextVariantImage = array_key_exists('image_url', $variantData)
+                        ? trim((string)($variantData['image_url'] ?? ''))
+                        : $previousVariantImage;
+                    if (
+                        array_key_exists('image_url', $variantData) &&
+                        $previousVariantImage !== '' &&
+                        $previousVariantImage !== $nextVariantImage
+                    ) {
+                        $oldImageCandidates[] = $previousVariantImage;
                     }
 
                     $variant->fill([
@@ -736,7 +809,9 @@ class ProductCreateService
                         'wholesale_prices' => $variantWholesalePrices,
                         'is_active' => array_key_exists('is_active', $variantData) ? (bool)$variantData['is_active'] : true,
                         'sort_order' => (int)$sortOrder,
-                        'image_url' => array_key_exists('image_url', $variantData) ? $variantData['image_url'] : ($variant->image_url ?? null),
+                        'image_url' => array_key_exists('image_url', $variantData)
+                            ? ($nextVariantImage !== '' ? $nextVariantImage : null)
+                            : ($variant->image_url ?? null),
                     ]);
                     $variant->save();
                     $keptVariantIds[] = $variant->id;
@@ -781,6 +856,10 @@ class ProductCreateService
                                 "Variant '{$staleVariant->name}' ({$staleVariant->sku}) cannot be removed because it has stock on hand, active FIFO batches, or historical transactions. Deactivate it instead.",
                             ],
                         ]);
+                    }
+                    $staleVariantImage = trim((string)($staleVariant->image_url ?? ''));
+                    if ($staleVariantImage !== '') {
+                        $oldImageCandidates[] = $staleVariantImage;
                     }
                     $staleVariant->delete();
                 }
@@ -988,27 +1067,143 @@ class ProductCreateService
                 }
             }
 
-            // The edit form uses remote image URLs. Keep existing images when
-            // no new URL is supplied, and update the primary image in place.
-            $imageUrl = trim((string)($data['image_url'] ?? ''));
-            if ($imageUrl !== '' && $imageUrl !== $previousImageUrl) {
-                $product->update(['image_url' => $imageUrl]);
-                $primary = $product->images()->where('is_primary', true)->first();
-                if ($primary) {
-                    $primary->update(['path' => $imageUrl, 'original_name' => 'remote_image']);
-                } else {
+            // Synchronize product_images table atomically so replaced or removed images
+            // never leave stale rows in the database or orphaned files in storage.
+            if (array_key_exists('images', $data) && is_array($data['images'])) {
+                $normalizedImages = [];
+                foreach (array_values($data['images']) as $imageEntry) {
+                    $url = is_array($imageEntry) ? ($imageEntry['url'] ?? '') : (string)$imageEntry;
+                    $url = trim((string)$url);
+                    if ($url !== '') {
+                        $normalizedImages[] = $url;
+                    }
+                }
+                $primaryIdx = (int)($data['primary_image_index'] ?? 0);
+                if ($primaryIdx < 0 || $primaryIdx >= count($normalizedImages)) {
+                    $primaryIdx = 0;
+                }
+
+                $product->images()->delete();
+                foreach ($normalizedImages as $idx => $url) {
                     $product->images()->create([
                         'disk' => 'public',
-                        'path' => $imageUrl,
+                        'path' => $url,
                         'original_name' => 'remote_image',
-                        'is_primary' => true,
-                        'sort_order' => 0,
+                        'is_primary' => ($idx === $primaryIdx),
+                        'sort_order' => $idx,
                     ]);
+                }
+
+                $syncedPrimary = $normalizedImages[$primaryIdx] ?? '';
+                if ((string)($product->image_url ?? '') !== $syncedPrimary) {
+                    $product->update(['image_url' => $syncedPrimary]);
+                }
+            } elseif (array_key_exists('image_url', $data)) {
+                $imageUrl = trim((string)($data['image_url'] ?? ''));
+                if ($imageUrl === '') {
+                    // User explicitly cleared the product image: remove all DB rows too.
+                    $product->update(['image_url' => '']);
+                    $product->images()->delete();
+                } else {
+                    if ($imageUrl !== $previousImageUrl) {
+                        $product->update(['image_url' => $imageUrl]);
+                    }
+                    $existingRows = $product->images()->get();
+                    $alreadySynced = $existingRows->count() === 1
+                        && $existingRows->first()->is_primary
+                        && trim((string)$existingRows->first()->path) === $imageUrl;
+
+                    if (!$alreadySynced) {
+                        $product->images()->delete();
+                        $product->images()->create([
+                            'disk' => 'public',
+                            'path' => $imageUrl,
+                            'original_name' => 'remote_image',
+                            'is_primary' => true,
+                            'sort_order' => 0,
+                        ]);
+                    }
                 }
             }
 
-            return $product->fresh(['variants.values', 'images', 'unitLinks']);
+            if (!empty($oldImageCandidates)) {
+                app(ImageCleanupService::class)->scheduleDeleteAfterCommit($oldImageCandidates);
+            }
+
+            return $product->fresh([
+                'variants.values',
+                'images',
+                'unitLinks',
+                'stockBalances:id,product_id,product_variant_id,warehouse_id,quantity',
+                'stockBalances.warehouse:id,name,is_active',
+            ]);
         });
+    }
+
+    private const SKU_HIGH_WATER_CACHE_KEY = 'product_numeric_sku_high_water_v1';
+
+    private function recordHighWaterSku(?string $rawSku): void
+    {
+        if ($rawSku === null || $rawSku === '' || !ctype_digit($rawSku)) {
+            return;
+        }
+        // Ignore 12–13 digit EAN/UPC barcodes so sequential 5–8 digit product codes stay clean
+        if (strlen($rawSku) > 9) {
+            return;
+        }
+        $num = (int) $rawSku;
+        $cached = (int) Cache::get(self::SKU_HIGH_WATER_CACHE_KEY, 0);
+        if ($num > $cached) {
+            Cache::put(self::SKU_HIGH_WATER_CACHE_KEY, $num, 600);
+        }
+    }
+
+    private function computeNumericHighWater(): int
+    {
+        $maxVal = 10000;
+        try {
+            $driver = DB::connection()->getDriverName();
+            if ($driver === 'sqlite') {
+                $maxCode = DB::table('products')
+                    ->whereRaw("LENGTH(code) <= 9 AND code GLOB '[0-9]*' AND code NOT GLOB '*[^0-9]*'")
+                    ->selectRaw("MAX(CAST(code AS INTEGER)) as max_val")
+                    ->value('max_val');
+                $maxVariantSku = DB::table('product_variants')
+                    ->whereRaw("LENGTH(sku) <= 9 AND sku GLOB '[0-9]*' AND sku NOT GLOB '*[^0-9]*'")
+                    ->selectRaw("MAX(CAST(sku AS INTEGER)) as max_val")
+                    ->value('max_val');
+            } else {
+                $maxCode = DB::table('products')
+                    ->whereRaw("CHAR_LENGTH(code) <= 9 AND code REGEXP '^[0-9]+$'")
+                    ->selectRaw("MAX(CAST(code AS UNSIGNED)) as max_val")
+                    ->value('max_val');
+                $maxVariantSku = DB::table('product_variants')
+                    ->whereRaw("CHAR_LENGTH(sku) <= 9 AND sku REGEXP '^[0-9]+$'")
+                    ->selectRaw("MAX(CAST(sku AS UNSIGNED)) as max_val")
+                    ->value('max_val');
+            }
+            if ($maxCode) {
+                $maxVal = max($maxVal, (int) $maxCode);
+            }
+            if ($maxVariantSku) {
+                $maxVal = max($maxVal, (int) $maxVariantSku);
+            }
+        } catch (\Throwable $e) {
+            // Gracefully fall back to ID-based baseline
+        }
+        return $maxVal;
+    }
+
+    private function isSkuTaken(string $sku, int $candidate): bool
+    {
+        // Separate equality lookups hit individual B-Tree indexes in <0.1ms
+        // instead of forcing a full-table scan with multi-column OR clauses.
+        return DB::table('products')->where('code', $sku)->exists()
+            || DB::table('products')->where('sku', $sku)->exists()
+            || DB::table('products')->where('barcode', $sku)->exists()
+            || DB::table('products')->where('id', $candidate)->exists()
+            || DB::table('product_variants')->where('sku', $sku)->exists()
+            || DB::table('product_variants')->where('barcode', $sku)->exists();
     }
 
     public function generateNextSku(): string
@@ -1017,59 +1212,27 @@ class ProductCreateService
         $nextBase = $lastId + 10000;
         $candidate = max($nextBase + 1, 10001);
 
-        try {
-            $driver = DB::connection()->getDriverName();
-            if ($driver === 'sqlite') {
-                $maxCode = DB::table('products')
-                    ->whereRaw("code GLOB '[0-9]*' AND code NOT GLOB '*[^0-9]*'")
-                    ->selectRaw("MAX(CAST(code AS INTEGER)) as max_val")
-                    ->value('max_val');
-                $maxVariantSku = DB::table('product_variants')
-                    ->whereRaw("sku GLOB '[0-9]*' AND sku NOT GLOB '*[^0-9]*'")
-                    ->selectRaw("MAX(CAST(sku AS INTEGER)) as max_val")
-                    ->value('max_val');
-            } else {
-                $maxCode = DB::table('products')
-                    ->whereRaw("code REGEXP '^[0-9]+$'")
-                    ->selectRaw("MAX(CAST(code AS UNSIGNED)) as max_val")
-                    ->value('max_val');
-                $maxVariantSku = DB::table('product_variants')
-                    ->whereRaw("sku REGEXP '^[0-9]+$'")
-                    ->selectRaw("MAX(CAST(sku AS UNSIGNED)) as max_val")
-                    ->value('max_val');
-            }
+        // On large catalogs (>500 products), avoid running full-table REGEXP scans
+        // on every create-options request by caching the numeric high-water mark.
+        $highWater = $lastId > 500
+            ? (int) Cache::remember(
+                self::SKU_HIGH_WATER_CACHE_KEY,
+                600,
+                fn () => $this->computeNumericHighWater()
+            )
+            : $this->computeNumericHighWater();
 
-            if ($maxCode) {
-                $candidate = max($candidate, (int) $maxCode + 1);
-            }
-            if ($maxVariantSku) {
-                $candidate = max($candidate, (int) $maxVariantSku + 1);
-            }
-        } catch (\Throwable $e) {
-            // Gracefully fall back to candidate
+        if ($highWater >= $candidate) {
+            $candidate = $highWater + 1;
         }
 
         $sku = (string) $candidate;
-
-        while (
-            DB::table('products')
-                ->where(function ($q) use ($sku, $candidate) {
-                    $q->where('code', $sku)
-                        ->orWhere('sku', $sku)
-                        ->orWhere('barcode', $sku)
-                        ->orWhere('id', $candidate);
-                })
-                ->exists() ||
-            DB::table('product_variants')
-                ->where(function ($q) use ($sku) {
-                    $q->where('sku', $sku)
-                        ->orWhere('barcode', $sku);
-                })
-                ->exists()
-        ) {
+        while ($this->isSkuTaken($sku, $candidate)) {
             $candidate++;
             $sku = (string) $candidate;
         }
+
+        $this->recordHighWaterSku($sku);
 
         return $sku;
     }
@@ -1084,5 +1247,228 @@ class ProductCreateService
         }
 
         return $barcode;
+    }
+
+    /**
+     * Senior Accounting Master-Reference Reconciliation:
+     * - Normalizes non-positive IDs (0 / '') to null so invalid FKs never persist.
+     * - Reconciles canonical master IDs & names for Category, Sub-Category, Brand,
+     *   Supplier, Base Unit, Sale Unit, and Purchase Unit.
+     * - Strictly rejects cross-category Sub-Category mismatches so category-level
+     *   profit & inventory reports remain 100% accurate.
+     */
+    private function reconcileMasterReferences(array $data): array
+    {
+        $posInt = static function (mixed $v): ?int {
+            if ($v === null || $v === '') {
+                return null;
+            }
+            $n = (int) $v;
+            return $n > 0 ? $n : null;
+        };
+        $cleanStr = static function (mixed $v): ?string {
+            if ($v === null) {
+                return null;
+            }
+            $s = trim((string) $v);
+            return $s !== '' ? $s : null;
+        };
+
+        $categoryId = $posInt($data['category_id'] ?? null);
+        $categoryName = $cleanStr($data['category_name'] ?? null);
+        if ($categoryId !== null) {
+            $catRow = DB::table('product_categories')->select('id', 'name')->where('id', $categoryId)->first();
+            if ($catRow && $categoryName === null) {
+                $categoryName = trim((string) $catRow->name);
+            }
+        } elseif ($categoryName !== null) {
+            $catRow = DB::table('product_categories')
+                ->select('id', 'name')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($categoryName, 'UTF-8')])
+                ->first();
+            if ($catRow) {
+                $categoryId = (int) $catRow->id;
+            }
+        }
+
+        $subCategoryId = $posInt($data['sub_category_id'] ?? $data['subcategory_id'] ?? null);
+        $subCategoryName = $cleanStr($data['sub_category_name'] ?? $data['subcategory_name'] ?? null);
+        if ($subCategoryId !== null) {
+            $subRow = DB::table('sub_categories')
+                ->select('id', 'name', 'parent_category_id', 'parent_category_name')
+                ->where('id', $subCategoryId)
+                ->first();
+            if ($subRow) {
+                $rowParentId = $posInt($subRow->parent_category_id ?? null);
+                $rowParentName = $cleanStr($subRow->parent_category_name ?? null);
+                $idMismatch = $categoryId !== null && $rowParentId !== null && $rowParentId !== $categoryId;
+                $nameMatches = $categoryName !== null && $rowParentName !== null
+                    && mb_strtolower($categoryName, 'UTF-8') === mb_strtolower($rowParentName, 'UTF-8');
+                if ($idMismatch && !$nameMatches) {
+                    throw ValidationException::withMessages([
+                        'sub_category_id' => ['Selected sub-category does not belong to the selected product category.'],
+                    ]);
+                }
+                if ($subCategoryName === null) {
+                    $subCategoryName = trim((string) $subRow->name);
+                }
+            }
+        } elseif ($subCategoryName !== null) {
+            $subQ = DB::table('sub_categories')
+                ->select('id', 'name', 'parent_category_id', 'parent_category_name')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($subCategoryName, 'UTF-8')]);
+            if ($categoryId !== null || $categoryName !== null) {
+                $subQ->where(static function ($q) use ($categoryId, $categoryName) {
+                    if ($categoryId !== null) {
+                        $q->where('parent_category_id', $categoryId);
+                    }
+                    if ($categoryName !== null) {
+                        $method = $categoryId !== null ? 'orWhereRaw' : 'whereRaw';
+                        $q->{$method}('LOWER(TRIM(parent_category_name)) = ?', [mb_strtolower($categoryName, 'UTF-8')]);
+                    }
+                });
+            }
+            $matchedSub = $subQ->first();
+            if ($matchedSub) {
+                $subCategoryId = (int) $matchedSub->id;
+            } else {
+                // Check if this sub-category exists ONLY under a different parent category
+                $otherParentSub = DB::table('sub_categories')
+                    ->select('id', 'parent_category_id', 'parent_category_name')
+                    ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($subCategoryName, 'UTF-8')])
+                    ->first();
+                if ($otherParentSub && ($categoryId !== null || $categoryName !== null)) {
+                    throw ValidationException::withMessages([
+                        'sub_category_name' => ['Selected sub-category does not belong to the selected product category.'],
+                    ]);
+                }
+            }
+        }
+
+        $brandId = $posInt($data['brand_id'] ?? null);
+        $brandName = $cleanStr($data['brand_name'] ?? null);
+        if ($brandId !== null && $brandName === null) {
+            $row = DB::table('brands')->select('name')->where('id', $brandId)->first();
+            if ($row) {
+                $brandName = trim((string) $row->name);
+            }
+        } elseif ($brandId === null && $brandName !== null) {
+            $row = DB::table('brands')
+                ->select('id')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($brandName, 'UTF-8')])
+                ->first();
+            if ($row) {
+                $brandId = (int) $row->id;
+            }
+        }
+
+        $supplierId = $posInt($data['supplier_id'] ?? null);
+        $supplierName = $cleanStr($data['supplier_name'] ?? null);
+        if ($supplierId !== null && $supplierName === null) {
+            $row = DB::table('suppliers')->select('name')->where('id', $supplierId)->first();
+            if ($row) {
+                $supplierName = trim((string) $row->name);
+            }
+        } elseif ($supplierId === null && $supplierName !== null) {
+            $row = DB::table('suppliers')
+                ->select('id')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($supplierName, 'UTF-8')])
+                ->first();
+            if ($row) {
+                $supplierId = (int) $row->id;
+            }
+        }
+
+        $baseUnitId = $posInt($data['base_unit_id'] ?? null);
+        $unitName = $cleanStr($data['unit_name'] ?? null);
+        if ($baseUnitId !== null && $unitName === null) {
+            $row = DB::table('product_units')->select('name')->where('id', $baseUnitId)->first();
+            if ($row) {
+                $unitName = trim((string) $row->name);
+            }
+        } elseif ($baseUnitId === null && $unitName !== null) {
+            $row = DB::table('product_units')
+                ->select('id')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($unitName, 'UTF-8')])
+                ->first();
+            if ($row) {
+                $baseUnitId = (int) $row->id;
+            }
+        }
+
+        $resolveScopedUnitId = static function (
+            string $table,
+            ?int $givenId,
+            ?string $givenName,
+            ?int $bId,
+            ?string $bName
+        ): ?int {
+            if ($givenId !== null) {
+                $exists = DB::table($table)->where('id', $givenId)->exists();
+                if ($exists) {
+                    return $givenId;
+                }
+            }
+            if ($givenName === null) {
+                return null;
+            }
+            $rows = DB::table($table)
+                ->select('id', 'base_unit_id', 'base_unit_name')
+                ->whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($givenName, 'UTF-8')])
+                ->get();
+            if ($rows->isEmpty()) {
+                return null;
+            }
+            // Prefer exact base-unit scoped record first, then generic unscoped record
+            foreach ($rows as $r) {
+                if ($bId !== null && (int) ($r->base_unit_id ?? 0) === $bId) {
+                    return (int) $r->id;
+                }
+                if ($bName !== null && strcasecmp(trim((string) ($r->base_unit_name ?? '')), $bName) === 0) {
+                    return (int) $r->id;
+                }
+            }
+            foreach ($rows as $r) {
+                if ((int) ($r->base_unit_id ?? 0) <= 0 && trim((string) ($r->base_unit_name ?? '')) === '') {
+                    return (int) $r->id;
+                }
+            }
+            return null;
+        };
+
+        $saleUnitName = $cleanStr($data['sale_unit'] ?? null);
+        $saleUnitId = $resolveScopedUnitId(
+            'sale_units',
+            $posInt($data['sale_unit_id'] ?? null),
+            $saleUnitName,
+            $baseUnitId,
+            $unitName
+        );
+
+        $purchaseUnitName = $cleanStr($data['purchase_unit'] ?? null);
+        $purchaseUnitId = $resolveScopedUnitId(
+            'purchase_units',
+            $posInt($data['purchase_unit_id'] ?? null),
+            $purchaseUnitName,
+            $baseUnitId,
+            $unitName
+        );
+
+        return [
+            'category_id' => $categoryId,
+            'category_name' => $categoryName,
+            'sub_category_id' => $subCategoryId,
+            'sub_category_name' => $subCategoryName,
+            'brand_id' => $brandId,
+            'brand_name' => $brandName,
+            'supplier_id' => $supplierId,
+            'supplier_name' => $supplierName,
+            'base_unit_id' => $baseUnitId,
+            'unit_name' => $unitName,
+            'sale_unit_id' => $saleUnitId,
+            'sale_unit' => $saleUnitName,
+            'purchase_unit_id' => $purchaseUnitId,
+            'purchase_unit' => $purchaseUnitName,
+        ];
     }
 }

@@ -2,16 +2,33 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesMasterList;
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Models\CustomerGroup;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class CustomerController extends Controller
 {
+    use PaginatesMasterList;
+
+    private const ALLOWED_CURSOR_SORTS = [
+        'id',
+        'customer_id',
+        'name',
+        'phone',
+        'email',
+        'tier',
+        'total_spent',
+        'total_visits',
+        'status',
+        'created_at',
+    ];
+
     /**
-     * Display a listing of customers.
+     * Display a listing of customers with keyset cursor pagination (default 50/scroll).
      */
     public function index(Request $request)
     {
@@ -19,84 +36,361 @@ class CustomerController extends Controller
 
         if ($request->boolean('compact')) {
             $compactQuery = Customer::query()
-                ->select(['id', 'customer_id', 'name', 'phone', 'tier', 'status']);
+                ->select(['id', 'customer_id', 'name', 'phone', 'email', 'tier', 'credit_limit', 'status']);
 
-            if ($request->filled('search')) {
-                $search = trim((string) $request->input('search'));
-                $compactQuery->where(function ($q) use ($search) {
-                    $q->where('name', 'like', "%{$search}%")
-                      ->orWhere('customer_id', 'like', "%{$search}%")
-                      ->orWhere('phone', 'like', "%{$search}%");
+            $rawSearch = trim((string) $request->input('search', ''));
+            $rawSearch = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $rawSearch) ?? $rawSearch;
+            $rawSearch = str_replace(["\u{00A0}", '•', '|'], ' ', $rawSearch);
+            $rawSearch = trim($rawSearch);
+            $searchNoHash = ltrim($rawSearch, "# \t");
+
+            $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+
+            if ($searchNoHash !== '') {
+                $tokens = array_slice(
+                    array_values(array_filter(preg_split('/\s+/u', mb_strtolower($searchNoHash, 'UTF-8')) ?: [])),
+                    0,
+                    6
+                );
+                $fullDigits = preg_replace('/[^0-9]/', '', $searchNoHash) ?? '';
+                $isPhoneQuery = strlen($fullDigits) >= 3 && preg_match('/^[\d\s\-+()]+$/', $searchNoHash);
+
+                if ($isPhoneQuery) {
+                    $digitLike = '%' . $escapeLike($fullDigits) . '%';
+                    $intlLike = (str_starts_with($fullDigits, '09') && strlen($fullDigits) >= 5)
+                        ? ('%' . $escapeLike('95' . substr($fullDigits, 1)) . '%')
+                        : null;
+                    $compactQuery->where(function ($q) use ($digitLike, $intlLike, $searchNoHash) {
+                        $q->whereRaw(
+                            "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                            [$digitLike]
+                        )->orWhereRaw("LOWER(COALESCE(customer_id, '')) LIKE ? ESCAPE '!'", [$digitLike])
+                         ->orWhereRaw("LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!'", [$digitLike]);
+                        if ($intlLike !== null) {
+                            $q->orWhereRaw(
+                                "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                                [$intlLike]
+                            );
+                        }
+                        if (ctype_digit($searchNoHash) && strlen($searchNoHash) <= 18) {
+                            $q->orWhere('id', (int) $searchNoHash);
+                        }
+                    });
+                } else {
+                    foreach ($tokens as $tok) {
+                        $cleanTok = ltrim($tok, '#');
+                        if ($cleanTok === '') {
+                            continue;
+                        }
+                        $like = '%' . $escapeLike($cleanTok) . '%';
+                        $foldedTok = preg_replace('/[\-\s_+()]+/u', '', $cleanTok) ?? '';
+                        $digitsOnly = preg_replace('/[^0-9]/', '', $cleanTok) ?? '';
+                        $compactQuery->where(function ($q) use ($like, $foldedTok, $digitsOnly, $cleanTok, $escapeLike) {
+                            $q->whereRaw("LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(customer_id, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(phone, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(email, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(tier, '')) LIKE ? ESCAPE '!'", [$like]);
+                            if (ctype_digit($cleanTok) && strlen($cleanTok) <= 18) {
+                                $q->orWhere('id', (int) $cleanTok);
+                            }
+                            if (strlen($digitsOnly) >= 3 && $digitsOnly !== $cleanTok) {
+                                $digitLike = '%' . $escapeLike($digitsOnly) . '%';
+                                $q->orWhereRaw(
+                                    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                                    [$digitLike]
+                                );
+                            }
+                            if (mb_strlen($foldedTok, 'UTF-8') >= 2) {
+                                $foldedLike = '%' . $escapeLike($foldedTok) . '%';
+                                $q->orWhereRaw(
+                                    "REPLACE(REPLACE(LOWER(COALESCE(name, '')), '-', ''), ' ', '') LIKE ? ESCAPE '!'",
+                                    [$foldedLike]
+                                )->orWhereRaw(
+                                    "REPLACE(REPLACE(LOWER(COALESCE(customer_id, '')), '-', ''), ' ', '') LIKE ? ESCAPE '!'",
+                                    [$foldedLike]
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+            $statusParam = trim((string) $request->input('status', ''));
+            if ($statusParam !== '' && strcasecmp($statusParam, 'All') !== 0) {
+                if (strcasecmp($statusParam, 'Active') === 0) {
+                    $compactQuery->where(static fn ($q) => $q->whereRaw("LOWER(TRIM(COALESCE(status, ''))) = 'active'")->orWhereNull('status'));
+                } else {
+                    $compactQuery->whereRaw("LOWER(TRIM(COALESCE(status, ''))) = ?", [mb_strtolower($statusParam, 'UTF-8')]);
+                }
+            }
+
+            $isPaginatedCompact = $request->has('page') || $request->has('per_page');
+            $page = max(1, (int) $request->input('page', 1));
+            $perPage = $isPaginatedCompact
+                ? min(5000, max(1, (int) $request->input('per_page', 50)))
+                : 1000;
+            $offset = ($page - 1) * $perPage;
+
+            if ($searchNoHash !== '') {
+                $prefixLike = $escapeLike(mb_strtolower($searchNoHash, 'UTF-8')) . '%';
+                $compactQuery->orderByRaw(
+                    "CASE WHEN LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!' THEN 0 " .
+                    "WHEN LOWER(COALESCE(phone, '')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(customer_id, '')) LIKE ? ESCAPE '!' THEN 1 " .
+                    "ELSE 2 END ASC",
+                    [$prefixLike, $prefixLike, $prefixLike]
+                );
+            }
+
+            if ($isPaginatedCompact) {
+                $fetched = $compactQuery->orderBy('name', 'asc')->orderBy('id', 'asc')
+                    ->offset($offset)
+                    ->limit($perPage + 1)
+                    ->get();
+                $hasMore = $fetched->count() > $perPage;
+                $rows = $hasMore ? $fetched->slice(0, $perPage)->values() : $fetched->values();
+            } else {
+                $rows = $compactQuery->orderBy('id', 'desc')->limit($perPage)->get();
+                $hasMore = false;
+            }
+            $count = $rows->count();
+
+            // Attach accurate real-time net AR balance (gross due - open return credits) strictly for
+            // small paginated dropdown pages (<= 100 IDs) so client-side credit limit guards stay exact
+            // without any full-table join overhead.
+            if ($isPaginatedCompact && $perPage <= 100 && $count > 0) {
+                $ids = $rows->pluck('id')->all();
+                $excludedStatuses = [
+                    'Voided', 'voided', 'VOIDED',
+                    'Cancelled', 'cancelled', 'CANCELLED',
+                    'Canceled', 'canceled', 'CANCELED',
+                    'Draft', 'draft', 'DRAFT',
+                    'Pending', 'pending', 'PENDING',
+                    'Ordered', 'ordered', 'ORDERED',
+                ];
+                $grossByCustomer = DB::table('sales')
+                    ->selectRaw('customer_id, COALESCE(SUM(CASE WHEN due_amount > 0 THEN due_amount ELSE 0 END), 0) as gross_due')
+                    ->whereIn('customer_id', $ids)
+                    ->where(static function ($sub) use ($excludedStatuses) {
+                        $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                    })
+                    ->where(static function ($sub) {
+                        $sub->whereNull('payment_status')
+                            ->orWhereRaw("LOWER(TRIM(payment_status)) != 'paid'");
+                    })
+                    ->groupBy('customer_id')
+                    ->pluck('gross_due', 'customer_id');
+
+                $returnCreditByCustomer = DB::table('sale_returns')
+                    ->selectRaw('customer_id, COALESCE(SUM(due_amount), 0) as return_credit')
+                    ->whereIn('customer_id', $ids)
+                    ->where(static function ($sub) use ($excludedStatuses) {
+                        $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                    })
+                    ->where('due_amount', '>', 0)
+                    ->groupBy('customer_id')
+                    ->pluck('return_credit', 'customer_id');
+
+                $rows->each(static function ($row) use ($grossByCustomer, $returnCreditByCustomer) {
+                    $cid = $row->id;
+                    $gross = (float) ($grossByCustomer[$cid] ?? 0.0);
+                    $ret = (float) ($returnCreditByCustomer[$cid] ?? 0.0);
+                    $row->setAttribute('total_due', round(max(0.0, $gross - $ret), 2));
                 });
             }
-            if ($request->filled('status') && $request->input('status') !== 'All') {
-                $compactQuery->where('status', $request->input('status'));
-            }
-
-            $limit = (int) $request->input('per_page', 1000);
-            if ($limit <= 0 || $limit > 5000) {
-                $limit = 1000;
-            }
-            $rows = $compactQuery->orderBy('id', 'desc')->limit($limit)->get();
-            $count = $rows->count();
 
             return response()->json([
                 'status' => 'success',
                 'data' => $rows,
                 'pagination' => [
-                    'current_page' => 1,
-                    'per_page' => max(1, $count),
-                    'total' => $count,
-                    'last_page' => 1,
+                    'current_page' => $page,
+                    'per_page' => $isPaginatedCompact ? $perPage : max(1, $count),
+                    'total' => $offset + $count + ($hasMore ? 1 : 0),
+                    'last_page' => $hasMore ? ($page + 1) : $page,
+                    'has_more' => $hasMore,
                 ],
             ])->header('Cache-Control', $noStoreHeader);
         }
 
-        $query = Customer::withCount(['sales'])
-            ->withSum(['sales as receivable_due_sum' => function ($q) {
-                Customer::applyReceivableScope($q)->where('due_amount', '>', 0);
-            }], 'due_amount')
-            ->withSum(['saleReturns as open_return_credit_sum' => function ($q) {
-                Customer::applyActiveReturnCreditScope($q);
-            }], 'due_amount');
+        $sortBy = (string) $request->input('sort_by', 'id');
+        if ($sortBy === 'spent') {
+            $sortBy = 'total_spent';
+        } elseif ($sortBy === 'due') {
+            $sortBy = 'total_due';
+        }
+        $allowedAllSorts = [...self::ALLOWED_CURSOR_SORTS, 'total_due'];
+        if (!in_array($sortBy, $allowedAllSorts, true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
+        $dueFilter = (string) $request->input('due', 'All');
+        $needsDueJoin = $sortBy === 'total_due' || ($dueFilter !== '' && $dueFilter !== 'All');
 
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('customer_id', 'like', "%{$search}%")
-                  ->orWhere('phone', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('tier', 'like', "%{$search}%");
-            });
+        $excludedStatuses = [
+            'Voided', 'voided', 'VOIDED',
+            'Cancelled', 'cancelled', 'CANCELLED',
+            'Canceled', 'canceled', 'CANCELED',
+            'Draft', 'draft', 'DRAFT',
+            'Pending', 'pending', 'PENDING',
+            'Ordered', 'ordered', 'ORDERED',
+        ];
+
+        $dueExpr = 'CASE WHEN COALESCE(r_due.gross_due, 0) - COALESCE(rc_due.return_credit, 0) > 0 THEN COALESCE(r_due.gross_due, 0) - COALESCE(rc_due.return_credit, 0) ELSE 0 END';
+
+        $baseQueryFactory = function (bool $withSelect) use ($needsDueJoin, $excludedStatuses, $dueExpr) {
+            $q = DB::table('customers as c');
+            if ($needsDueJoin) {
+                $receivableSub = DB::table('sales')
+                    ->selectRaw('customer_id, COUNT(*) as sales_count, SUM(CASE WHEN due_amount > 0 THEN due_amount ELSE 0 END) as gross_due')
+                    ->where(function ($sub) use ($excludedStatuses) {
+                        $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                    })
+                    ->whereNotNull('customer_id')
+                    ->groupBy('customer_id');
+
+                $returnCreditSub = DB::table('sale_returns')
+                    ->selectRaw('customer_id, SUM(due_amount) as return_credit')
+                    ->where(function ($sub) use ($excludedStatuses) {
+                        $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                    })
+                    ->where('due_amount', '>', 0)
+                    ->whereNotNull('customer_id')
+                    ->groupBy('customer_id');
+
+                $q->leftJoinSub($receivableSub, 'r_due', function ($join) {
+                    $join->on('r_due.customer_id', '=', 'c.id');
+                })->leftJoinSub($returnCreditSub, 'rc_due', function ($join) {
+                    $join->on('rc_due.customer_id', '=', 'c.id');
+                });
+            }
+
+            if (!$withSelect) {
+                return $q;
+            }
+
+            $cols = [
+                'c.id',
+                'c.customer_id',
+                'c.name',
+                'c.phone',
+                'c.email',
+                'c.tier',
+                'c.reward_points',
+                'c.total_spent',
+                'c.credit_limit',
+                'c.total_visits',
+                'c.avatar',
+                'c.status',
+                'c.notes',
+                'c.created_at',
+                'c.updated_at',
+            ];
+            if ($needsDueJoin) {
+                $cols[] = DB::raw('COALESCE(r_due.sales_count, 0) as sales_count');
+                $cols[] = DB::raw("{$dueExpr} as total_due");
+            }
+            return $q->select($cols);
+        };
+
+        $applyFilters = static function ($query) use ($request, $dueFilter, $dueExpr): void {
+            if ($request->filled('search')) {
+                $search = trim((string) $request->input('search'));
+                $query->where(function ($q) use ($search) {
+                    $q->where('c.name', 'like', "%{$search}%")
+                        ->orWhere('c.customer_id', 'like', "%{$search}%")
+                        ->orWhere('c.phone', 'like', "%{$search}%")
+                        ->orWhere('c.email', 'like', "%{$search}%")
+                        ->orWhere('c.tier', 'like', "%{$search}%");
+                });
+            }
+
+            if ($request->filled('tier') && $request->input('tier') !== 'All') {
+                $query->where('c.tier', $request->input('tier'));
+            }
+
+            if ($request->filled('status') && $request->input('status') !== 'All') {
+                $query->where('c.status', $request->input('status'));
+            }
+
+            $dueNorm = strtolower(trim($dueFilter));
+            if (in_array($dueNorm, ['has due', 'has_due', 'with_due'], true)) {
+                $query->whereRaw("{$dueExpr} > 0");
+            } elseif (in_array($dueNorm, ['zero due', 'zero_due', 'no due', 'no_due'], true)) {
+                $query->whereRaw("{$dueExpr} = 0");
+            }
+        };
+
+        $result = $this->executeMasterListPagination(
+            $request,
+            $baseQueryFactory,
+            $applyFilters,
+            'c',
+            $sortBy,
+            $sortOrder,
+            self::ALLOWED_CURSOR_SORTS,
+            50,
+            200,
+            ['id', 'total_visits'],
+            ['total_spent']
+        );
+
+        $pageRows = $result['rows'];
+        if (!$needsDueJoin && $pageRows->isNotEmpty()) {
+            $pageIds = $pageRows->pluck('id')->all();
+
+            $salesCounts = DB::table('sales')
+                ->selectRaw('customer_id, COUNT(*) as cnt')
+                ->whereIn('customer_id', $pageIds)
+                ->groupBy('customer_id')
+                ->pluck('cnt', 'customer_id');
+
+            $grossDues = DB::table('sales')
+                ->selectRaw('customer_id, SUM(due_amount) as gross_due')
+                ->whereIn('customer_id', $pageIds)
+                ->where(function ($sub) use ($excludedStatuses) {
+                    $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                })
+                ->where('due_amount', '>', 0)
+                ->groupBy('customer_id')
+                ->pluck('gross_due', 'customer_id');
+
+            $returnCredits = DB::table('sale_returns')
+                ->selectRaw('customer_id, SUM(due_amount) as return_credit')
+                ->whereIn('customer_id', $pageIds)
+                ->where(function ($sub) use ($excludedStatuses) {
+                    $sub->whereNull('status')->orWhereNotIn('status', $excludedStatuses);
+                })
+                ->where('due_amount', '>', 0)
+                ->groupBy('customer_id')
+                ->pluck('return_credit', 'customer_id');
+
+            foreach ($pageRows as $row) {
+                $row->sales_count = (int) ($salesCounts[$row->id] ?? 0);
+                $netDue = (float) ($grossDues[$row->id] ?? 0) - (float) ($returnCredits[$row->id] ?? 0);
+                $row->total_due = max(0.0, round($netDue, 2));
+            }
         }
 
-        if ($request->filled('tier') && $request->input('tier') !== 'All') {
-            $query->where('tier', $request->input('tier'));
-        }
-
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $query->where('status', $request->input('status'));
-        }
-
-        $sortBy = $request->input('sort_by', 'id');
-        $sortOrder = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $allowedSorts = ['id', 'customer_id', 'name', 'phone', 'email', 'tier', 'total_spent', 'total_visits', 'status'];
-        if (in_array($sortBy, $allowedSorts)) {
-            $query->orderBy($sortBy, $sortOrder);
-        } else {
-            $query->orderBy('id', 'desc');
-        }
-
-        $perPage = (int)$request->input('per_page', 25);
-        if ($perPage <= 0) $perPage = 25;
-        if ($perPage > 100) $perPage = 100;
-
-        $paginated = $query->paginate($perPage);
-        $paginated->getCollection()->transform(function ($customer) {
-            $customer->total_due = $customer->total_due;
-            return $customer;
-        });
+        $formatted = $pageRows->map(static function ($row) {
+            return [
+                'id' => (int) $row->id,
+                'customer_id' => $row->customer_id,
+                'name' => $row->name,
+                'phone' => $row->phone,
+                'email' => $row->email,
+                'tier' => $row->tier,
+                'reward_points' => (int) ($row->reward_points ?? 0),
+                'total_spent' => (float) ($row->total_spent ?? 0),
+                'credit_limit' => $row->credit_limit !== null ? (float) $row->credit_limit : null,
+                'total_visits' => (int) ($row->total_visits ?? 0),
+                'avatar' => $row->avatar,
+                'status' => $row->status,
+                'notes' => $row->notes,
+                'sales_count' => (int) ($row->sales_count ?? 0),
+                'total_due' => max(0.0, round((float) ($row->total_due ?? 0), 2)),
+                'created_at' => $row->created_at,
+                'updated_at' => $row->updated_at,
+            ];
+        })->all();
 
         $summaryData = Customer::selectRaw("
             COUNT(*) as total_customers,
@@ -107,17 +401,13 @@ class CustomerController extends Controller
         return response()->json([
             'status' => 'success',
             'summary' => [
-                'total_customers' => (int)($summaryData->total_customers ?? 0),
-                'vip_members' => (int)($summaryData->vip_members ?? 0),
-                'active_customers' => (int)($summaryData->active_customers ?? 0),
+                'total_customers' => (int) ($summaryData->total_customers ?? 0),
+                'vip_members' => (int) ($summaryData->vip_members ?? 0),
+                'active_customers' => (int) ($summaryData->active_customers ?? 0),
             ],
-            'data' => $paginated->items(),
-            'pagination' => [
-                'current_page' => $paginated->currentPage(),
-                'per_page' => $paginated->perPage(),
-                'total' => $paginated->total(),
-                'last_page' => $paginated->lastPage(),
-            ],
+            'data' => $formatted,
+            'total' => $result['total'],
+            'pagination' => $result['pagination'],
         ])->header('Cache-Control', $noStoreHeader);
     }
 
@@ -308,7 +598,14 @@ class CustomerController extends Controller
         // Never allow API update calls to tamper with ledger-driven lifetime totals
         unset($validated['total_spent'], $validated['total_visits']);
 
+        $previousAvatar = trim((string) ($customer->avatar ?? ''));
         $customer->update($validated);
+        if (array_key_exists('avatar', $validated)) {
+            $nextAvatar = trim((string) ($customer->avatar ?? ''));
+            if ($previousAvatar !== '' && $previousAvatar !== $nextAvatar) {
+                app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($previousAvatar);
+            }
+        }
 
         return response()->json([
             'status' => 'success',

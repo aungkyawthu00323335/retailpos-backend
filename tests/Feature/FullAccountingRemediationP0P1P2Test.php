@@ -295,29 +295,31 @@ class FullAccountingRemediationP0P1P2Test extends TestCase
         $pendingId = (int)$pendingRes->json('data.id');
         $this->assertNull(Expense::where('transfer_id', $pendingId)->first());
 
-        // Receiving the Pending transfer recognizes the deferred Transfer Shipping expense
+        // Receiving the Pending transfer recognizes the deferred Transfer Shipping expense as Fully Paid
         $this->withToken($this->admin->api_token)
             ->postJson("/api/transfers/{$pendingId}/receive")
             ->assertStatus(200);
         $linkedExp = Expense::where('transfer_id', $pendingId)->first();
         $this->assertNotNull($linkedExp);
         $this->assertEqualsWithDelta(25000.0, (float)$linkedExp->amount, 0.01);
+        $this->assertEqualsWithDelta(25000.0, (float)$linkedExp->paid_amount, 0.01);
+        $this->assertEqualsWithDelta(0.0, (float)$linkedExp->due_amount, 0.01);
+        $this->assertEquals('Paid', $linkedExp->payment_status);
 
-        // 2. Adding & deleting payment on transfer-linked expense must succeed (was HTTP 500 missing StockTransfer import)
-        $addPayRes = $this->withToken($this->admin->api_token)
+        // 2. Separate due-payment add/delete endpoints on transfer-linked expenses are disabled (422)
+        $this->withToken($this->admin->api_token)
             ->postJson("/api/expenses/{$linkedExp->id}/payments", [
                 'amount' => 10000.0,
                 'payment_type' => 'KBZPay',
                 'payment_date' => '2026-11-12 10:00:00',
             ])
-            ->assertStatus(200);
-        $this->assertEqualsWithDelta(10000.0, (float)$linkedExp->fresh()->paid_amount, 0.01);
+            ->assertStatus(422);
         $payId = (int)$linkedExp->payments()->firstOrFail()->id;
 
         $this->withToken($this->admin->api_token)
             ->deleteJson("/api/expenses/{$linkedExp->id}/payments/{$payId}")
-            ->assertStatus(200);
-        $this->assertEqualsWithDelta(0.0, (float)$linkedExp->fresh()->paid_amount, 0.01);
+            ->assertStatus(422);
+        $this->assertEqualsWithDelta(25000.0, (float)$linkedExp->fresh()->paid_amount, 0.01);
     }
 
     public function test_p0_cash_register_scoping_blind_count_masking_and_explicit_closing_cash(): void

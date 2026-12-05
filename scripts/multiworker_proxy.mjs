@@ -39,7 +39,17 @@ function spawnWorker(index) {
     if (shuttingDown) return;
     const child = spawn(
       phpBin,
-      ['-S', `${host}:${port}`, '-t', publicDir, serverRouter],
+      [
+        '-d',
+        'upload_max_filesize=8M',
+        '-d',
+        'post_max_size=12M',
+        '-S',
+        `${host}:${port}`,
+        '-t',
+        publicDir,
+        serverRouter,
+      ],
       {
         cwd: rootDir,
         env: {

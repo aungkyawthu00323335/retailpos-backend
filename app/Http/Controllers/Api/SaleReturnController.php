@@ -44,16 +44,80 @@ class SaleReturnController extends Controller
         if ($str === '') {
             return '';
         }
+        if (in_array($str[0], ["\t", "\r", "\n"], true)) {
+            return "'" . $str;
+        }
         $trimmed = ltrim($str);
         if ($trimmed !== '') {
             $first = $trimmed[0];
-            if (in_array($first, ['=', '+', '@', "\t", "\r"], true)
+            if (in_array($first, ['=', '+', '@', "\t", "\r", "\n"], true)
                 || ($first === '-' && !preg_match('/^-\d+(\.\d+)?$/', $trimmed))
             ) {
                 return "'" . $str;
             }
         }
         return $str;
+    }
+
+    private function isAllFilterValue(mixed $value): bool
+    {
+        if ($value === null) {
+            return true;
+        }
+        $trimmed = trim((string) $value);
+        return $trimmed === '' || strcasecmp($trimmed, 'All') === 0;
+    }
+
+    /**
+     * Resolve and whitelist sort column & direction consistently across list & export endpoints.
+     *
+     * @return array{0: string, 1: string, 2: list<string>}
+     */
+    private function resolveReturnSort(Request $request): array
+    {
+        $sortColumn = trim((string) $request->input('sort_by', 'id'));
+        $sortDirection = strtolower(trim((string) $request->input('sort_order', 'desc'))) === 'asc' ? 'asc' : 'desc';
+        $sortColumnMap = [
+            'reference'      => 'reference_no',
+            'customer'       => 'customer_name',
+            'warehouse'      => 'warehouse_name',
+            'amount'         => 'grand_total',
+            'paid'           => 'paid_amount',
+            'due'            => 'due_amount',
+            'payment'        => 'payment_type',
+            'payment_method' => 'payment_type',
+            'user'           => 'created_by',
+            'sale_ref'       => 'sale_reference_no',
+        ];
+        if (isset($sortColumnMap[$sortColumn])) {
+            $sortColumn = $sortColumnMap[$sortColumn];
+        }
+        $allowedSorts = [
+            'id', 'reference_no', 'sale_reference_no', 'customer_name', 'warehouse_name',
+            'date', 'grand_total', 'paid_amount', 'due_amount', 'status',
+            'payment_status', 'payment_type', 'refund_tender', 'created_by', 'updated_at',
+        ];
+        if (!in_array($sortColumn, $allowedSorts, true)) {
+            $sortColumn = 'id';
+        }
+        return [$sortColumn, $sortDirection, $allowedSorts];
+    }
+
+    private function applyReturnTenderFilter($query, string $rawMethod): void
+    {
+        $pt = trim($rawMethod);
+        if ($pt === '' || strcasecmp($pt, 'All') === 0) {
+            return;
+        }
+        $ptLower = mb_strtolower($pt, 'UTF-8');
+        $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $ptLower);
+        $query->where(static function ($q) use ($ptLower, $escaped) {
+            $q->whereRaw("LOWER(TRIM(COALESCE(payment_type, ''))) = ?", [$ptLower])
+              ->orWhereRaw("LOWER(TRIM(COALESCE(refund_tender, ''))) = ?", [$ptLower])
+              ->orWhereRaw("LOWER(COALESCE(payments_payload, '')) LIKE ? ESCAPE '!'", ['%"payment_type":"' . $escaped . '"%'])
+              ->orWhereRaw("LOWER(COALESCE(payments_payload, '')) LIKE ? ESCAPE '!'", ['%"payment_method":"' . $escaped . '"%'])
+              ->orWhereRaw("LOWER(COALESCE(payments_payload, '')) LIKE ? ESCAPE '!'", ['%"method":"' . $escaped . '"%']);
+        });
     }
 
     protected function maskSaleReturnCostFields(?SaleReturn $ret, bool $canViewCost, bool $maskItems = true): ?SaleReturn
@@ -394,30 +458,7 @@ class SaleReturnController extends Controller
         @ini_set('memory_limit', '512M');
 
         $query = $this->buildFilteredQuery($request, true);
-
-        $sortColumn = $request->input('sort_by', 'id');
-        $sortDirection = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $sortColumnMap = [
-            'reference' => 'reference_no',
-            'customer'  => 'customer_name',
-            'warehouse' => 'warehouse_name',
-            'amount'    => 'grand_total',
-            'paid'      => 'paid_amount',
-            'due'       => 'due_amount',
-            'user'      => 'created_by',
-            'sale_ref'  => 'sale_reference_no',
-        ];
-        if (isset($sortColumnMap[$sortColumn])) {
-            $sortColumn = $sortColumnMap[$sortColumn];
-        }
-        $allowedSorts = [
-            'id', 'reference_no', 'sale_reference_no', 'customer_name', 'warehouse_name',
-            'date', 'grand_total', 'paid_amount', 'due_amount', 'status',
-            'payment_status', 'created_by', 'updated_at',
-        ];
-        if (!in_array($sortColumn, $allowedSorts, true)) {
-            $sortColumn = 'id';
-        }
+        [$sortColumn, $sortDirection] = $this->resolveReturnSort($request);
         $query->orderBy($sortColumn, $sortDirection);
         if ($sortColumn !== 'id') {
             $query->orderBy('id', $sortDirection);
@@ -440,38 +481,49 @@ class SaleReturnController extends Controller
             fputcsv($output, ['Generated At', date('Y-m-d H:i:s')]);
 
             $filterMeta = [];
-            if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-                $filterMeta[] = ['Warehouse', $request->input('warehouse')];
+            if (!$this->isAllFilterValue($request->input('warehouse'))) {
+                $filterMeta[] = ['Warehouse', trim((string)$request->input('warehouse'))];
+            } elseif (!$this->isAllFilterValue($request->input('warehouse_id'))) {
+                $filterMeta[] = ['Warehouse', 'Outlet #' . (int)$request->input('warehouse_id')];
             }
-            if ($request->filled('customer') && $request->input('customer') !== 'All') {
-                $filterMeta[] = ['Customer', $request->input('customer')];
+            if (!$this->isAllFilterValue($request->input('customer'))) {
+                $filterMeta[] = ['Customer', trim((string)$request->input('customer'))];
+            } elseif (!$this->isAllFilterValue($request->input('customer_id'))) {
+                $filterMeta[] = ['Customer', 'Customer #' . (int)$request->input('customer_id')];
             }
-            if ($request->filled('status') && $request->input('status') !== 'All') {
-                $filterMeta[] = ['Status', $request->input('status')];
+            if (!$this->isAllFilterValue($request->input('status'))) {
+                $filterMeta[] = ['Status', trim((string)$request->input('status'))];
             }
-            if ($request->filled('payment_status') && $request->input('payment_status') !== 'All') {
-                $filterMeta[] = ['Payment Status', $request->input('payment_status')];
+            if (!$this->isAllFilterValue($request->input('payment_status'))) {
+                $filterMeta[] = ['Payment Status', trim((string)$request->input('payment_status'))];
             }
-            if ($request->filled('payment_type') && $request->input('payment_type') !== 'All') {
-                $filterMeta[] = ['Payment Type', $request->input('payment_type')];
+            $payTypeMeta = $request->input('payment_type') ?? $request->input('payment_method');
+            if (!$this->isAllFilterValue($payTypeMeta)) {
+                $filterMeta[] = ['Payment Type', trim((string)$payTypeMeta)];
             }
-            if ($request->filled('return_reason') && $request->input('return_reason') !== 'All') {
-                $filterMeta[] = ['Return Reason', $request->input('return_reason')];
+            if (!$this->isAllFilterValue($request->input('return_reason'))) {
+                $filterMeta[] = ['Return Reason', trim((string)$request->input('return_reason'))];
             }
-            if ($request->filled('refund_tender') && $request->input('refund_tender') !== 'All') {
-                $filterMeta[] = ['Refund Tender', $request->input('refund_tender')];
+            if (!$this->isAllFilterValue($request->input('refund_tender'))) {
+                $filterMeta[] = ['Refund Tender', trim((string)$request->input('refund_tender'))];
             }
-            $uFilter = $request->input('created_by') ?: $request->input('user');
-            if (!empty($uFilter) && $uFilter !== 'All') {
-                $filterMeta[] = ['Created By', $uFilter];
+            $uFilter = $request->input('created_by');
+            if ($this->isAllFilterValue($uFilter)) {
+                $uFilter = $request->input('user');
+            }
+            if (!$this->isAllFilterValue($uFilter)) {
+                $filterMeta[] = ['Created By', trim((string)$uFilter)];
             }
             $fDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
             $tDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
             if (!empty($fDate) || !empty($tDate)) {
-                $filterMeta[] = ['Date Range', trim(($fDate ?: 'Start') . ' to ' . ($tDate ?: 'End'))];
+                $fromStr = !empty($fDate) ? explode(' ', trim((string)$fDate))[0] : 'Start';
+                $toStr = !empty($tDate) ? explode(' ', trim((string)$tDate))[0] : 'End';
+                $filterMeta[] = ['Date Range', trim("{$fromStr} to {$toStr}")];
             }
-            if ($request->filled('search')) {
-                $filterMeta[] = ['Search', $request->input('search')];
+            $searchMeta = trim((string)($request->input('search') ?? ''));
+            if ($searchMeta !== '') {
+                $filterMeta[] = ['Search', $searchMeta];
             }
             foreach ($filterMeta as $fm) {
                 fputcsv($output, [$fm[0], $this->escapeCsvCell($fm[1])]);
@@ -486,6 +538,7 @@ class SaleReturnController extends Controller
             ]);
 
             $sn = 1;
+            $completedCount = 0;
             $totalGrand = 0.0;
             $totalPaid = 0.0;
             $totalDue = 0.0;
@@ -497,17 +550,25 @@ class SaleReturnController extends Controller
             $flushCount = 0;
 
             foreach ($query->toBase()->cursor() as $ret) {
-                $isActiveStatus = ($ret->status === 'Completed');
-                $grand = (float)$ret->grand_total;
-                $paid = (float)$ret->paid_amount;
-                $due = (float)$ret->due_amount;
-                $sub = (float)($ret->subtotal ?? 0);
-                $disc = (float)($ret->discount ?? 0);
-                $taxRate = (float)($ret->tax_rate ?? 0);
-                $taxAmt = (float)($ret->tax_amount ?? 0);
-                $ship = (float)($ret->shipping ?? 0);
-                $credit = (float)($ret->applied_credit_amount ?? 0);
+                $statusLower = strtolower(trim((string)($ret->status ?? '')));
+                $payStatusRaw = trim((string)($ret->payment_status ?? ''));
+                $payStatusLower = strtolower($payStatusRaw);
+                $isActiveStatus = ($statusLower === 'completed');
+
+                $grand = round((float)($ret->grand_total ?? 0), 2);
+                $paid = round((float)($ret->paid_amount ?? 0), 2);
+                $due = ($payStatusLower === 'paid' || $statusLower === 'voided')
+                    ? 0.0
+                    : round(max(0.0, (float)($ret->due_amount ?? 0)), 2);
+                $sub = round((float)($ret->subtotal ?? 0), 2);
+                $disc = round((float)($ret->discount ?? 0), 2);
+                $taxRate = round((float)($ret->tax_rate ?? 0), 2);
+                $taxAmt = round((float)($ret->tax_amount ?? 0), 2);
+                $ship = round((float)($ret->shipping ?? 0), 2);
+                $credit = round((float)($ret->applied_credit_amount ?? 0), 2);
+
                 if ($isActiveStatus) {
+                    $completedCount++;
                     $totalGrand += $grand;
                     $totalPaid += $paid;
                     $totalDue += $due;
@@ -518,35 +579,77 @@ class SaleReturnController extends Controller
                     $totalCredit += $credit;
                 }
 
-                $userName = $ret->user_name ?: ($ret->created_by ?: 'System');
-                $userRole = $ret->user_role ?: 'Sales Staff';
+                $userName = trim((string)(($ret->user_name ?? '') ?: (($ret->created_by ?? '') ?: 'System')));
+                $userRole = trim((string)(($ret->user_role ?? '') ?: 'Sales Staff'));
+                if (preg_match('/^(.*?)\s*\(([^)]+)\)\s*$/u', $userName, $m)) {
+                    $userName = trim($m[1]);
+                    if ($userRole === 'Sales Staff' || $userRole === '') {
+                        $userRole = trim($m[2]);
+                    }
+                }
 
-                $dateOnly = $ret->date ? explode(' ', trim($ret->date))[0] : '';
+                $dateRaw = trim((string)($ret->date ?? ''));
+                $createdAtRaw = property_exists($ret, 'created_at') ? $ret->created_at : null;
+                $dateOnly = $dateRaw !== ''
+                    ? explode(' ', $dateRaw)[0]
+                    : ($createdAtRaw ? date('Y-m-d', strtotime((string)$createdAtRaw)) : '');
                 $timeStr = '';
-                if ($ret->created_at) {
-                    $timeStr = date('H:i:s', strtotime($ret->created_at));
-                } elseif ($ret->date && strpos($ret->date, ' ') !== false) {
-                    $timeStr = explode(' ', trim($ret->date))[1];
+                if ($createdAtRaw) {
+                    $timeStr = date('H:i:s', strtotime((string)$createdAtRaw));
+                } elseif ($dateRaw !== '' && strpos($dateRaw, ' ') !== false) {
+                    $timeStr = explode(' ', $dateRaw)[1];
+                }
+
+                // Derive clean payment status when empty
+                $paymentStatusDisplay = $payStatusRaw;
+                if ($paymentStatusDisplay === '') {
+                    if ($statusLower === 'voided') {
+                        $paymentStatusDisplay = 'Voided';
+                    } elseif ($due <= 0.001 && ($paid > 0.001 || $credit > 0.001 || $grand <= 0.001)) {
+                        $paymentStatusDisplay = 'Paid';
+                    } elseif ($paid > 0.001 || $credit > 0.001) {
+                        $paymentStatusDisplay = 'Partial';
+                    } else {
+                        $paymentStatusDisplay = 'Unpaid';
+                    }
+                }
+
+                // Senior Accounting Guard: NEVER misclassify an unpaid/credit/voided return without a tender as 'Cash'
+                $refundTenderRaw = trim((string)($ret->refund_tender ?? ''));
+                $paymentTypeRaw = trim((string)($ret->payment_type ?? ''));
+                $tenderDisplay = $refundTenderRaw !== '' ? $refundTenderRaw : $paymentTypeRaw;
+                if ($statusLower === 'voided' && ($tenderDisplay === '' || strcasecmp($tenderDisplay, 'Voided') === 0)) {
+                    $tenderDisplay = 'N/A';
+                } elseif ($tenderDisplay === '') {
+                    if ($credit > 0.0001 && $paid <= 0.0001) {
+                        $tenderDisplay = 'Store Credit';
+                    } elseif ($paid > 0.0001) {
+                        $tenderDisplay = 'Unspecified';
+                    } elseif ($isActiveStatus && strtolower($paymentStatusDisplay) === 'unpaid') {
+                        $tenderDisplay = 'Credit';
+                    } else {
+                        $tenderDisplay = 'N/A';
+                    }
                 }
 
                 fputcsv($output, [
                     $sn++,
-                    $this->escapeCsvCell($ret->reference_no),
-                    $this->escapeCsvCell($ret->sale_reference_no ?: '—'),
-                    $this->escapeCsvCell($ret->customer_name ?: 'Walk-in Customer'),
-                    $this->escapeCsvCell($ret->warehouse_name),
-                    $this->escapeCsvCell($ret->status),
-                    $this->escapeCsvCell($ret->return_reason ?: 'General'),
+                    $this->escapeCsvCell($ret->reference_no ?? ''),
+                    $this->escapeCsvCell(($ret->sale_reference_no ?? '') !== '' ? $ret->sale_reference_no : '—'),
+                    $this->escapeCsvCell(($ret->customer_name ?? '') !== '' ? $ret->customer_name : 'Walk-in Customer'),
+                    $this->escapeCsvCell($ret->warehouse_name ?? ''),
+                    $this->escapeCsvCell($ret->status ?? ''),
+                    $this->escapeCsvCell(($ret->return_reason ?? '') !== '' ? $ret->return_reason : 'General'),
                     number_format($grand, 2, '.', ''),
                     number_format($paid, 2, '.', ''),
                     number_format($due, 2, '.', ''),
-                    $this->escapeCsvCell($ret->refund_tender ?: 'Cash'),
-                    $this->escapeCsvCell($ret->payment_status ?: 'Completed'),
+                    $this->escapeCsvCell($tenderDisplay),
+                    $this->escapeCsvCell($paymentStatusDisplay),
                     $this->escapeCsvCell($userName),
                     $this->escapeCsvCell($userRole),
-                    $dateOnly,
-                    $timeStr,
-                    $this->escapeCsvCell($ret->notes ?: ''),
+                    $this->escapeCsvCell($dateOnly),
+                    $this->escapeCsvCell($timeStr),
+                    $this->escapeCsvCell($ret->notes ?? ''),
                     number_format($sub, 2, '.', ''),
                     number_format($disc, 2, '.', ''),
                     number_format($taxRate, 2, '.', ''),
@@ -560,8 +663,14 @@ class SaleReturnController extends Controller
                 }
             }
 
+            $totalRows = $sn - 1;
+            $excludedCount = max(0, $totalRows - $completedCount);
+            $countLabel = $excludedCount > 0
+                ? "{$totalRows} Returns ({$completedCount} Completed)"
+                : "{$totalRows} Returns";
+
             fputcsv($output, [
-                'TOTAL', ($sn - 1) . ' Returns', '—', '—', '—', '—', '—',
+                'TOTAL', $countLabel, '—', '—', '—', '—', '—',
                 number_format($totalGrand, 2, '.', ''),
                 number_format($totalPaid, 2, '.', ''),
                 number_format($totalDue, 2, '.', ''),
@@ -582,6 +691,8 @@ class SaleReturnController extends Controller
 
     private function buildFilteredQuery(Request $request, bool $noItems = false)
     {
+        $accounting = app(PurchaseAccountingService::class);
+        $hasVoidReason = $accounting->schemaHasColumn('sale_returns', 'void_reason');
         $columns = [
             'id', 'reference_no', 'sale_id', 'sale_reference_no', 'customer_id', 'customer_name',
             'warehouse_id', 'warehouse_name', 'cash_register_id', 'date', 'status', 'tax_rate', 'tax_amount',
@@ -590,60 +701,89 @@ class SaleReturnController extends Controller
             'payment_status', 'payment_type', 'notes', 'return_reason', 'refund_tender',
             'created_by', 'user_id', 'user_name', 'user_role', 'created_at', 'updated_at',
         ];
+        if ($hasVoidReason) {
+            $columns[] = 'void_reason';
+        }
         $query = $noItems ? SaleReturn::select($columns) : SaleReturn::query();
 
-        $accounting = app(PurchaseAccountingService::class);
         $allowedOutlets = $accounting->extractAllowedOutletIds($request);
         $accounting->applyOutletScope($query, $allowedOutlets, 'warehouse_id');
 
-        if ($request->filled('customer_id')) {
-            $query->where('customer_id', $request->input('customer_id'));
+        $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+
+        if (!$this->isAllFilterValue($request->input('customer_id'))) {
+            $query->where('customer_id', (int)$request->input('customer_id'));
         }
 
-        if ($request->filled('customer') && $request->input('customer') !== 'All') {
-            $query->where('customer_name', $request->input('customer'));
-        }
-
-        if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-            $whInput = trim((string)$request->input('warehouse'));
-            if (is_numeric($whInput)) {
-                $query->where('warehouse_id', (int)$whInput);
+        if (!$this->isAllFilterValue($request->input('customer'))) {
+            $custInput = trim((string)$request->input('customer'));
+            if (ctype_digit($custInput)) {
+                $query->where('customer_id', (int)$custInput);
             } else {
-                $query->where('warehouse_name', $whInput);
+                $query->whereRaw("LOWER(TRIM(COALESCE(customer_name, ''))) = ?", [mb_strtolower($custInput, 'UTF-8')]);
             }
         }
 
-        if ($request->filled('warehouse_id')) {
+        if (!$this->isAllFilterValue($request->input('warehouse'))) {
+            $whInput = trim((string)$request->input('warehouse'));
+            if (ctype_digit($whInput)) {
+                $query->where('warehouse_id', (int)$whInput);
+            } else {
+                $query->whereRaw("LOWER(TRIM(COALESCE(warehouse_name, ''))) = ?", [mb_strtolower($whInput, 'UTF-8')]);
+            }
+        }
+
+        if (!$this->isAllFilterValue($request->input('warehouse_id'))) {
             $query->where('warehouse_id', (int)$request->input('warehouse_id'));
         }
 
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $query->where('status', $request->input('status'));
+        if (!$this->isAllFilterValue($request->input('status'))) {
+            $statusInput = mb_strtolower(trim((string)$request->input('status')), 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(status, ''))) = ?", [$statusInput]);
         }
 
-        if ($request->filled('payment_status') && $request->input('payment_status') !== 'All') {
-            $query->where('payment_status', $request->input('payment_status'));
+        if (!$this->isAllFilterValue($request->input('payment_status'))) {
+            $payStatusInput = mb_strtolower(trim((string)$request->input('payment_status')), 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(payment_status, ''))) = ?", [$payStatusInput]);
         }
 
-        if ($request->filled('payment_type') && $request->input('payment_type') !== 'All') {
-            $accounting->applyPaymentTypeFilter($query, (string)$request->input('payment_type'), 'payment_type', null, 'payments_payload');
+        $paymentTypeRaw = $request->input('payment_type') ?? $request->input('payment_method');
+        if (!$this->isAllFilterValue($paymentTypeRaw)) {
+            $this->applyReturnTenderFilter($query, (string)$paymentTypeRaw);
         }
 
-        if ($request->filled('return_reason') && $request->input('return_reason') !== 'All') {
-            $query->where('return_reason', $request->input('return_reason'));
+        if (!$this->isAllFilterValue($request->input('return_reason'))) {
+            $reasonInput = mb_strtolower(trim((string)$request->input('return_reason')), 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(return_reason, ''))) = ?", [$reasonInput]);
         }
 
-        if ($request->filled('refund_tender') && $request->input('refund_tender') !== 'All') {
-            $query->where('refund_tender', $request->input('refund_tender'));
+        if (!$this->isAllFilterValue($request->input('refund_tender'))) {
+            $this->applyReturnTenderFilter($query, (string)$request->input('refund_tender'));
         }
 
-        $userFilter = $request->input('created_by') ?: $request->input('user');
-        if (!empty($userFilter) && $userFilter !== 'All') {
+        $userFilter = $request->input('created_by');
+        if ($this->isAllFilterValue($userFilter)) {
+            $userFilter = $request->input('user');
+        }
+        if (!$this->isAllFilterValue($userFilter)) {
             $cb = trim((string)$userFilter);
-            $query->where(function ($q) use ($cb) {
-                $q->where('created_by', $cb)
-                  ->orWhere('created_by', 'like', $cb . ' (%')
-                  ->orWhere('user_name', $cb);
+            $cbLower = mb_strtolower($cb, 'UTF-8');
+            $baseCb = trim(preg_replace('/\s*\([^)]*\)\s*$/u', '', $cb) ?? $cb);
+            $baseCbLower = mb_strtolower($baseCb, 'UTF-8');
+            $prefixLike = $escapeLike($baseCbLower) . ' (%';
+            $query->where(function ($q) use ($cb, $cbLower, $baseCbLower, $prefixLike) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(created_by, ''))) = ?", [$cbLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(user_name, ''))) = ?", [$cbLower]);
+                if ($baseCbLower !== '' && $baseCbLower !== $cbLower) {
+                    $q->orWhereRaw("LOWER(TRIM(COALESCE(created_by, ''))) = ?", [$baseCbLower])
+                      ->orWhereRaw("LOWER(TRIM(COALESCE(user_name, ''))) = ?", [$baseCbLower]);
+                }
+                if ($baseCbLower !== '') {
+                    $q->orWhereRaw("LOWER(TRIM(COALESCE(created_by, ''))) LIKE ? ESCAPE '!'", [$prefixLike]);
+                }
+                if (ctype_digit($cb)) {
+                    $q->orWhere('user_id', (int)$cb);
+                }
             });
         }
 
@@ -653,29 +793,132 @@ class SaleReturnController extends Controller
 
         if ($request->filled('search')) {
             $search = trim((string)$request->input('search'));
-            if (preg_match('/^(SR|SRN)[-_]/i', $search)) {
-                $altHyphen = str_replace('_', '-', $search);
-                $altUnderscore = str_replace('-', '_', $search);
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    $q->where('reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altHyphen}%");
+            $search = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $search) ?? $search;
+            $search = str_replace(["\u{00A0}", '•', '|'], ' ', $search);
+            $search = trim($search);
+
+            $tokens = array_slice(
+                array_values(array_filter(preg_split('/\s+/u', mb_strtolower($search, 'UTF-8')) ?: [])),
+                0,
+                6
+            );
+
+            $hasReturnItemsTable = Schema::hasTable('sale_return_items');
+            $jsonKeyWords = [
+                'product_id', 'product_code', 'product_name', 'product_variant_id', 'variant_name',
+                'unit_id', 'unit_name', 'conversion_rate', 'quantity', 'base_quantity',
+                'sold_quantity', 'unit_price', 'base_unit_price', 'unit_cost', 'base_unit_cost',
+                'total_cost', 'discount', 'tax', 'subtotal', 'payment_type', 'payment_method',
+                'payment_date', 'amount', 'reference_no', 'notes', 'null', 'true', 'false',
+            ];
+
+            foreach ($tokens as $tok) {
+                $cleanTok = ltrim($tok, '#');
+                if ($cleanTok === '') {
+                    continue;
+                }
+                $tokHyphen = str_replace('_', '-', $cleanTok);
+                $tokUnderscore = str_replace('-', '_', $cleanTok);
+                $like = '%' . $escapeLike($cleanTok) . '%';
+                $likeHyphen = '%' . $escapeLike($tokHyphen) . '%';
+                $likeUnderscore = '%' . $escapeLike($tokUnderscore) . '%';
+
+                $numericStr = str_replace(',', '', $cleanTok);
+                $isAmountTok = preg_match('/^\d+(\.\d{1,2})?$/', $numericStr) === 1;
+                $amountVal = $isAmountTok ? round((float) $numericStr, 2) : null;
+                $phoneDigits = preg_replace('/[^0-9]/', '', $cleanTok) ?? '';
+                $hasPhoneDigits = strlen($phoneDigits) >= 3 && preg_match('/^[\d\-+()]+$/', $cleanTok) === 1;
+                $phoneDigitLike = $hasPhoneDigits ? ('%' . $escapeLike($phoneDigits) . '%') : null;
+                $phoneIntlLike = ($hasPhoneDigits && str_starts_with($phoneDigits, '09') && strlen($phoneDigits) >= 5)
+                    ? ('%' . $escapeLike('95' . substr($phoneDigits, 1)) . '%')
+                    : null;
+                // Prevent pure numeric digits (e.g. "1", "0") or raw JSON key names ("tax", "subtotal")
+                // from matching every single row inside serialized items_payload/payments_payload JSON!
+                $allowPayloadLike = !$isAmountTok && !in_array($cleanTok, $jsonKeyWords, true);
+
+                $query->where(function ($q) use (
+                    $cleanTok,
+                    $like,
+                    $likeHyphen,
+                    $likeUnderscore,
+                    $tokHyphen,
+                    $tokUnderscore,
+                    $numericStr,
+                    $isAmountTok,
+                    $amountVal,
+                    $phoneDigitLike,
+                    $phoneIntlLike,
+                    $hasVoidReason,
+                    $hasReturnItemsTable,
+                    $allowPayloadLike
+                ) {
+                    $q->whereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(sale_reference_no, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(customer_name, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(warehouse_name, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(created_by, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(user_name, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(status, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(payment_status, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(payment_type, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(refund_tender, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(return_reason, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereRaw("LOWER(COALESCE(date, '')) LIKE ? ESCAPE '!'", [$like])
+                      ->orWhereHas('customer', function ($custQuery) use ($like, $phoneDigitLike, $phoneIntlLike) {
+                          $custQuery->whereRaw("LOWER(COALESCE(customer_id, '')) LIKE ? ESCAPE '!'", [$like])
+                                    ->orWhereRaw("LOWER(COALESCE(phone, '')) LIKE ? ESCAPE '!'", [$like]);
+                          if ($phoneDigitLike !== null) {
+                              $custQuery->orWhereRaw(
+                                  "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                                  [$phoneDigitLike]
+                              );
+                          }
+                          if ($phoneIntlLike !== null) {
+                              $custQuery->orWhereRaw(
+                                  "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                                  [$phoneIntlLike]
+                              );
+                          }
+                      });
+
+                    if ($hasVoidReason) {
+                        $q->orWhereRaw("LOWER(COALESCE(void_reason, '')) LIKE ? ESCAPE '!'", [$like]);
                     }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('reference_no', 'like', "{$altUnderscore}%");
+                    if ($hasReturnItemsTable) {
+                        $q->orWhereExists(function ($sub) use ($like) {
+                            $sub->selectRaw('1')
+                                ->from('sale_return_items as sri')
+                                ->join('products as p', 'p.id', '=', 'sri.product_id')
+                                ->whereColumn('sri.sale_return_id', 'sale_returns.id')
+                                ->where(function ($pq) use ($like) {
+                                    $pq->whereRaw("LOWER(COALESCE(p.name, '')) LIKE ? ESCAPE '!'", [$like])
+                                       ->orWhereRaw("LOWER(COALESCE(p.code, '')) LIKE ? ESCAPE '!'", [$like])
+                                       ->orWhereRaw("LOWER(COALESCE(p.barcode, '')) LIKE ? ESCAPE '!'", [$like]);
+                                });
+                        });
                     }
-                });
-            } else {
-                $query->where(function ($q) use ($search) {
-                    $q->where('reference_no', 'like', "%{$search}%")
-                      ->orWhere('sale_reference_no', 'like', "%{$search}%")
-                      ->orWhere('customer_name', 'like', "%{$search}%")
-                      ->orWhere('warehouse_name', 'like', "%{$search}%")
-                      ->orWhere('created_by', 'like', "%{$search}%")
-                      ->orWhere('user_name', 'like', "%{$search}%")
-                      ->orWhere('return_reason', 'like', "%{$search}%")
-                      ->orWhere('items_payload', 'like', "%{$search}%")
-                      ->orWhere('notes', 'like', "%{$search}%");
+                    if ($allowPayloadLike) {
+                        $q->orWhereRaw("LOWER(COALESCE(items_payload, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(payments_payload, '')) LIKE ? ESCAPE '!'", [$like]);
+                    }
+                    if ($tokHyphen !== $cleanTok) {
+                        $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$likeHyphen])
+                          ->orWhereRaw("LOWER(COALESCE(sale_reference_no, '')) LIKE ? ESCAPE '!'", [$likeHyphen]);
+                    }
+                    if ($tokUnderscore !== $cleanTok) {
+                        $q->orWhereRaw("LOWER(COALESCE(reference_no, '')) LIKE ? ESCAPE '!'", [$likeUnderscore])
+                          ->orWhereRaw("LOWER(COALESCE(sale_reference_no, '')) LIKE ? ESCAPE '!'", [$likeUnderscore]);
+                    }
+                    if ($isAmountTok && $amountVal !== null) {
+                        $q->orWhereRaw('ROUND(COALESCE(grand_total, 0), 2) = ROUND(?, 2)', [$amountVal])
+                          ->orWhereRaw('ROUND(COALESCE(paid_amount, 0), 2) = ROUND(?, 2)', [$amountVal])
+                          ->orWhereRaw('ROUND(COALESCE(due_amount, 0), 2) = ROUND(?, 2)', [$amountVal])
+                          ->orWhereRaw('ROUND(COALESCE(applied_credit_amount, 0), 2) = ROUND(?, 2)', [$amountVal]);
+                    }
+                    if (ctype_digit($numericStr) && strlen($numericStr) <= 18 && $cleanTok === $numericStr) {
+                        $q->orWhere('id', (int) $numericStr);
+                    }
                 });
             }
         }
@@ -688,52 +931,13 @@ class SaleReturnController extends Controller
         $noItems = $request->boolean('no_items', false);
         $query = $this->buildFilteredQuery($request, $noItems);
 
-        $userFilter = $request->input('created_by') ?: $request->input('user');
-        $fromDate = $request->input('from_date') ?: ($request->input('date_from') ?: $request->input('start_date'));
-        $toDate = $request->input('to_date') ?: ($request->input('date_to') ?: $request->input('end_date'));
-        $hasFilters = $request->filled('customer_id')
-            || ($request->filled('customer') && $request->input('customer') !== 'All')
-            || ($request->filled('warehouse') && $request->input('warehouse') !== 'All')
-            || $request->filled('warehouse_id')
-            || ($request->filled('status') && $request->input('status') !== 'All')
-            || ($request->filled('payment_status') && $request->input('payment_status') !== 'All')
-            || ($request->filled('payment_type') && $request->input('payment_type') !== 'All')
-            || ($request->filled('return_reason') && $request->input('return_reason') !== 'All')
-            || ($request->filled('refund_tender') && $request->input('refund_tender') !== 'All')
-            || (!empty($userFilter) && $userFilter !== 'All')
-            || !empty($fromDate)
-            || !empty($toDate)
-            || $request->filled('search');
-
         $skipSummary = $request->boolean('skip_summary', false);
         $knownTotal = $request->filled('known_total') ? max(0, (int)$request->input('known_total')) : null;
         $accounting = app(PurchaseAccountingService::class);
         $canViewCost = $accounting->canViewCost($request);
         $isAll = $request->boolean('all') || $request->input('per_page') === 'all';
 
-        $sortColumn = $request->input('sort_by', 'id');
-        $sortDirection = strtolower((string)$request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $sortColumnMap = [
-            'reference' => 'reference_no',
-            'customer'  => 'customer_name',
-            'warehouse' => 'warehouse_name',
-            'amount'    => 'grand_total',
-            'paid'      => 'paid_amount',
-            'due'       => 'due_amount',
-            'user'      => 'created_by',
-            'sale_ref'  => 'sale_reference_no',
-        ];
-        if (isset($sortColumnMap[$sortColumn])) {
-            $sortColumn = $sortColumnMap[$sortColumn];
-        }
-        $allowedSortColumns = [
-            'id', 'reference_no', 'sale_reference_no', 'customer_name', 'warehouse_name',
-            'date', 'grand_total', 'paid_amount', 'due_amount', 'status',
-            'payment_status', 'created_by', 'updated_at',
-        ];
-        if (!in_array($sortColumn, $allowedSortColumns, true)) {
-            $sortColumn = 'id';
-        }
+        [$sortColumn, $sortDirection, $allowedSortColumns] = $this->resolveReturnSort($request);
 
         $perPage = min(500, max(1, (int)$request->input('per_page', 50)));
         $page = max(1, (int)$request->input('page', 1));
@@ -751,24 +955,32 @@ class SaleReturnController extends Controller
 
         if ($skipSummary && $knownTotal !== null && $isScrollPage) {
             $totalRecords = $knownTotal;
+            $completedRecords = 0;
+            $excludedRecords = 0;
             $totalGrandTotal = 0.0;
             $totalPaid = 0.0;
             $totalDue = 0.0;
+            $totalAppliedCredit = 0.0;
         } else {
             $aggregatesQuery = (clone $query)->toBase();
             $aggregatesQuery->columns = null;
             $aggregatesQuery->orders = null;
             $aggregates = $aggregatesQuery->selectRaw("
                 COUNT(*) as total_records,
-                COALESCE(SUM(CASE WHEN status = 'Completed' THEN grand_total ELSE 0 END), 0) as total_grand_total,
-                COALESCE(SUM(CASE WHEN status = 'Completed' THEN paid_amount ELSE 0 END), 0) as total_paid,
-                COALESCE(SUM(CASE WHEN status = 'Completed' THEN due_amount ELSE 0 END), 0) as total_due
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'completed' THEN 1 ELSE 0 END), 0) as completed_records,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'completed' THEN grand_total ELSE 0 END), 0) as total_grand_total,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'completed' THEN paid_amount ELSE 0 END), 0) as total_paid,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'completed' AND LOWER(TRIM(COALESCE(payment_status, ''))) != 'paid' AND due_amount > 0 THEN due_amount ELSE 0 END), 0) as total_due,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'completed' THEN COALESCE(applied_credit_amount, 0) ELSE 0 END), 0) as total_applied_credit
             ")->first();
 
             $totalRecords = (int)($aggregates->total_records ?? 0);
-            $totalGrandTotal = (float)($aggregates->total_grand_total ?? 0);
-            $totalPaid = (float)($aggregates->total_paid ?? 0);
-            $totalDue = (float)($aggregates->total_due ?? 0);
+            $completedRecords = (int)($aggregates->completed_records ?? 0);
+            $excludedRecords = max(0, $totalRecords - $completedRecords);
+            $totalGrandTotal = round((float)($aggregates->total_grand_total ?? 0), 2);
+            $totalPaid = round((float)($aggregates->total_paid ?? 0), 2);
+            $totalDue = round((float)($aggregates->total_due ?? 0), 2);
+            $totalAppliedCredit = round((float)($aggregates->total_applied_credit ?? 0), 2);
         }
 
         if ($cursorData !== null) {
@@ -792,10 +1004,13 @@ class SaleReturnController extends Controller
                 'data'    => $returns,
                 'total'   => $totalRecords,
                 'summary' => [
-                    'total_records'     => $totalRecords,
-                    'total_grand_total' => $totalGrandTotal,
-                    'total_paid'        => $totalPaid,
-                    'total_due'         => $totalDue,
+                    'total_records'        => $totalRecords,
+                    'completed_records'    => $completedRecords,
+                    'excluded_records'     => $excludedRecords,
+                    'total_grand_total'    => $totalGrandTotal,
+                    'total_paid'           => $totalPaid,
+                    'total_due'            => $totalDue,
+                    'total_applied_credit' => $totalAppliedCredit,
                 ],
                 'pagination' => [
                     'current_page' => 1,
@@ -836,10 +1051,13 @@ class SaleReturnController extends Controller
             'data'    => $returnsItems->values(),
             'total'   => $totalRecords,
             'summary' => [
-                'total_records'     => $totalRecords,
-                'total_grand_total' => $totalGrandTotal,
-                'total_paid'        => $totalPaid,
-                'total_due'         => $totalDue,
+                'total_records'        => $totalRecords,
+                'completed_records'    => $completedRecords,
+                'excluded_records'     => $excludedRecords,
+                'total_grand_total'    => $totalGrandTotal,
+                'total_paid'           => $totalPaid,
+                'total_due'            => $totalDue,
+                'total_applied_credit' => $totalAppliedCredit,
             ],
             'pagination' => $pagination,
         ];
@@ -1987,8 +2205,8 @@ class SaleReturnController extends Controller
                 'payment_status'        => $totals['payment_status'],
                 'payment_type'          => $paymentsMeta['payment_type'],
                 'refund_tender'         => $refundTender,
-                'notes'                 => $validated['notes'] ?? $return->notes,
-                'return_reason'         => $validated['return_reason'] ?? $return->return_reason,
+                'notes'                 => array_key_exists('notes', $validated) ? $validated['notes'] : $return->notes,
+                'return_reason'         => array_key_exists('return_reason', $validated) ? $validated['return_reason'] : $return->return_reason,
                 'items_payload'         => json_encode($cleanItems),
                 'payments_payload'      => json_encode($paymentsMeta['payments']),
             ]);

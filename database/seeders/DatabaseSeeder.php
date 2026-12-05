@@ -19,6 +19,7 @@ class DatabaseSeeder extends Seeder
             WarehouseSeeder::class,
             CurrencySeeder::class,
             RoleAndUserSeeder::class,
+            UserSeeder::class,
             CustomerSeeder::class,
             SupplierSeeder::class,
             PaymentMethodSeeder::class,

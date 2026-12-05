@@ -2,8 +2,10 @@
 
 namespace App\Services;
 
+use App\Http\Controllers\Api\CashRegisterController;
 use App\Models\CashRegister;
 use App\Models\Outlet;
+use App\Models\SaleReturn;
 use App\Models\Setting;
 use App\Models\TelegramNotificationLog;
 use App\Models\TelegramRecipient;
@@ -149,6 +151,48 @@ class TelegramNotificationService
         return sprintf('%02d:%s %s', $hour12, $min, $suffix);
     }
 
+    public function normalizeBotToken(?string $raw): string
+    {
+        $trimmed = trim((string)$raw);
+        if ($trimmed === '') {
+            return '';
+        }
+        // Strip accidental leading "bot" prefix copied from Telegram API URLs (e.g. "bot123456:AAH...")
+        return (string)preg_replace('/^bot(?=\d+:)/i', '', $trimmed);
+    }
+
+    public function isValidBotTokenFormat(string $token): bool
+    {
+        return (bool)preg_match('/^\d+:[A-Za-z0-9_-]+$/', $token);
+    }
+
+    /**
+     * Canonical SQL expression for genuine embedded line-item tax on sale_items.
+     * Matches ReportController::embeddedSaleItemTaxSql() 1:1 so mirrored order-level tax
+     * is never double-subtracted from sales revenue or doubled in tax_collected.
+     */
+    private function embeddedSaleItemTaxSql(string $siAlias = 'sale_items', string $sAlias = 'sales'): string
+    {
+        $lineGross = "(COALESCE({$siAlias}.quantity, 0) * COALESCE({$siAlias}.unit_price, 0))";
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE({$siAlias}.discount, 0)) > 0 THEN ({$lineGross} - COALESCE({$siAlias}.discount, 0)) ELSE 0 END)";
+        $isEmbedded = "(({$lineGross} > 0.0001 AND ABS(COALESCE({$siAlias}.subtotal, 0) - ({$lineBase} + COALESCE({$siAlias}.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE({$sAlias}.tax_amount, 0) <= 0.001 AND COALESCE({$siAlias}.subtotal, 0) >= COALESCE({$siAlias}.tax, 0)))";
+        $isMirroredOrderTax = "(COALESCE({$sAlias}.tax_amount, 0) > 0.001 AND ABS(COALESCE({$siAlias}.subtotal, 0) - {$lineGross}) <= 0.02 AND ABS(COALESCE({$siAlias}.tax, 0) - COALESCE({$sAlias}.tax_amount, 0)) <= 0.02 AND COALESCE({$sAlias}.tax_rate, 0) > 0.001 AND ABS(COALESCE({$sAlias}.tax_amount, 0) - ROUND(COALESCE({$sAlias}.subtotal, 0) * (COALESCE({$sAlias}.tax_rate, 0) / 100.0), 2)) <= 0.05)";
+        return "(CASE WHEN COALESCE({$siAlias}.tax, 0) > 0 AND {$isEmbedded} AND NOT {$isMirroredOrderTax} THEN COALESCE({$siAlias}.tax, 0) ELSE 0 END)";
+    }
+
+    /**
+     * Canonical SQL expression for genuine embedded line-item tax on purchase_items.
+     * Matches ReportController::embeddedPurchaseItemTaxSql() 1:1.
+     */
+    private function embeddedPurchaseItemTaxSql(string $piAlias = 'purchase_items', string $pAlias = 'purchases'): string
+    {
+        $lineGross = "(COALESCE({$piAlias}.quantity, 0) * COALESCE({$piAlias}.unit_cost, 0))";
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE({$piAlias}.discount, 0)) > 0 THEN ({$lineGross} - COALESCE({$piAlias}.discount, 0)) ELSE 0 END)";
+        $isEmbedded = "(({$lineGross} > 0.0001 AND ABS(COALESCE({$piAlias}.subtotal, 0) - ({$lineBase} + COALESCE({$piAlias}.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE({$pAlias}.tax_amount, 0) <= 0.001 AND COALESCE({$piAlias}.subtotal, 0) >= COALESCE({$piAlias}.tax, 0)))";
+        $isMirroredOrderTax = "(COALESCE({$pAlias}.tax_amount, 0) > 0.001 AND ABS(COALESCE({$piAlias}.subtotal, 0) - {$lineGross}) <= 0.02 AND ABS(COALESCE({$piAlias}.tax, 0) - COALESCE({$pAlias}.tax_amount, 0)) <= 0.02)";
+        return "(CASE WHEN COALESCE({$piAlias}.tax, 0) > 0 AND {$isEmbedded} AND NOT {$isMirroredOrderTax} THEN COALESCE({$piAlias}.tax, 0) ELSE 0 END)";
+    }
+
     /**
      * Build GAAP / IAS 2 reconciled Daily Business Summary + clean Telegram HTML & plain-text preview.
      * Reconciles 0.00 Ks parity with ReportController::profitLoss() and Admin Dashboard.
@@ -258,22 +302,34 @@ class TelegramNotificationService
             'sales.created_by',
         ])->get();
 
-        // Single scoped sale_items aggregation for item-level tax + partial/missing COGS fallback
+        // Single scoped sale_items aggregation for genuine embedded item-level tax + partial/missing COGS fallback
+        // Matches ReportController::profitLoss() & computeMixedInvoiceMissingCogs() 1:1.
         $saleItemStatsBySaleId = [];
         $saleIds = $salesRows->pluck('id')->map(fn ($id) => (int)$id)->all();
         if (!empty($saleIds)) {
+            $embeddedSaleTaxSql = $this->embeddedSaleItemTaxSql('sale_items', 'sales');
+            $hasConvRateCol = $this->accounting->schemaHasColumn('sale_items', 'conversion_rate');
+            $hasBaseUnitCostCol = $this->accounting->schemaHasColumn('sale_items', 'base_unit_cost');
+            $baseQtySql = $hasConvRateCol
+                ? 'COALESCE(NULLIF(sale_items.base_quantity, 0), COALESCE(sale_items.quantity, 1) * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1))'
+                : 'COALESCE(NULLIF(sale_items.base_quantity, 0), COALESCE(sale_items.quantity, 1))';
+            $fallbackUnitCostSql = $hasBaseUnitCostCol
+                ? 'COALESCE(NULLIF(sale_items.base_unit_cost, 0), NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0)'
+                : 'COALESCE(NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0)';
+
             foreach (array_chunk($saleIds, 400) as $idChunk) {
-                $siQuery = DB::table('sale_items')->whereIn('sale_items.sale_id', $idChunk);
+                $siQuery = DB::table('sale_items')
+                    ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
+                    ->whereIn('sale_items.sale_id', $idChunk);
                 if ($showProfit) {
-                    $fallbackUnitCostSql = 'COALESCE(NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0)';
-                    $itemCogsSql = "COALESCE(NULLIF(sale_items.total_cogs, 0), CASE WHEN sale_items.product_id IS NOT NULL THEN COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity, 1) * {$fallbackUnitCostSql} ELSE 0 END)";
+                    $itemCogsSql = "COALESCE(NULLIF(sale_items.total_cogs, 0), CASE WHEN sale_items.product_id IS NOT NULL THEN {$baseQtySql} * {$fallbackUnitCostSql} ELSE 0 END)";
                     $siRows = $siQuery
                         ->leftJoin('product_variants', 'sale_items.product_variant_id', '=', 'product_variants.id')
                         ->leftJoin('products', 'sale_items.product_id', '=', 'products.id')
                         ->groupBy('sale_items.sale_id')
                         ->selectRaw("
                             sale_items.sale_id,
-                            COALESCE(SUM(sale_items.tax), 0) as item_tax_sum,
+                            COALESCE(SUM({$embeddedSaleTaxSql}), 0) as item_tax_sum,
                             COALESCE(SUM({$itemCogsSql}), 0) as computed_cogs,
                             SUM(CASE WHEN sale_items.product_id IS NOT NULL AND (sale_items.total_cogs IS NULL OR sale_items.total_cogs <= 0) THEN 1 ELSE 0 END) as missing_cogs_items
                         ")
@@ -281,7 +337,7 @@ class TelegramNotificationService
                 } else {
                     $siRows = $siQuery
                         ->groupBy('sale_items.sale_id')
-                        ->selectRaw('sale_items.sale_id, COALESCE(SUM(sale_items.tax), 0) as item_tax_sum, 0 as computed_cogs, 0 as missing_cogs_items')
+                        ->selectRaw("sale_items.sale_id, COALESCE(SUM({$embeddedSaleTaxSql}), 0) as item_tax_sum, 0 as computed_cogs, 0 as missing_cogs_items")
                         ->get();
                 }
 
@@ -335,7 +391,11 @@ class TelegramNotificationService
             $outletsData[$key]['sales_users'][$uLabel]['total'] += $grandTotal;
         }
 
-        // 2. SALE RETURNS (Active only; scoped cost-layer lookup)
+        // 2. SALE RETURNS (Active only; exact 1:1 parity with ReportController::computeSaleReturnAdjustments)
+        $hasSrLineTaxCol = $this->accounting->schemaHasColumn('sale_returns', 'line_tax_total');
+        $hasSrReturnCostCol = $this->accounting->schemaHasColumn('sale_returns', 'return_cost_total');
+        $hasSrclTable = $this->accounting->schemaHasTable('sale_return_cost_layers');
+
         $srQuery = DB::table('sale_returns')
             ->where(function ($q) {
                 $q->whereNull('sale_returns.status')
@@ -348,37 +408,122 @@ class TelegramNotificationService
             $srQuery->whereIn('sale_returns.warehouse_id', $effectiveOutletIds);
         }
 
-        $srRows = $srQuery->select([
+        $srCols = [
             'sale_returns.id',
             'sale_returns.warehouse_id',
             'sale_returns.warehouse_name',
+            'sale_returns.subtotal',
+            'sale_returns.tax_rate',
             'sale_returns.grand_total',
             'sale_returns.tax_amount',
             'sale_returns.shipping',
-            'sale_returns.return_cost_total',
-        ])->get();
+            'sale_returns.items_payload',
+        ];
+        if ($hasSrLineTaxCol) {
+            $srCols[] = 'sale_returns.line_tax_total';
+        }
+        if ($hasSrReturnCostCol) {
+            $srCols[] = 'sale_returns.return_cost_total';
+        }
+
+        $srRows = $srQuery->select($srCols)->get();
 
         $layerCostBySrId = [];
-        if ($showProfit && $srRows->isNotEmpty()) {
+        if ($showProfit && $hasSrclTable && $srRows->isNotEmpty()) {
             $needLayerIds = $srRows
-                ->filter(fn ($r) => (float)($r->return_cost_total ?? 0) <= 0)
+                ->filter(fn ($r) => (!$hasSrReturnCostCol || (float)($r->return_cost_total ?? 0) <= 0.00001))
                 ->pluck('id')
                 ->map(fn ($id) => (int)$id)
                 ->all();
             if (!empty($needLayerIds)) {
-                $layerCostBySrId = DB::table('sale_return_cost_layers')
-                    ->whereIn('sale_return_id', $needLayerIds)
-                    ->groupBy('sale_return_id')
-                    ->selectRaw('sale_return_id, COALESCE(SUM(total_cost), 0) as layer_cost')
-                    ->pluck('layer_cost', 'sale_return_id')
-                    ->all();
+                foreach (array_chunk($needLayerIds, 400) as $idChunk) {
+                    foreach (DB::table('sale_return_cost_layers')
+                        ->whereIn('sale_return_id', $idChunk)
+                        ->groupBy('sale_return_id')
+                        ->selectRaw('sale_return_id, COALESCE(SUM(total_cost), 0) as layer_cost')
+                        ->pluck('layer_cost', 'sale_return_id') as $srId => $lc) {
+                        $layerCostBySrId[(int)$srId] = (float)$lc;
+                    }
+                }
+            }
+        }
+
+        // Batch catalog-cost lookup only when a sale return lacks both return_cost_total and cost layers
+        $parsedSrPayloads = [];
+        $neededSrProductIds = [];
+        $neededSrVariantIds = [];
+        foreach ($srRows as $row) {
+            $rid = (int)$row->id;
+            $hdrCost = $hasSrReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
+            $layerCost = (float)($layerCostBySrId[$rid] ?? 0.0);
+            $needsCogsFallback = $showProfit && ($hdrCost <= 0.00001 && $layerCost <= 0.00001);
+            $needsLineTaxParse = !($hasSrLineTaxCol && $row->line_tax_total !== null);
+            $rawPayload = (string)($row->items_payload ?? '');
+
+            if ($rawPayload !== '' && ($needsCogsFallback || ($needsLineTaxParse && stripos($rawPayload, '"tax"') !== false))) {
+                $decoded = json_decode($rawPayload, true);
+                if (is_array($decoded)) {
+                    $parsedSrPayloads[$rid] = $decoded;
+                    if ($needsCogsFallback) {
+                        foreach ($decoded as $ri) {
+                            if (!is_array($ri)) {
+                                continue;
+                            }
+                            $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                            $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
+                            if ($pid > 0) {
+                                $neededSrProductIds[$pid] = true;
+                            }
+                            if ($vid > 0) {
+                                $neededSrVariantIds[$vid] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        $srProductCostMap = [];
+        if (!empty($neededSrProductIds)) {
+            foreach (array_chunk(array_keys($neededSrProductIds), 400) as $chunk) {
+                foreach (DB::table('products')->whereIn('id', $chunk)->get(['id', 'cost_price', 'purchase_price']) as $p) {
+                    $c = (float)($p->cost_price ?? 0);
+                    $srProductCostMap[(int)$p->id] = $c > 0 ? $c : (float)($p->purchase_price ?? 0);
+                }
+            }
+        }
+        $srVariantCostMap = [];
+        if (!empty($neededSrVariantIds)) {
+            foreach (array_chunk(array_keys($neededSrVariantIds), 400) as $chunk) {
+                foreach (DB::table('product_variants')->whereIn('id', $chunk)->get(['id', 'cost_price']) as $v) {
+                    $srVariantCostMap[(int)$v->id] = (float)($v->cost_price ?? 0);
+                }
             }
         }
 
         foreach ($srRows as $row) {
+            $rid = (int)$row->id;
             $key = $ensureOutlet($row->warehouse_id ? (int)$row->warehouse_id : null, $row->warehouse_name);
-            $retTax = (float)($row->tax_amount ?? 0);
-            $retShipping = (float)($row->shipping ?? 0);
+            $headerTax = max(0.0, (float)($row->tax_amount ?? 0));
+            $items = $parsedSrPayloads[$rid] ?? null;
+
+            if ($hasSrLineTaxCol && $row->line_tax_total !== null) {
+                $lineTax = max(0.0, (float)$row->line_tax_total);
+            } else {
+                $lineTax = 0.0;
+                if (is_array($items)) {
+                    $hdrSub = (float)($row->subtotal ?? 0);
+                    $hdrRate = (float)($row->tax_rate ?? 0);
+                    foreach ($items as $ri) {
+                        if (is_array($ri)) {
+                            $lineTax += SaleReturn::extractEmbeddedLineTax($ri, $headerTax, $hdrSub, $hdrRate);
+                        }
+                    }
+                }
+            }
+
+            $retTax = $headerTax + $lineTax;
+            $retShipping = max(0.0, (float)($row->shipping ?? 0));
             $exTaxRet = max(0.0, (float)$row->grand_total - $retTax - $retShipping);
 
             $outletsData[$key]['sale_returns_count']++;
@@ -387,9 +532,45 @@ class TelegramNotificationService
             $outletsData[$key]['shipping_collected'] = round($outletsData[$key]['shipping_collected'] - $retShipping, 2);
 
             if ($showProfit) {
-                $retCogs = (float)($row->return_cost_total ?? 0);
-                if ($retCogs <= 0) {
-                    $retCogs = (float)($layerCostBySrId[(int)$row->id] ?? 0);
+                $retCogs = $hasSrReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
+                if ($retCogs <= 0.00001) {
+                    $retCogs = (float)($layerCostBySrId[$rid] ?? 0.0);
+                }
+                if ($retCogs <= 0.00001 && is_array($items)) {
+                    foreach ($items as $ri) {
+                        if (!is_array($ri)) {
+                            continue;
+                        }
+                        $qty = (float)($ri['quantity'] ?? 0);
+                        $convRate = (float)($ri['conversion_rate'] ?? 1);
+                        if ($convRate <= 0) {
+                            $convRate = 1.0;
+                        }
+                        $baseQty = (float)($ri['base_quantity'] ?? 0);
+                        if ($baseQty <= 0) {
+                            $baseQty = $qty * $convRate;
+                        }
+                        $itemTotalCost = (float)($ri['total_cost'] ?? 0);
+                        $itemBaseUnitCost = (float)($ri['base_unit_cost'] ?? 0);
+                        $itemUnitCost = (float)($ri['unit_cost'] ?? $ri['cost_price'] ?? 0);
+
+                        if ($itemTotalCost > 0) {
+                            $retCogs += $itemTotalCost;
+                        } elseif ($itemBaseUnitCost > 0) {
+                            $retCogs += $baseQty * $itemBaseUnitCost;
+                        } elseif ($itemUnitCost > 0) {
+                            $retCogs += $qty * $itemUnitCost;
+                        } elseif ($baseQty > 0) {
+                            $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
+                            $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                            $unitFallback = ($vid > 0 && ($srVariantCostMap[$vid] ?? 0) > 0)
+                                ? $srVariantCostMap[$vid]
+                                : ($srProductCostMap[$pid] ?? 0.0);
+                            if ($unitFallback > 0) {
+                                $retCogs += $baseQty * $unitFallback;
+                            }
+                        }
+                    }
                 }
                 $outletsData[$key]['cogs'] = round($outletsData[$key]['cogs'] - $retCogs, 4);
             }
@@ -429,12 +610,17 @@ class TelegramNotificationService
             ->map(fn ($id) => (int)$id)
             ->all();
         if (!empty($recoverablePurchIds)) {
-            $piTaxByPurchId = DB::table('purchase_items')
-                ->whereIn('purchase_id', $recoverablePurchIds)
-                ->groupBy('purchase_id')
-                ->selectRaw('purchase_id, COALESCE(SUM(tax), 0) as item_tax_sum')
-                ->pluck('item_tax_sum', 'purchase_id')
-                ->all();
+            $embeddedPurchTaxSql = $this->embeddedPurchaseItemTaxSql('purchase_items', 'purchases');
+            foreach (array_chunk($recoverablePurchIds, 400) as $idChunk) {
+                foreach (DB::table('purchase_items')
+                    ->join('purchases', 'purchase_items.purchase_id', '=', 'purchases.id')
+                    ->whereIn('purchase_items.purchase_id', $idChunk)
+                    ->groupBy('purchase_items.purchase_id')
+                    ->selectRaw("purchase_items.purchase_id, COALESCE(SUM({$embeddedPurchTaxSql}), 0) as item_tax_sum")
+                    ->pluck('item_tax_sum', 'purchase_id') as $pId => $pTax) {
+                    $piTaxByPurchId[(int)$pId] = (float)$pTax;
+                }
+            }
         }
 
         foreach ($purchRows as $row) {
@@ -724,7 +910,10 @@ class TelegramNotificationService
     }
 
     /**
-     * Load register session summaries in 4 batched indexed queries instead of 10+ N+1 queries per shift.
+     * Load register session summaries with 100% single-source-of-truth parity against
+     * CashRegisterController::buildRegisterDetailsPayload() (handling preserved_on_void,
+     * normalized tender names, actual disbursed refunds, void_refunds, cash expenses,
+     * cash purchases paid/refunds, and live expected_cash on open shifts).
      */
     private function batchLoadRegisterSummaries(
         string $dateStr,
@@ -753,141 +942,50 @@ class TelegramNotificationService
             return [];
         }
 
-        $regIds = $registers->pluck('id')->map(fn ($id) => (int)$id)->all();
-        $userIds = $registers->pluck('user_id')->filter()->unique()->map(fn ($id) => (int)$id)->all();
-
-        $userRolesById = !empty($userIds)
-            ? DB::table('users')->whereIn('id', $userIds)->pluck('role', 'id')->all()
-            : [];
-
-        // Batched active sales per register
-        $salesByReg = DB::table('sales')
-            ->whereIn('cash_register_id', $regIds)
-            ->where(function ($q) {
-                $q->whereNull('status')->orWhereNotIn('status', self::EXCLUDED_DOC_STATUSES);
-            })
-            ->where(function ($q) {
-                $q->whereNull('late_offline_reconciliation')->orWhere('late_offline_reconciliation', false);
-            })
-            ->groupBy('cash_register_id')
-            ->selectRaw('cash_register_id, COUNT(id) as tx_count, COALESCE(SUM(grand_total), 0) as total_sales, COALESCE(SUM(paid_amount), 0) as total_paid')
-            ->get()
-            ->keyBy('cash_register_id');
-
-        // Batched payment method breakdown from sale_payments
-        $paymentRows = DB::table('sale_payments')
-            ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
-            ->whereIn('sale_payments.cash_register_id', $regIds)
-            ->where(function ($q) {
-                $q->whereNull('sales.status')->orWhereNotIn('sales.status', self::EXCLUDED_DOC_STATUSES);
-            })
-            ->where(function ($q) {
-                $q->whereNull('sales.late_offline_reconciliation')->orWhere('sales.late_offline_reconciliation', false);
-            })
-            ->groupBy('sale_payments.cash_register_id', 'sale_payments.payment_type')
-            ->selectRaw('sale_payments.cash_register_id, COALESCE(NULLIF(TRIM(sale_payments.payment_type), \'\'), \'Cash\') as method, COALESCE(SUM(sale_payments.amount), 0) as total_amount, COUNT(sale_payments.id) as tx_count')
-            ->get();
-
-        $paymentsByReg = [];
-        foreach ($paymentRows as $pr) {
-            $rId = (int)$pr->cash_register_id;
-            $paymentsByReg[$rId][] = [
-                'method' => (string)$pr->method,
-                'amount' => round((float)$pr->total_amount, 2),
-                'count' => (int)$pr->tx_count,
-            ];
-        }
-
-        // Fallback payment breakdown for sales with paid_amount > 0 that lack sale_payments rows
-        $fallbackPayRows = DB::table('sales')
-            ->whereIn('sales.cash_register_id', $regIds)
-            ->where('sales.paid_amount', '>', 0)
-            ->where(function ($q) {
-                $q->whereNull('sales.status')->orWhereNotIn('sales.status', self::EXCLUDED_DOC_STATUSES);
-            })
-            ->whereNotExists(function ($sub) {
-                $sub->select(DB::raw(1))
-                    ->from('sale_payments')
-                    ->whereColumn('sale_payments.sale_id', 'sales.id');
-            })
-            ->groupBy('sales.cash_register_id', 'sales.payment_type')
-            ->selectRaw('sales.cash_register_id, COALESCE(NULLIF(TRIM(sales.payment_type), \'\'), \'Cash\') as method, COALESCE(SUM(sales.paid_amount), 0) as total_amount, COUNT(sales.id) as tx_count')
-            ->get();
-
-        foreach ($fallbackPayRows as $fpr) {
-            $rId = (int)$fpr->cash_register_id;
-            $method = (string)$fpr->method;
-            $merged = false;
-            if (isset($paymentsByReg[$rId])) {
-                foreach ($paymentsByReg[$rId] as &$existing) {
-                    if (strcasecmp($existing['method'], $method) === 0) {
-                        $existing['amount'] = round($existing['amount'] + (float)$fpr->total_amount, 2);
-                        $existing['count'] += (int)$fpr->tx_count;
-                        $merged = true;
-                        break;
-                    }
-                }
-                unset($existing);
-            }
-            if (!$merged) {
-                $paymentsByReg[$rId][] = [
-                    'method' => $method,
-                    'amount' => round((float)$fpr->total_amount, 2),
-                    'count' => (int)$fpr->tx_count,
-                ];
-            }
-        }
-
-        // Batched refunds per register
-        $refundsByReg = DB::table('sale_returns')
-            ->whereIn('cash_register_id', $regIds)
-            ->where(function ($q) {
-                $q->whereNull('status')->orWhereNotIn('status', self::EXCLUDED_DOC_STATUSES);
-            })
-            ->groupBy('cash_register_id')
-            ->selectRaw('cash_register_id, COALESCE(SUM(COALESCE(NULLIF(paid_amount, 0), grand_total)), 0) as total_refunds')
-            ->pluck('total_refunds', 'cash_register_id')
-            ->all();
-
+        $crController = app(CashRegisterController::class);
         $result = [];
-        foreach ($registers as $reg) {
-            $rId = (int)$reg->id;
-            $saleRow = $salesByReg[$rId] ?? null;
-            $totalSales = round((float)($saleRow->total_sales ?? 0), 2);
-            $totalTx = (int)($saleRow->tx_count ?? 0);
-            $totalRefunds = round((float)($refundsByReg[$rId] ?? 0), 2);
-            $breakdown = $paymentsByReg[$rId] ?? [];
-            $totalPayment = round(array_sum(array_column($breakdown, 'amount')), 2);
-            if ($totalPayment <= 0 && $saleRow && (float)$saleRow->total_paid > 0) {
-                $totalPayment = round((float)$saleRow->total_paid, 2);
-            }
 
-            $expected = $reg->expected_cash !== null ? round((float)$reg->expected_cash, 2) : null;
-            $closing = $reg->closing_cash !== null ? round((float)$reg->closing_cash, 2) : null;
-            $diff = $reg->cash_difference !== null
-                ? round((float)$reg->cash_difference, 2)
-                : ($expected !== null && $closing !== null ? round($closing - $expected, 2) : null);
+        foreach ($registers as $reg) {
+            $official = $crController->buildRegisterDetailsPayload($reg, null, true);
+            $isOpen = strtolower((string)($official['status'] ?? $reg->status)) === 'open';
+
+            $expected = isset($official['expected_cash']) && $official['expected_cash'] !== null
+                ? round((float)$official['expected_cash'], 2)
+                : null;
+            $closing = (!$isOpen || $reg->closing_cash !== null)
+                ? round((float)($reg->closing_cash ?? $official['closing_cash'] ?? 0), 2)
+                : null;
+            $diff = ($expected !== null && $closing !== null)
+                ? round($reg->cash_difference !== null ? (float)$reg->cash_difference : ($closing - $expected), 2)
+                : null;
 
             $result[] = [
-                'id' => $rId,
-                'reference_no' => (string)$reg->reference_no,
-                'register_id' => (string)($reg->register_name ?: 'Register 01'),
+                'id' => (int)$reg->id,
+                'reference_no' => (string)($official['reference_no'] ?? $reg->reference_no),
+                'register_id' => (string)($official['register_id'] ?? $reg->register_name ?: 'Register 01'),
                 'warehouse_id' => $reg->warehouse_id ? (int)$reg->warehouse_id : null,
-                'warehouse_name' => (string)($reg->warehouse_name ?: 'Main Branch Outlet'),
-                'cashier_name' => (string)($reg->user_name ?: 'Admin'),
-                'user_role' => (string)($userRolesById[(int)$reg->user_id] ?? 'Cashier'),
-                'status' => strtolower((string)$reg->status) === 'open' ? 'Open' : 'Closed',
+                'warehouse_name' => (string)($official['warehouse_name'] ?? $reg->warehouse_name ?: 'Main Branch Outlet'),
+                'cashier_name' => (string)($official['cashier_name'] ?? $reg->user_name ?: 'Admin'),
+                'user_role' => (string)($official['user_role'] ?? 'Cashier'),
+                'status' => $isOpen ? 'Open' : 'Closed',
                 'opened_at' => $reg->opened_at ? Carbon::parse($reg->opened_at)->toDateTimeString() : null,
                 'closed_at' => $reg->closed_at ? Carbon::parse($reg->closed_at)->toDateTimeString() : null,
-                'opening_cash' => round((float)($reg->opening_cash ?? 0), 2),
-                'total_sales' => $totalSales,
-                'total_transactions' => $totalTx,
-                'total_refunds' => $totalRefunds,
-                'total_payment' => $totalPayment,
+                'opening_cash' => round((float)($official['opening_cash'] ?? $reg->opening_cash ?? 0), 2),
+                'total_sales' => round((float)($official['total_sales'] ?? 0), 2),
+                'total_transactions' => (int)($official['total_transactions'] ?? 0),
+                'total_refunds' => round((float)($official['total_refunds'] ?? 0), 2),
+                'cash_refunds' => round((float)($official['cash_refunds'] ?? 0), 2),
+                'total_expenses' => round((float)($official['total_expenses'] ?? 0), 2),
+                'cash_expenses' => round((float)($official['cash_expenses'] ?? 0), 2),
+                'cash_purchases_paid' => round((float)($official['cash_purchases_paid'] ?? 0), 2),
+                'cash_purchase_refunds' => round((float)($official['cash_purchase_refunds'] ?? 0), 2),
+                'total_payment' => round((float)($official['total_payment'] ?? 0), 2),
                 'expected_cash' => $expected,
                 'closing_cash' => $closing,
                 'difference' => $diff,
-                'payment_breakdown' => $breakdown,
+                'payment_breakdown' => is_array($official['payment_breakdown'] ?? null)
+                    ? $official['payment_breakdown']
+                    : [],
             ];
         }
 
@@ -984,6 +1082,7 @@ class TelegramNotificationService
             $cogs = (float)($grand['cogs'] ?? 0);
             $gp = (float)($grand['gross_profit'] ?? 0);
             $gm = (float)($grand['gross_margin_pct'] ?? 0);
+            $shipInc = (float)($grand['shipping_income'] ?? 0);
             $exp = (float)$grand['expenses'];
             $invLoss = (float)($grand['inventory_loss'] ?? 0);
             $invGain = (float)($grand['inventory_gain'] ?? 0);
@@ -1002,6 +1101,10 @@ class TelegramNotificationService
             $lines[] = "• " . ($isMy ? "အကြမ်းအမြတ်: " : "Gross Profit: ")
                 . "<b>{$this->formatAmount($gp, $currency)}</b>"
                 . ($netSales > 0 ? " ({$gm}%)" : "");
+            if (abs($shipInc) >= 0.01) {
+                $lines[] = "• " . ($isMy ? "ပို့ဆောင်ခ ဝင်ငွေ: " : "Shipping Income: ")
+                    . $this->formatSignedAmount($shipInc, $currency);
+            }
             if ($exp > 0) {
                 $lines[] = "• " . ($isMy ? "လုပ်ငန်းကုန်ကျစရိတ်: " : "Operating Expenses: ")
                     . "-{$this->formatAmount($exp, $currency)}";
@@ -1126,10 +1229,25 @@ class TelegramNotificationService
                     }
                     $lines[] = "  • " . implode('  |  ', $payParts);
 
-                    $lines[] = "  • " . ($isMy ? "အရောင်း: " : "Sales: ")
-                        . "<b>{$this->formatAmount((float)($reg['total_sales'] ?? 0), $currency)}</b>"
-                        . "  |  " . ($isMy ? "ပြန်အမ်း: " : "Refund: ")
-                        . $this->formatAmount((float)($reg['total_refunds'] ?? 0), $currency);
+                    $regOutflowParts = [
+                        ($isMy ? "အရောင်း: " : "Sales: ")
+                            . "<b>{$this->formatAmount((float)($reg['total_sales'] ?? 0), $currency)}</b>",
+                        ($isMy ? "ပြန်အမ်း: " : "Refund: ")
+                            . $this->formatAmount((float)($reg['total_refunds'] ?? 0), $currency),
+                    ];
+                    if ((float)($reg['total_expenses'] ?? 0) > 0) {
+                        $regOutflowParts[] = ($isMy ? "ကုန်ကျစရိတ်: " : "Expenses: ")
+                            . $this->formatAmount((float)$reg['total_expenses'], $currency);
+                    }
+                    if ((float)($reg['cash_purchases_paid'] ?? 0) > 0) {
+                        $regOutflowParts[] = ($isMy ? "ငွေသားအဝယ်: " : "Cash Purchases: ")
+                            . $this->formatAmount((float)$reg['cash_purchases_paid'], $currency);
+                    }
+                    if ((float)($reg['cash_purchase_refunds'] ?? 0) > 0) {
+                        $regOutflowParts[] = ($isMy ? "အဝယ်ပြန်အမ်း: " : "Purchase Refund: ")
+                            . "+" . $this->formatAmount((float)$reg['cash_purchase_refunds'], $currency);
+                    }
+                    $lines[] = "  • " . implode('  |  ', $regOutflowParts);
 
                     if (isset($reg['expected_cash']) && $reg['expected_cash'] !== null) {
                         $expected = (float)$reg['expected_cash'];
@@ -1216,6 +1334,23 @@ class TelegramNotificationService
             . "<b>{$this->formatAmount((float)($reg['total_sales'] ?? 0), $currency)}</b> (" . (int)($reg['total_transactions'] ?? 0) . " tx)";
         $lines[] = "• " . ($isMy ? "ပြန်အမ်းငွေ: " : "Total Refund: ")
             . $this->formatAmount((float)($reg['total_refunds'] ?? 0), $currency);
+        if ((float)($reg['total_expenses'] ?? 0) > 0) {
+            $cashExp = (float)($reg['cash_expenses'] ?? $reg['total_expenses']);
+            $expLabel = ($isMy ? "ကုန်ကျစရိတ်: " : "Register Expenses: ")
+                . $this->formatAmount((float)$reg['total_expenses'], $currency);
+            if (abs($cashExp - (float)$reg['total_expenses']) >= 0.01) {
+                $expLabel .= " (" . ($isMy ? "ငွေသား " : "Cash ") . $this->formatAmount($cashExp, $currency) . ")";
+            }
+            $lines[] = "• " . $expLabel;
+        }
+        if ((float)($reg['cash_purchases_paid'] ?? 0) > 0) {
+            $lines[] = "• " . ($isMy ? "ငွေသားအဝယ်ပေးချေမှု: " : "Cash Purchases Paid: ")
+                . "-{$this->formatAmount((float)$reg['cash_purchases_paid'], $currency)}";
+        }
+        if ((float)($reg['cash_purchase_refunds'] ?? 0) > 0) {
+            $lines[] = "• " . ($isMy ? "အဝယ်ပြန်အမ်းငွေသား: " : "Cash Purchase Refunds: ")
+                . "+{$this->formatAmount((float)$reg['cash_purchase_refunds'], $currency)}";
+        }
         $lines[] = "• " . ($isMy ? "စုစုပေါင်းငွေဝင်: " : "Total Payment: ")
             . "<b>{$this->formatAmount((float)($reg['total_payment'] ?? 0), $currency)}</b>";
 
@@ -1393,6 +1528,9 @@ class TelegramNotificationService
             (string)ini_get('openssl.cafile'),
             storage_path('certs/cacert.pem'),
             'C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt',
+            'C:/xampp/apache/bin/curl-ca-bundle.crt',
+            'C:/laragon/etc/ssl/cacert.pem',
+            'C:/php/extras/ssl/cacert.pem',
             '/etc/ssl/certs/ca-certificates.crt',
             '/etc/pki/tls/certs/ca-bundle.crt',
         ]);
@@ -1413,11 +1551,51 @@ class TelegramNotificationService
     }
 
     /**
-     * Send an HTML message to a single Telegram chat_id (auto-chunks messages > 3900 chars).
+     * Enrich sanitized Telegram API errors with actionable troubleshooting advice for POS users
+     * while preserving raw error logs cleanly in telegram_notification_logs.
+     */
+    public function explainDeliveryError(?string $rawError): string
+    {
+        $clean = $this->sanitizeErrorMessage(trim((string)$rawError));
+        if ($clean === '') {
+            return 'Unknown Telegram delivery error.';
+        }
+        $lower = strtolower($clean);
+        if (str_contains($lower, 'unauthorized') || str_contains($lower, 'http 401')) {
+            return "{$clean} — Bot Token မှားယွင်းနေပါသည်။ @BotFather မှ Token ကို ပြန်လည်စစ်ဆေးပါ။";
+        }
+        if (str_contains($lower, 'not found') && !str_contains($lower, 'chat not found')) {
+            return "{$clean} — Bot Token ပုံစံ မမှန်ကန်ပါ။ @BotFather မှ Token အပြည့်အစုံကို ထည့်သွင်းပါ။";
+        }
+        if (str_contains($lower, 'chat not found')) {
+            return "{$clean} — Telegram User/Chat ID မှားနေသည် (သို့) လက်ခံမည့်သူက Bot တွင် /start မနှိပ်ရသေးပါ။";
+        }
+        if (str_contains($lower, 'bot was blocked')) {
+            return "{$clean} — လက်ခံမည့်သူက Telegram Bot ကို Block ထားပါသည်။";
+        }
+        if (str_contains($lower, "can't initiate conversation")) {
+            return "{$clean} — လက်ခံမည့်သူသည် Bot ကို ဖွင့်၍ /start ကို အရင်နှိပ်ရန် လိုအပ်ပါသည်။";
+        }
+        if (str_contains($lower, 'curl error 28') || str_contains($lower, 'timed out')) {
+            return "{$clean} — Telegram Server နှင့် ချိတ်ဆက်မှု အချိန်ကျော်လွန်သွားပါသည်။ အင်တာနက်လိုင်း စစ်ဆေးပြီး ထပ်မံပေးပို့ပါ။";
+        }
+        if (str_contains($lower, 'curl error 6') || str_contains($lower, 'curl error 7')) {
+            return "{$clean} — api.telegram.org သို့ ချိတ်ဆက်၍မရပါ။ အင်တာနက် (သို့) Firewall/VPN စစ်ဆေးပါ။";
+        }
+        return $clean;
+    }
+
+    /**
+     * Send an HTML message to a single Telegram chat_id with:
+     * - IPv4 forcing (eliminates Windows IPv6 fallback stalls)
+     * - Auto-chunking (> 3900 chars safely)
+     * - Transient network / 5xx / 429 retry
+     * - Supergroup migration auto-healing (migrate_to_chat_id)
+     * - Plain-text fallback if Telegram rejects HTML entities
      */
     public function sendMessage(string $botToken, string $chatId, string $htmlMessage): array
     {
-        $token = trim($botToken);
+        $token = $this->normalizeBotToken($botToken);
         $target = trim($chatId);
 
         if ($token === '') {
@@ -1430,33 +1608,98 @@ class TelegramNotificationService
         $chunks = $this->splitMessageChunks($htmlMessage, 3900);
         $endpoint = "https://api.telegram.org/bot{$token}/sendMessage";
         $verifyOption = $this->resolveCaBundle();
+        $httpOptions = [
+            'verify' => $verifyOption,
+            'force_ip_resolve' => 'v4',
+        ];
+
+        $activeChatId = $target;
 
         foreach ($chunks as $chunk) {
-            try {
-                $response = Http::connectTimeout(3)
-                    ->timeout(5)
-                    ->withOptions(['verify' => $verifyOption])
-                    ->acceptJson()
-                    ->post($endpoint, [
-                        'chat_id' => $target,
-                        'text' => $chunk,
-                        'parse_mode' => 'HTML',
-                        'disable_web_page_preview' => true,
-                    ]);
+            $chunkDelivered = false;
+            $lastErr = null;
+            $parseMode = 'HTML';
+            $payloadText = $chunk;
 
-                $body = $response->json();
-                if (!$response->successful() || empty($body['ok'])) {
+            for ($attempt = 0; $attempt < 2; $attempt++) {
+                try {
+                    $payload = [
+                        'chat_id' => $activeChatId,
+                        'text' => $payloadText,
+                        'disable_web_page_preview' => true,
+                    ];
+                    if ($parseMode !== null) {
+                        $payload['parse_mode'] = $parseMode;
+                    }
+
+                    $response = Http::connectTimeout(8)
+                        ->timeout(15)
+                        ->withOptions($httpOptions)
+                        ->acceptJson()
+                        ->post($endpoint, $payload);
+
+                    $body = $response->json();
+                    if ($response->successful() && is_array($body) && !empty($body['ok'])) {
+                        $chunkDelivered = true;
+                        break;
+                    }
+
+                    $statusCode = $response->status();
                     $desc = is_array($body) && !empty($body['description'])
                         ? (string)$body['description']
-                        : ('HTTP ' . $response->status());
-                    return ['ok' => false, 'error' => $this->sanitizeErrorMessage($desc)];
+                        : ('HTTP ' . $statusCode);
+                    $lastErr = $this->sanitizeErrorMessage($desc);
+
+                    // Auto-heal upgraded group -> supergroup chat ID transparently
+                    $migratedId = is_array($body) ? ($body['parameters']['migrate_to_chat_id'] ?? null) : null;
+                    if ($statusCode === 400 && $migratedId !== null && (string)$migratedId !== $activeChatId) {
+                        $newChatId = (string)$migratedId;
+                        try {
+                            TelegramRecipient::where('chat_id', $activeChatId)->update(['chat_id' => $newChatId]);
+                        } catch (\Throwable $ignore) {
+                            // Non-fatal DB update
+                        }
+                        $activeChatId = $newChatId;
+                        continue;
+                    }
+
+                    // Fallback to plain text if Telegram HTML entity parsing fails on unusual characters
+                    if ($statusCode === 400 && $parseMode !== null && stripos($desc, "can't parse entities") !== false) {
+                        $parseMode = null;
+                        $payloadText = $this->htmlToPlainPreview($chunk);
+                        continue;
+                    }
+
+                    // Honor Telegram 429 rate limit retry_after (capped at 3s)
+                    if ($statusCode === 429 && $attempt === 0) {
+                        $retryAfter = (int)($body['parameters']['retry_after'] ?? 1);
+                        usleep(min(3, max(1, $retryAfter)) * 1_000_000);
+                        continue;
+                    }
+
+                    // Retry once on transient 5xx server error
+                    if ($statusCode >= 500 && $attempt === 0) {
+                        usleep(250_000);
+                        continue;
+                    }
+
+                    return ['ok' => false, 'error' => $lastErr, 'chat_id' => $activeChatId];
+                } catch (\Throwable $e) {
+                    $lastErr = $this->sanitizeErrorMessage($e->getMessage());
+                    if ($attempt === 0) {
+                        usleep(250_000);
+                        continue;
+                    }
+                    return ['ok' => false, 'error' => $lastErr, 'chat_id' => $activeChatId];
                 }
-            } catch (\Throwable $e) {
-                return ['ok' => false, 'error' => $this->sanitizeErrorMessage($e->getMessage())];
+            }
+
+            if (!$chunkDelivered) {
+                return ['ok' => false, 'error' => $lastErr ?? 'Failed to deliver Telegram message.', 'chat_id' => $activeChatId];
             }
         }
 
-        return ['ok' => true, 'error' => null];
+        return ['ok' => true, 'error' => null, 'chat_id' => $activeChatId];
     }
 
     private function splitMessageChunks(string $text, int $maxLength = 3900): array
@@ -1470,12 +1713,19 @@ class TelegramNotificationService
         $current = '';
 
         foreach ($lines as $line) {
-            $candidate = $current === '' ? $line : ($current . "\n" . $line);
-            if (mb_strlen($candidate, 'UTF-8') > $maxLength && $current !== '') {
-                $chunks[] = $current;
-                $current = $line;
-            } else {
-                $current = $candidate;
+            // Hard-wrap any single line that itself exceeds $maxLength without splitting HTML tags
+            $subLines = mb_strlen($line, 'UTF-8') > $maxLength
+                ? $this->hardWrapLongLine($line, $maxLength)
+                : [$line];
+
+            foreach ($subLines as $part) {
+                $candidate = $current === '' ? $part : ($current . "\n" . $part);
+                if (mb_strlen($candidate, 'UTF-8') > $maxLength && $current !== '') {
+                    $chunks[] = $current;
+                    $current = $part;
+                } else {
+                    $current = $candidate;
+                }
             }
         }
 
@@ -1484,6 +1734,19 @@ class TelegramNotificationService
         }
 
         return $chunks;
+    }
+
+    private function hardWrapLongLine(string $line, int $maxLength): array
+    {
+        $plain = $this->htmlToPlainPreview($line);
+        $parts = [];
+        $offset = 0;
+        $len = mb_strlen($plain, 'UTF-8');
+        while ($offset < $len) {
+            $parts[] = $this->esc(mb_substr($plain, $offset, $maxLength, 'UTF-8'));
+            $offset += $maxLength;
+        }
+        return $parts;
     }
 
     /**
@@ -1502,7 +1765,7 @@ class TelegramNotificationService
     ): array {
         $allowedOutletIds = $allowedOutletIds ?? [];
         $setting = TelegramSetting::current();
-        $botToken = $setting->getPlainBotToken();
+        $botToken = $this->normalizeBotToken($setting->getPlainBotToken());
         if ($botToken === '') {
             return [
                 'ok' => false,
@@ -1613,11 +1876,19 @@ class TelegramNotificationService
             ];
         }
 
+        $firstError = null;
+        foreach ($results as $r) {
+            if (($r['status'] ?? '') === 'failed' && !empty($r['error'])) {
+                $firstError = (string)$r['error'];
+                break;
+            }
+        }
+
         return [
             'ok' => $sentCount > 0,
             'message' => $sentCount > 0
-                ? "Sent Telegram notification to {$sentCount} recipient(s)" . ($failedCount > 0 ? " ({$failedCount} failed)." : ".")
-                : "Failed to send Telegram notification ({$failedCount} failed).",
+                ? "Sent Telegram notification to {$sentCount} recipient(s)" . ($failedCount > 0 ? " ({$failedCount} failed: {$this->explainDeliveryError($firstError)})." : ".")
+                : "Failed to send Telegram notification: " . $this->explainDeliveryError($firstError),
             'sent_count' => $sentCount,
             'failed_count' => $failedCount,
             'results' => $results,
@@ -1637,7 +1908,7 @@ class TelegramNotificationService
             return ['ok' => false, 'skipped' => true, 'sent_count' => 0, 'failed_count' => 0, 'results' => []];
         }
 
-        $botToken = $setting->getPlainBotToken();
+        $botToken = $this->normalizeBotToken($setting->getPlainBotToken());
         if ($botToken === '') {
             return [
                 'ok' => false,
@@ -1710,11 +1981,19 @@ class TelegramNotificationService
             ];
         }
 
+        $firstError = null;
+        foreach ($results as $r) {
+            if (($r['status'] ?? '') === 'failed' && !empty($r['error'])) {
+                $firstError = (string)$r['error'];
+                break;
+            }
+        }
+
         return [
             'ok' => $sentCount > 0,
             'message' => $sentCount > 0
-                ? "Register summary sent to {$sentCount} Telegram recipient(s)."
-                : "Failed to send register summary to Telegram.",
+                ? "Register summary sent to {$sentCount} Telegram recipient(s)" . ($failedCount > 0 ? " ({$failedCount} failed)." : ".")
+                : "Failed to send register summary to Telegram: " . $this->explainDeliveryError($firstError),
             'sent_count' => $sentCount,
             'failed_count' => $failedCount,
             'results' => $results,
@@ -1731,9 +2010,9 @@ class TelegramNotificationService
         string $triggeredBy
     ): array {
         $setting = TelegramSetting::current();
-        $token = trim((string)$overrideBotToken);
+        $token = $this->normalizeBotToken($overrideBotToken);
         if ($token === '' || str_contains($token, '****')) {
-            $token = $setting->getPlainBotToken();
+            $token = $this->normalizeBotToken($setting->getPlainBotToken());
         }
 
         if ($token === '') {
@@ -1817,7 +2096,7 @@ class TelegramNotificationService
             'ok' => $sentCount > 0,
             'message' => $sentCount > 0
                 ? "Test message sent successfully ({$sentCount} delivered)."
-                : "Test message failed: " . ($results[0]['error'] ?? 'Unknown error'),
+                : "Test message failed: " . $this->explainDeliveryError($results[0]['error'] ?? 'Unknown error'),
             'sent_count' => $sentCount,
             'failed_count' => $failedCount,
             'results' => $results,

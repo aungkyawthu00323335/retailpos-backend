@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\PermissionCatalog;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -119,19 +120,17 @@ class User extends Authenticatable
 
     public function isSuperAdmin(): bool
     {
-        if (strtolower(trim((string) $this->role)) === 'super admin') {
-            return true;
+        if ($this->role_id !== null) {
+            $roleModel = $this->relationLoaded('roleModel')
+                ? $this->roleModel
+                : $this->roleModel()->first();
+
+            return $roleModel !== null
+                && strtolower(trim((string) $roleModel->slug)) === 'super_admin';
         }
 
-        $roleModel = $this->relationLoaded('roleModel')
-            ? $this->roleModel
-            : ($this->role_id ? $this->roleModel()->first() : null);
-
-        if ($roleModel && $roleModel->slug === 'super_admin') {
-            return true;
-        }
-
-        return false;
+        // Fallback ONLY for legacy/fixture accounts with no role_id foreign key bound
+        return strtolower(trim((string) $this->role)) === 'super admin';
     }
 
     public function isActive(): bool
@@ -175,31 +174,6 @@ class User extends Authenticatable
     }
 
     /**
-     * Bidirectional module aliases between singular/plural RBAC identifiers.
-     *
-     * @var array<string, string>
-     */
-    private const MODULE_ALIASES = [
-        'outlet' => 'outlets',
-        'outlets' => 'outlet',
-        'currency' => 'currencies',
-        'currencies' => 'currency',
-        'voucher_setting' => 'voucher_settings',
-        'voucher_settings' => 'voucher_setting',
-        'sale_return' => 'sale_returns',
-        'sale_returns' => 'sale_return',
-        'purchase_return' => 'purchase_returns',
-        'purchase_returns' => 'purchase_return',
-    ];
-
-    /**
-     * Reports restricted from generic `reports.view` inheritance.
-     *
-     * @var array<int, string>
-     */
-    private const SENSITIVE_REPORTS = ['profit_loss', 'commercial_tax'];
-
-    /**
      * Request-local cached O(1) lookup set of normalized permission keys.
      *
      * @var array<string, bool>|null
@@ -237,6 +211,7 @@ class User extends Authenticatable
             return $this->resolvedPermissionMap;
         }
 
+        $aliases = PermissionCatalog::MODULE_ALIASES;
         $map = [];
         foreach ($userPermissions as $raw) {
             $norm = strtolower(trim((string) $raw));
@@ -248,11 +223,22 @@ class User extends Authenticatable
             $dotForm = str_contains($norm, ':') ? str_replace(':', '.', $norm) : $norm;
             $map[$dotForm] = true;
 
+            // Legacy redundant key compatibility aliases
+            if ($dotForm === 'pos.create') {
+                $map['pos.checkout'] = true;
+            } elseif ($dotForm === 'pos.checkout') {
+                $map['pos.create'] = true;
+            } elseif ($dotForm === 'sales.refund') {
+                $map['sale_returns.pay'] = true;
+            } elseif ($dotForm === 'sale_returns.pay') {
+                $map['sales.refund'] = true;
+            }
+
             $parts = explode('.', $dotForm, 2);
             if (count($parts) === 2) {
                 [$mod, $act] = $parts;
-                if (isset(self::MODULE_ALIASES[$mod])) {
-                    $map[self::MODULE_ALIASES[$mod] . '.' . $act] = true;
+                if (isset($aliases[$mod])) {
+                    $map[$aliases[$mod] . '.' . $act] = true;
                 }
                 if (str_starts_with($mod, 'report_') && ($act === 'view' || $act === '*')) {
                     $map['reports.' . substr($mod, 7)] = true;
@@ -307,10 +293,13 @@ class User extends Authenticatable
             if (isset($map["{$reqMod}.*"])) {
                 return true;
             }
-            if ($reqMod === 'reports' && !in_array($reqAct, self::SENSITIVE_REPORTS, true)) {
+            if ($reqMod === 'reports' && !in_array($reqAct, PermissionCatalog::SENSITIVE_REPORTS, true)) {
                 if (isset($map['reports.view'])) {
                     return true;
                 }
+            }
+            if (str_starts_with($reqMod, 'report_') && $reqAct === 'export' && isset($map['reports.export'])) {
+                return true;
             }
         }
 

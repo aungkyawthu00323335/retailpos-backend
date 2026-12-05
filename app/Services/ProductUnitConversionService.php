@@ -47,6 +47,11 @@ class ProductUnitConversionService
             if ($name === '' || $rate <= 0) {
                 throw new InvalidArgumentException('Every product unit link needs a name and a positive conversion rate.');
             }
+            // Senior Accounting Invariant: canonical base unit ALWAYS converts 1:1 to itself
+            $canonicalBase = trim((string)($product->unit_name ?? ''));
+            if ($canonicalBase !== '' && strcasecmp($name, $canonicalBase) === 0) {
+                $rate = 1.0;
+            }
 
             $variantId = Arr::get($rawLink, 'product_variant_id');
             if (!$variantId && !empty($rawLink['variant_sku'])) {

@@ -82,7 +82,7 @@ Route::post('change-password', [AuthController::class, 'changePassword'])->middl
 Route::post('update-profile', [AuthController::class, 'updateProfile'])->middleware('permission');
 
 // Outlets & Warehouses
-$outletReadPerms = 'dashboard.view,pos.view,cash_register.view,sales.view,sales.create,purchases.view,purchases.create,purchase_returns.view,sale_returns.view,adjustments.view,adjustments.create,transfers.view,transfers.create,quotations.view,quotations.create,expenses.view,expenses.create,products.view,products.create,products.update,users.view,users.create,users.update,reports.view,report_sales.view,report_purchases.view,report_stock.view,report_stock_alert.view,report_stock_ledger.view,report_profit_loss.view,report_cashier_audit.view,report_expense.view,report_top_selling.view,report_dead_stock.view,report_cash_flow.view,report_register.view,report_z_report.view,report_ar_aging.view,report_ap_aging.view,report_product_margins.view,report_sales_return.view,report_purchase_return.view,report_commercial_tax.view,report_customer.view,report_supplier.view';
+$outletReadPerms = 'dashboard.view,pos.view,cash_register.view,sales.view,sales.create,sales.update,purchases.view,purchases.create,purchases.update,purchase_returns.view,purchase_returns.create,purchase_returns.update,sale_returns.view,sale_returns.create,sale_returns.update,adjustments.view,adjustments.create,adjustments.update,transfers.view,transfers.create,transfers.update,quotations.view,quotations.create,quotations.update,expenses.view,expenses.create,expenses.update,products.view,products.create,products.update,users.view,users.create,users.update,reports.view,report_sales.view,report_purchases.view,report_stock.view,report_stock_alert.view,report_stock_ledger.view,report_profit_loss.view,report_cashier_audit.view,report_expense.view,report_top_selling.view,report_dead_stock.view,report_cash_flow.view,report_register.view,report_z_report.view,report_ar_aging.view,report_ap_aging.view,report_product_margins.view,report_sales_return.view,report_purchase_return.view,report_commercial_tax.view,report_customer.view,report_supplier.view';
 $crudResource('outlets', OutletController::class, 'outlets', $outletReadPerms);
 Route::patch('outlets/{id}/toggle-status', [OutletController::class, 'toggleStatus'])->middleware('permission:outlets.update');
 
@@ -107,6 +107,7 @@ $crudResource('variations', VariationController::class, 'variations', $catalogRe
 // Products & Barcode
 $productReadPerms = 'pos.view,barcode.view,sales.create,sales.update,purchases.create,purchases.update,sale_returns.create,sale_returns.update,purchase_returns.create,purchase_returns.update,quotations.create,quotations.update,adjustments.create,adjustments.update,transfers.create,transfers.update';
 Route::get('products/create-options', [ProductController::class, 'createOptions'])->middleware('permission:products.view,products.create,products.update');
+Route::get('products/option-search', [ProductController::class, 'optionSearch'])->middleware('permission:products.view,products.create,products.update');
 Route::get('products/check-identifier', [ProductController::class, 'checkIdentifier'])->middleware('permission:products.view,products.create,products.update');
 Route::post('products/generate-sku', [ProductController::class, 'generateSku'])->middleware('permission:products.create,products.update');
 Route::post('products/generate-barcode', [ProductController::class, 'generateBarcode'])->middleware('permission:products.create,products.update');
@@ -199,7 +200,7 @@ Route::patch('payment-methods/{id}/toggle-status', [PaymentMethodController::cla
 $crudResource('payment-methods', PaymentMethodController::class, 'payment_methods', $paymentMethodReadPerms, ['index', 'store', 'update', 'destroy']);
 
 // Customers & Customer Groups (CRM)
-$customerReadPerms = 'pos.view,pos.checkout,sales.view,sales.create,sales.update,sale_returns.view,sale_returns.create,quotations.view,quotations.create,report_customer.view,report_ar_aging.view,reports.view';
+$customerReadPerms = 'pos.view,pos.checkout,sales.view,sales.create,sales.update,sale_returns.view,sale_returns.create,sale_returns.update,quotations.view,quotations.create,quotations.update,report_customer.view,report_ar_aging.view,reports.view';
 Route::get('customers/generate-id', [CustomerController::class, 'generateCustomerId'])->middleware('permission:customers.create,customers.view');
 Route::get('customers/template', [CustomerController::class, 'downloadTemplate'])->middleware('permission:customers.import');
 Route::get('customers/export', [CustomerController::class, 'export'])->middleware('permission:customers.export');
@@ -211,7 +212,7 @@ Route::patch('customer-groups/{id}/toggle-status', [CustomerGroupController::cla
 $crudResource('customer-groups', CustomerGroupController::class, 'customer_groups', 'customers.view,customers.create,customers.update,pos.view,sales.create,quotations.create');
 
 // Suppliers & Supplier Categories
-$supplierReadPerms = 'purchases.view,purchases.create,purchases.update,purchase_returns.view,purchase_returns.create,products.create,products.update,report_supplier.view,report_ap_aging.view,reports.view';
+$supplierReadPerms = 'purchases.view,purchases.create,purchases.update,purchase_returns.view,purchase_returns.create,purchase_returns.update,products.create,products.update,report_supplier.view,report_ap_aging.view,reports.view';
 Route::get('suppliers/template', [SupplierController::class, 'downloadTemplate'])->middleware('permission:suppliers.import');
 Route::get('suppliers/export', [SupplierController::class, 'export'])->middleware('permission:suppliers.export');
 Route::post('suppliers/parse-spreadsheet', [SupplierController::class, 'parseSpreadsheet'])->middleware('permission:suppliers.import');
@@ -247,15 +248,16 @@ Route::delete('roles/{id}', [RoleController::class, 'destroy'])->middleware(['pe
 Route::get('reports/profit-loss', [ReportController::class, 'profitLoss'])->middleware('permission:report_profit_loss.view,reports.profit_loss');
 Route::get('reports/commercial-tax', [ReportController::class, 'commercialTaxReport'])->middleware('permission:report_commercial_tax.view,reports.commercial_tax');
 Route::get('reports/dashboard-summary', [ReportController::class, 'dashboardSummary'])->middleware('permission:dashboard.view,reports.view');
-Route::get('reports/stock', [ReportController::class, 'stockReport'])->middleware('permission:report_stock.view,reports.view');
-Route::get('reports/stock/export', [ReportController::class, 'exportStock'])->middleware('permission:report_stock.export,reports.export');
-Route::get('reports/stock/{id}/details', [ReportController::class, 'stockProductDetails'])->middleware('permission:report_stock.view,reports.view');
+Route::get('reports/stock', [ReportController::class, 'stockReport'])->middleware('permission:report_stock.view,report_stock_alert.view,reports.view');
+Route::get('reports/stock/export', [ReportController::class, 'exportStock'])->middleware('permission:report_stock.export,report_stock_alert.export,reports.export');
+Route::get('reports/stock/{id}/details', [ReportController::class, 'stockProductDetails'])->middleware('permission:report_stock.view,report_stock_ledger.view,reports.view');
 Route::get('reports/stock-alert', [ReportController::class, 'stockAlertReport'])->middleware('permission:report_stock_alert.view,reports.view');
 Route::get('reports/sales', [ReportController::class, 'salesReport'])->middleware('permission:report_sales.view,reports.view');
 Route::get('reports/purchases', [ReportController::class, 'purchasesReport'])->middleware('permission:report_purchases.view,reports.view');
 Route::get('reports/sale-returns', [ReportController::class, 'saleReturnsReport'])->middleware('permission:report_sales_return.view,reports.view');
 Route::get('reports/purchase-returns', [ReportController::class, 'purchaseReturnsReport'])->middleware('permission:report_purchase_return.view,reports.view');
 Route::get('reports/top-selling', [ReportController::class, 'topSellingReport'])->middleware('permission:report_top_selling.view,reports.view');
+Route::get('reports/top-selling/export', [ReportController::class, 'exportTopSelling'])->middleware('permission:report_top_selling.export,reports.export');
 Route::get('reports/customers', [ReportController::class, 'customerReport'])->middleware('permission:report_customer.view,reports.view');
 Route::get('reports/customers/{id}/statement', [ReportController::class, 'customerStatement'])->middleware('permission:report_customer.view,reports.view');
 Route::get('reports/suppliers', [ReportController::class, 'supplierReport'])->middleware('permission:report_supplier.view,reports.view');

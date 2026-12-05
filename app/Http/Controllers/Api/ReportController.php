@@ -213,8 +213,194 @@ class ReportController extends Controller
     }
 
     /**
+     * Covering-index-preserving warehouse filter: when a table has already been verified to have
+     * zero NULL warehouse_id rows and $warehouseId resolved cleanly, filtering strictly by $idCol
+     * is mathematically equivalent to applyWarehouseFilter() while keeping covering indexes active
+     * (avoiding OR (warehouse_id IS NULL AND warehouse_name = ?)).
+     */
+    private function applyCoverAwareWarehouseFilter(
+        $query,
+        ?string $warehouse,
+        ?int $warehouseId,
+        bool $hasNoNullWarehouseId,
+        string $nameCol = 'warehouse_name',
+        string $idCol = 'warehouse_id'
+    ): void {
+        if (empty($warehouse) || $warehouse === 'All') {
+            return;
+        }
+        if ($hasNoNullWarehouseId && $warehouseId !== null) {
+            $query->where($idCol, $warehouseId);
+            return;
+        }
+        $this->applyWarehouseFilter($query, $warehouse, $warehouseId, $nameCol, $idCol);
+    }
+
+    /**
+     * Fast indexed check (<1 ms) whether a table contains any legacy rows with NULL warehouse_id.
+     */
+    private function tableHasNullWarehouseId(string $table): bool
+    {
+        return DB::table($table)->whereNull('warehouse_id')->limit(1)->exists();
+    }
+
+    /**
+     * Per-connection cache of verified MySQL/MariaDB secondary index existence.
+     *
+     * @var array<string, bool>
+     */
+    private static array $indexExistsCache = [];
+
+    private function cachedHasTableIndex(string $table, string $indexName): bool
+    {
+        $conn = DB::connection();
+        $driver = $conn->getDriverName();
+        if (!in_array($driver, ['mysql', 'mariadb'], true)) {
+            return false;
+        }
+        $cacheKey = $conn->getName() . '|' . $conn->getDatabaseName() . '|' . $table . '|' . $indexName;
+        if (array_key_exists($cacheKey, self::$indexExistsCache)) {
+            return self::$indexExistsCache[$cacheKey];
+        }
+        try {
+            $safeTable = str_replace('`', '', $table);
+            $rows = $conn->select("SHOW INDEX FROM `{$safeTable}` WHERE Key_name = ?", [$indexName]);
+            return self::$indexExistsCache[$cacheKey] = !empty($rows);
+        } catch (\Throwable $e) {
+            return self::$indexExistsCache[$cacheKey] = false;
+        }
+    }
+
+    /**
+     * Return a table identifier with optional MySQL/MariaDB FORCE INDEX hint when a covering
+     * index exists and the query predicate stays covered by that index.
+     */
+    private function tableWithCoverIndex(string $table, ?string $alias, string $indexName, bool $eligible)
+    {
+        $base = $alias !== null ? "{$table} as {$alias}" : $table;
+        if (!$eligible || !$this->cachedHasTableIndex($table, $indexName)) {
+            return $base;
+        }
+        $safeTable = str_replace('`', '', $table);
+        $safeIdx = str_replace('`', '', $indexName);
+        if ($alias !== null) {
+            $safeAlias = str_replace('`', '', $alias);
+            return DB::raw("`{$safeTable}` as `{$safeAlias}` FORCE INDEX (`{$safeIdx}`)");
+        }
+        return DB::raw("`{$safeTable}` FORCE INDEX (`{$safeIdx}`)");
+    }
+
+    /**
+     * Canonical SQL expression for genuine embedded line-item tax on sale_items.
+     * Distinguishes additive line tax (subtotal = max(0, qty*price - discount) + tax)
+     * from legacy/seeded rows that merely mirror header order-level tax onto ex-tax lines,
+     * preventing double commercial-tax subtraction across Dashboard, P&L, Top Selling & Tax reports.
+     */
+    private function embeddedSaleItemTaxSql(string $siAlias = 'si', string $sAlias = 's'): string
+    {
+        $lineGross = "(COALESCE({$siAlias}.quantity, 0) * COALESCE({$siAlias}.unit_price, 0))";
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE({$siAlias}.discount, 0)) > 0 THEN ({$lineGross} - COALESCE({$siAlias}.discount, 0)) ELSE 0 END)";
+        $isEmbedded = "(({$lineGross} > 0.0001 AND ABS(COALESCE({$siAlias}.subtotal, 0) - ({$lineBase} + COALESCE({$siAlias}.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE({$sAlias}.tax_amount, 0) <= 0.001 AND COALESCE({$siAlias}.subtotal, 0) >= COALESCE({$siAlias}.tax, 0)))";
+        $isMirroredOrderTax = "(COALESCE({$sAlias}.tax_amount, 0) > 0.001 AND ABS(COALESCE({$siAlias}.subtotal, 0) - {$lineGross}) <= 0.02 AND ABS(COALESCE({$siAlias}.tax, 0) - COALESCE({$sAlias}.tax_amount, 0)) <= 0.02 AND COALESCE({$sAlias}.tax_rate, 0) > 0.001 AND ABS(COALESCE({$sAlias}.tax_amount, 0) - ROUND(COALESCE({$sAlias}.subtotal, 0) * (COALESCE({$sAlias}.tax_rate, 0) / 100.0), 2)) <= 0.05)";
+        return "(CASE WHEN COALESCE({$siAlias}.tax, 0) > 0 AND {$isEmbedded} AND NOT {$isMirroredOrderTax} THEN COALESCE({$siAlias}.tax, 0) ELSE 0 END)";
+    }
+
+    /**
+     * Canonical SQL expression for genuine embedded line-item tax on purchase_items.
+     * Distinguishes additive line tax (subtotal = max(0, qty*unit_cost - discount) + tax)
+     * from legacy/seeded rows that merely mirror header order-level tax onto ex-tax lines.
+     */
+    private function embeddedPurchaseItemTaxSql(string $piAlias = 'pi', string $pAlias = 'p'): string
+    {
+        $lineGross = "(COALESCE({$piAlias}.quantity, 0) * COALESCE({$piAlias}.unit_cost, 0))";
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE({$piAlias}.discount, 0)) > 0 THEN ({$lineGross} - COALESCE({$piAlias}.discount, 0)) ELSE 0 END)";
+        $isEmbedded = "(({$lineGross} > 0.0001 AND ABS(COALESCE({$piAlias}.subtotal, 0) - ({$lineBase} + COALESCE({$piAlias}.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE({$pAlias}.tax_amount, 0) <= 0.001 AND COALESCE({$piAlias}.subtotal, 0) >= COALESCE({$piAlias}.tax, 0)))";
+        $isMirroredOrderTax = "(COALESCE({$pAlias}.tax_amount, 0) > 0.001 AND ABS(COALESCE({$piAlias}.subtotal, 0) - {$lineGross}) <= 0.02 AND ABS(COALESCE({$piAlias}.tax, 0) - COALESCE({$pAlias}.tax_amount, 0)) <= 0.02)";
+        return "(CASE WHEN COALESCE({$piAlias}.tax, 0) > 0 AND {$isEmbedded} AND NOT {$isMirroredOrderTax} THEN COALESCE({$piAlias}.tax, 0) ELSE 0 END)";
+    }
+
+    /**
+     * Fast indexed existence check for whether any active sale in scope has genuine embedded line-item tax.
+     * When false, callers skip expensive sale_items leftJoinSub scans entirely.
+     */
+    private function hasAnyEmbeddedSaleItemTax(
+        ?string $fromDate,
+        ?string $toDateEnd,
+        ?string $warehouse,
+        ?int $warehouseId,
+        ?array $allowedOutlets
+    ): bool {
+        $embeddedSql = $this->embeddedSaleItemTaxSql('si', 's');
+        $lineGross = '(COALESCE(si.quantity, 0) * COALESCE(si.unit_price, 0))';
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE(si.discount, 0)) > 0 THEN ({$lineGross} - COALESCE(si.discount, 0)) ELSE 0 END)";
+        $siOnlyCandidateSql = "(({$lineGross} > 0.0001 AND ABS(COALESCE(si.subtotal, 0) - ({$lineBase} + COALESCE(si.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE(si.subtotal, 0) >= COALESCE(si.tax, 0)))";
+
+        $q = DB::table($this->tableWithCoverIndex('sale_items', 'si', 'idx_si_tax_cover', true))
+            ->join('sales as s', 's.id', '=', 'si.sale_id')
+            ->where('si.tax', '>', 0)
+            ->whereRaw($siOnlyCandidateSql)
+            ->whereRaw("{$embeddedSql} > 0");
+        $this->applyActiveDocumentFilter($q, 's.status');
+        $this->applyWarehouseFilter($q, $warehouse, $warehouseId, 's.warehouse_name', 's.warehouse_id');
+        if (!empty($allowedOutlets)) {
+            $q->whereIn('s.warehouse_id', $allowedOutlets);
+        }
+        if (!empty($fromDate)) {
+            $q->where('s.date', '>=', $fromDate);
+        }
+        if (!empty($toDateEnd)) {
+            $q->where('s.date', '<=', $toDateEnd);
+        }
+        return $q->limit(1)->exists();
+    }
+
+    /**
+     * Fast indexed existence check for whether any received/completed recoverable purchase in scope
+     * has genuine embedded line-item tax.
+     */
+    private function hasAnyEmbeddedPurchaseItemTax(
+        ?string $fromDate,
+        ?string $toDateEnd,
+        ?string $warehouse,
+        ?int $warehouseId,
+        ?array $allowedOutlets
+    ): bool {
+        $embeddedSql = $this->embeddedPurchaseItemTaxSql('pi', 'p');
+        $lineGross = '(COALESCE(pi.quantity, 0) * COALESCE(pi.unit_cost, 0))';
+        $lineBase = "(CASE WHEN ({$lineGross} - COALESCE(pi.discount, 0)) > 0 THEN ({$lineGross} - COALESCE(pi.discount, 0)) ELSE 0 END)";
+        $piOnlyCandidateSql = "(({$lineGross} > 0.0001 AND ABS(COALESCE(pi.subtotal, 0) - ({$lineBase} + COALESCE(pi.tax, 0))) <= 0.02) OR ({$lineGross} <= 0.0001 AND COALESCE(pi.subtotal, 0) >= COALESCE(pi.tax, 0)))";
+
+        $q = DB::table($this->tableWithCoverIndex('purchase_items', 'pi', 'idx_pi_tax_cover', true))
+            ->join('purchases as p', 'p.id', '=', 'pi.purchase_id')
+            ->whereIn('p.status', ['Received', 'Completed'])
+            ->where('p.is_tax_recoverable', 1)
+            ->where('pi.tax', '>', 0)
+            ->whereRaw($piOnlyCandidateSql)
+            ->whereRaw("{$embeddedSql} > 0");
+        $this->excludeOpeningStockPurchases($q, 'p.payment_type');
+        $this->applyWarehouseFilter($q, $warehouse, $warehouseId, 'p.warehouse_name', 'p.warehouse_id');
+        if (!empty($allowedOutlets)) {
+            $q->whereIn('p.warehouse_id', $allowedOutlets);
+        }
+        if (!empty($fromDate)) {
+            $q->where('p.date', '>=', $fromDate);
+        }
+        if (!empty($toDateEnd)) {
+            $q->where('p.date', '<=', $toDateEnd);
+        }
+        return $q->limit(1)->exists();
+    }
+
+    /**
      * Compute active Sale Return adjustments (tax-exclusive ex-shipping revenue, total tax incl. line tax,
      * and FIFO / catalog-fallback returned COGS) consistently across P&L, Dashboard, Z-Report & Margins.
+     *
+     * Uses a single-pass covering-index SQL aggregation for returns that have precomputed
+     * `line_tax_total` and positive `return_cost_total`, falling back to PHP JSON + cost-layer
+     * resolution only for legacy/uncosted rows (`line_tax_total IS NULL OR return_cost_total <= 0`).
+     *
+     * Optional `$subWindows` (`['period' => [$s, $e], 'today' => [$ts, $te], ...]`) extracts
+     * additional sub-range totals in the same single scan.
      */
     private function computeSaleReturnAdjustments(
         ?string $startDate,
@@ -223,8 +409,17 @@ class ReportController extends Controller
         ?int $warehouseId,
         ?array $allowedOutlets,
         bool $groupByMonthWarehouse = false,
-        bool $groupByMonthOnly = false
+        bool $groupByMonthOnly = false,
+        array $subWindows = [],
+        array $outletNameById = [],
+        ?bool $precheckedNoNullWh = null
     ): array {
+        $emptyBucket = [
+            'returns_total' => 0.0,
+            'returns_tax' => 0.0,
+            'returns_shipping' => 0.0,
+            'returned_cogs' => 0.0,
+        ];
         $result = [
             'returns_total' => 0.0,
             'returns_tax' => 0.0,
@@ -232,233 +427,409 @@ class ReportController extends Controller
             'returned_cogs' => 0.0,
             'by_month_warehouse' => [],
             'by_month' => [],
+            'windows' => [],
         ];
+        foreach ($subWindows as $wKey => $_bounds) {
+            $result['windows'][$wKey] = $emptyBucket;
+        }
 
         $accounting = $this->accounting();
         $hasSrcl = $accounting->schemaHasTable('sale_return_cost_layers');
         $hasReturnCostCol = $accounting->schemaHasColumn('sale_returns', 'return_cost_total');
+        $hasLineTaxCol = $accounting->schemaHasColumn('sale_returns', 'line_tax_total');
         $endBound = !empty($endDate) ? (strlen(trim($endDate)) === 10 ? trim($endDate) . ' 23:59:59' : trim($endDate)) : null;
         $startBound = !empty($startDate) ? trim($startDate) : null;
 
-        $srQuery = DB::table('sale_returns as sr');
-        if ($hasSrcl) {
-            $srLayerSub = DB::table('sale_return_cost_layers as srcl')
-                ->join('sale_returns as sr_i', 'sr_i.id', '=', 'srcl.sale_return_id')
-                ->select('srcl.sale_return_id', DB::raw('COALESCE(SUM(srcl.total_cost), 0) as layer_cost'))
-                ->groupBy('srcl.sale_return_id');
-            $this->applyWarehouseFilter($srLayerSub, $warehouse, $warehouseId, 'sr_i.warehouse_name', 'sr_i.warehouse_id');
+        $whIdFilterEligible = empty($warehouse) || $warehouse === 'All' || $warehouseId !== null;
+        $hasNoNullSrWh = $whIdFilterEligible
+            && $this->cachedHasTableIndex('sale_returns', 'idx_sr_dash_cover')
+            && ($precheckedNoNullWh !== null ? $precheckedNoNullWh : !$this->tableHasNullWarehouseId('sale_returns'));
+        $useSrWhIdGrouping = $groupByMonthWarehouse
+            && $hasNoNullSrWh
+            && !empty($outletNameById);
+
+        $baseFilter = function ($q) use ($warehouse, $warehouseId, $allowedOutlets, $startBound, $endBound, $hasNoNullSrWh): void {
+            $this->applyActiveDocumentFilter($q, 'sr.status');
+            $this->applyCoverAwareWarehouseFilter($q, $warehouse, $warehouseId, $hasNoNullSrWh, 'sr.warehouse_name', 'sr.warehouse_id');
             if (!empty($allowedOutlets)) {
-                $srLayerSub->whereIn('sr_i.warehouse_id', $allowedOutlets);
+                $q->whereIn('sr.warehouse_id', $allowedOutlets);
             }
             if (!empty($startBound)) {
-                $srLayerSub->where('sr_i.date', '>=', $startBound);
+                $q->where('sr.date', '>=', $startBound);
             }
             if (!empty($endBound)) {
-                $srLayerSub->where('sr_i.date', '<=', $endBound);
+                $q->where('sr.date', '<=', $endBound);
             }
-            $srQuery->leftJoinSub($srLayerSub, 'srcl', 'srcl.sale_return_id', '=', 'sr.id');
+        };
+
+        $needsPhpFallback = true;
+        $isFastSrSql = null;
+
+        // Fast pure-SQL covering-index path when both precomputed columns exist
+        if ($hasLineTaxCol && $hasReturnCostCol) {
+            $isFastSrSql = '(sr.line_tax_total IS NOT NULL AND sr.return_cost_total > 0.00001)';
+            $hdrTaxSql = '(CASE WHEN COALESCE(sr.tax_amount, 0) > 0 THEN sr.tax_amount ELSE 0 END)';
+            $lineTaxSql = '(CASE WHEN COALESCE(sr.line_tax_total, 0) > 0 THEN sr.line_tax_total ELSE 0 END)';
+            $rowTaxSql = "({$hdrTaxSql} + {$lineTaxSql})";
+            $rowShipSql = '(CASE WHEN COALESCE(sr.shipping, 0) > 0 THEN sr.shipping ELSE 0 END)';
+            $rowNetRevSql = "(CASE WHEN (COALESCE(sr.grand_total, 0) - {$rowTaxSql} - {$rowShipSql}) > 0 THEN (COALESCE(sr.grand_total, 0) - {$rowTaxSql} - {$rowShipSql}) ELSE 0 END)";
+            $rowCogsSql = 'COALESCE(sr.return_cost_total, 0)';
+
+            $srCoverEligible = ($useSrWhIdGrouping || !$groupByMonthWarehouse)
+                && (empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $hasNoNullSrWh);
+            $fastQuery = DB::table($this->tableWithCoverIndex('sale_returns', 'sr', 'idx_sr_dash_cover', $srCoverEligible));
+            $baseFilter($fastQuery);
+
+            $isSqlite = DB::connection()->getDriverName() === 'sqlite';
+            $monthExpr = $isSqlite ? "CAST(strftime('%m', sr.date) AS integer)" : 'MONTH(sr.date)';
+
+            $selectParts = [
+                "COALESCE(SUM(CASE WHEN {$isFastSrSql} THEN {$rowNetRevSql} ELSE 0 END), 0) as returns_total",
+                "COALESCE(SUM(CASE WHEN {$isFastSrSql} THEN {$rowTaxSql} ELSE 0 END), 0) as returns_tax",
+                "COALESCE(SUM(CASE WHEN {$isFastSrSql} THEN {$rowShipSql} ELSE 0 END), 0) as returns_shipping",
+                "COALESCE(SUM(CASE WHEN {$isFastSrSql} THEN {$rowCogsSql} ELSE 0 END), 0) as returned_cogs",
+                "COALESCE(SUM(CASE WHEN NOT {$isFastSrSql} THEN 1 ELSE 0 END), 0) as fallback_cnt",
+            ];
+            $selectBindings = [];
+
+            foreach ($subWindows as $wKey => $bounds) {
+                [$wStart, $wEnd] = $bounds;
+                $wAlias = preg_replace('/[^a-zA-Z0-9_]/', '_', (string)$wKey);
+                $cond = "{$isFastSrSql} AND sr.date >= ? AND sr.date <= ?";
+                $selectParts[] = "COALESCE(SUM(CASE WHEN {$cond} THEN {$rowNetRevSql} ELSE 0 END), 0) as w_{$wAlias}_rev";
+                $selectBindings[] = $wStart;
+                $selectBindings[] = $wEnd;
+                $selectParts[] = "COALESCE(SUM(CASE WHEN {$cond} THEN {$rowTaxSql} ELSE 0 END), 0) as w_{$wAlias}_tax";
+                $selectBindings[] = $wStart;
+                $selectBindings[] = $wEnd;
+                $selectParts[] = "COALESCE(SUM(CASE WHEN {$cond} THEN {$rowShipSql} ELSE 0 END), 0) as w_{$wAlias}_ship";
+                $selectBindings[] = $wStart;
+                $selectBindings[] = $wEnd;
+                $selectParts[] = "COALESCE(SUM(CASE WHEN {$cond} THEN {$rowCogsSql} ELSE 0 END), 0) as w_{$wAlias}_cogs";
+                $selectBindings[] = $wStart;
+                $selectBindings[] = $wEnd;
+            }
+
+            if ($groupByMonthWarehouse) {
+                if ($useSrWhIdGrouping) {
+                    array_unshift(
+                        $selectParts,
+                        'SUBSTR(sr.date, 1, 7) as month_period',
+                        'sr.warehouse_id as w_id'
+                    );
+                    $fastQuery->groupBy(DB::raw('SUBSTR(sr.date, 1, 7)'), 'sr.warehouse_id');
+                } else {
+                    array_unshift(
+                        $selectParts,
+                        'SUBSTR(sr.date, 1, 7) as month_period',
+                        'sr.warehouse_name as w_name'
+                    );
+                    $fastQuery->groupBy(DB::raw('SUBSTR(sr.date, 1, 7)'), 'sr.warehouse_name');
+                }
+            } elseif ($groupByMonthOnly) {
+                array_unshift($selectParts, "{$monthExpr} as m_idx");
+                $fastQuery->groupBy(DB::raw($monthExpr));
+            }
+
+            $fastRows = $fastQuery->selectRaw(implode(', ', $selectParts), $selectBindings)->get();
+            $fallbackTotalCount = 0;
+
+            foreach ($fastRows as $fr) {
+                $fRev = (float)($fr->returns_total ?? 0);
+                $fTax = (float)($fr->returns_tax ?? 0);
+                $fShip = (float)($fr->returns_shipping ?? 0);
+                $fCogs = (float)($fr->returned_cogs ?? 0);
+                $fallbackTotalCount += (int)($fr->fallback_cnt ?? 0);
+
+                $result['returns_total'] += $fRev;
+                $result['returns_tax'] += $fTax;
+                $result['returns_shipping'] += $fShip;
+                $result['returned_cogs'] += $fCogs;
+
+                foreach ($subWindows as $wKey => $_bounds) {
+                    $wAlias = preg_replace('/[^a-zA-Z0-9_]/', '_', (string)$wKey);
+                    $result['windows'][$wKey]['returns_total'] += (float)($fr->{"w_{$wAlias}_rev"} ?? 0);
+                    $result['windows'][$wKey]['returns_tax'] += (float)($fr->{"w_{$wAlias}_tax"} ?? 0);
+                    $result['windows'][$wKey]['returns_shipping'] += (float)($fr->{"w_{$wAlias}_ship"} ?? 0);
+                    $result['windows'][$wKey]['returned_cogs'] += (float)($fr->{"w_{$wAlias}_cogs"} ?? 0);
+                }
+
+                if ($groupByMonthWarehouse) {
+                    $mPeriod = (string)($fr->month_period ?? '');
+                    $wName = $useSrWhIdGrouping
+                        ? ((string)($outletNameById[(int)($fr->w_id ?? 0)] ?? 'Main Branch Outlet'))
+                        : (!empty($fr->w_name) ? (string)$fr->w_name : 'Main Branch Outlet');
+                    if ($mPeriod !== '' && ($fRev != 0.0 || $fTax != 0.0 || $fShip != 0.0 || $fCogs != 0.0)) {
+                        $mKey = $mPeriod . '_' . $wName;
+                        if (!isset($result['by_month_warehouse'][$mKey])) {
+                            $result['by_month_warehouse'][$mKey] = [
+                                'month_period' => $mPeriod,
+                                'w_name' => $wName,
+                                'returns_total' => 0.0,
+                                'returns_tax' => 0.0,
+                                'returns_shipping' => 0.0,
+                                'returned_cogs' => 0.0,
+                            ];
+                        }
+                        $result['by_month_warehouse'][$mKey]['returns_total'] += $fRev;
+                        $result['by_month_warehouse'][$mKey]['returns_tax'] += $fTax;
+                        $result['by_month_warehouse'][$mKey]['returns_shipping'] += $fShip;
+                        $result['by_month_warehouse'][$mKey]['returned_cogs'] += $fCogs;
+                    }
+                } elseif ($groupByMonthOnly) {
+                    $mIdx = (int)($fr->m_idx ?? 0);
+                    if ($mIdx >= 1 && $mIdx <= 12) {
+                        if (!isset($result['by_month'][$mIdx])) {
+                            $result['by_month'][$mIdx] = $emptyBucket;
+                        }
+                        $result['by_month'][$mIdx]['returns_total'] += $fRev;
+                        $result['by_month'][$mIdx]['returns_tax'] += $fTax;
+                        $result['by_month'][$mIdx]['returns_shipping'] += $fShip;
+                        $result['by_month'][$mIdx]['returned_cogs'] += $fCogs;
+                    }
+                }
+            }
+
+            $needsPhpFallback = ($fallbackTotalCount > 0);
         }
 
-        $this->applyActiveDocumentFilter($srQuery, 'sr.status');
-        $this->applyWarehouseFilter($srQuery, $warehouse, $warehouseId, 'sr.warehouse_name', 'sr.warehouse_id');
-        if (!empty($allowedOutlets)) {
-            $srQuery->whereIn('sr.warehouse_id', $allowedOutlets);
-        }
-        if (!empty($startBound)) {
-            $srQuery->where('sr.date', '>=', $startBound);
-        }
-        if (!empty($endBound)) {
-            $srQuery->where('sr.date', '<=', $endBound);
-        }
+        if ($needsPhpFallback) {
+            $srQuery = DB::table('sale_returns as sr');
+            $baseFilter($srQuery);
+            if ($isFastSrSql !== null) {
+                $srQuery->whereRaw("NOT {$isFastSrSql}");
+            }
 
-        $selectCols = [
-            'sr.id',
-            'sr.date',
-            'sr.warehouse_name',
-            'sr.grand_total',
-            'sr.tax_amount',
-            'sr.shipping',
-            'sr.items_payload',
-        ];
-        if ($hasReturnCostCol) {
-            $selectCols[] = 'sr.return_cost_total';
-        }
-        if ($hasSrcl) {
-            $selectCols[] = DB::raw('COALESCE(srcl.layer_cost, 0) as layer_cost');
-        }
+            $selectCols = [
+                'sr.id',
+                'sr.date',
+                'sr.warehouse_id',
+                'sr.warehouse_name',
+                'sr.subtotal',
+                'sr.tax_rate',
+                'sr.grand_total',
+                'sr.tax_amount',
+                'sr.shipping',
+                'sr.items_payload',
+            ];
+            if ($hasReturnCostCol) {
+                $selectCols[] = 'sr.return_cost_total';
+            }
 
-        $rows = $srQuery->select($selectCols)->get();
-        if ($rows->isEmpty()) {
-            return $result;
-        }
+            $rows = $srQuery->select($selectCols)->get();
+            if ($rows->isNotEmpty()) {
+                // Fetch sale_return_cost_layers ONLY for fallback rows lacking header return_cost_total
+                $layerCostMap = [];
+                if ($hasSrcl) {
+                    $needLayerIds = [];
+                    foreach ($rows as $row) {
+                        $hdrCost = $hasReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
+                        if ($hdrCost <= 0.00001) {
+                            $needLayerIds[] = (int)$row->id;
+                        }
+                    }
+                    if (!empty($needLayerIds)) {
+                        foreach (array_chunk($needLayerIds, 400) as $idChunk) {
+                            foreach (DB::table('sale_return_cost_layers')
+                                ->whereIn('sale_return_id', $idChunk)
+                                ->select('sale_return_id', DB::raw('COALESCE(SUM(total_cost), 0) as layer_cost'))
+                                ->groupBy('sale_return_id')
+                                ->pluck('layer_cost', 'sale_return_id') as $srId => $lc) {
+                                $layerCostMap[(int)$srId] = (float)$lc;
+                            }
+                        }
+                    }
+                }
 
-        $neededProductIds = [];
-        $neededVariantIds = [];
-        $parsedPayloads = [];
+                $neededProductIds = [];
+                $neededVariantIds = [];
+                $parsedPayloads = [];
 
-        foreach ($rows as $row) {
-            $rowCost = ($hasReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0);
-            $layerCost = ($hasSrcl ? (float)($row->layer_cost ?? 0) : 0.0);
-            $needsCogsFallback = ($rowCost <= 0.00001 && $layerCost <= 0.00001);
-            $rawPayload = (string)($row->items_payload ?? '');
-            $mightHaveLineTax = ($rawPayload !== '' && stripos($rawPayload, '"tax"') !== false);
+                foreach ($rows as $row) {
+                    $rid = (int)$row->id;
+                    $rowCost = $hasReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
+                    $layerCost = $layerCostMap[$rid] ?? 0.0;
+                    $needsCogsFallback = ($rowCost <= 0.00001 && $layerCost <= 0.00001);
+                    $rawPayload = (string)($row->items_payload ?? '');
+                    $mightHaveLineTax = ($rawPayload !== '' && stripos($rawPayload, '"tax"') !== false);
 
-            if (($needsCogsFallback || $mightHaveLineTax) && $rawPayload !== '') {
-                $decoded = json_decode($rawPayload, true);
-                if (is_array($decoded)) {
-                    $parsedPayloads[(int)$row->id] = $decoded;
-                    if ($needsCogsFallback) {
-                        foreach ($decoded as $ri) {
+                    if (($needsCogsFallback || $mightHaveLineTax) && $rawPayload !== '') {
+                        $decoded = json_decode($rawPayload, true);
+                        if (is_array($decoded)) {
+                            $parsedPayloads[$rid] = $decoded;
+                            if ($needsCogsFallback) {
+                                foreach ($decoded as $ri) {
+                                    if (!is_array($ri)) {
+                                        continue;
+                                    }
+                                    $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                                    $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
+                                    if ($pid > 0) {
+                                        $neededProductIds[$pid] = true;
+                                    }
+                                    if ($vid > 0) {
+                                        $neededVariantIds[$vid] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                $productCostMap = [];
+                if (!empty($neededProductIds)) {
+                    foreach (array_chunk(array_keys($neededProductIds), 400) as $chunk) {
+                        foreach (DB::table('products')->whereIn('id', $chunk)->get(['id', 'cost_price', 'purchase_price']) as $p) {
+                            $c = (float)($p->cost_price ?? 0);
+                            $productCostMap[(int)$p->id] = $c > 0 ? $c : (float)($p->purchase_price ?? 0);
+                        }
+                    }
+                }
+
+                $variantCostMap = [];
+                if (!empty($neededVariantIds)) {
+                    foreach (array_chunk(array_keys($neededVariantIds), 400) as $chunk) {
+                        foreach (DB::table('product_variants')->whereIn('id', $chunk)->get(['id', 'cost_price']) as $v) {
+                            $variantCostMap[(int)$v->id] = (float)($v->cost_price ?? 0);
+                        }
+                    }
+                }
+
+                foreach ($rows as $row) {
+                    $rid = (int)$row->id;
+                    $items = $parsedPayloads[$rid] ?? null;
+
+                    $headerTax = max(0.0, (float)($row->tax_amount ?? 0));
+                    $headerSubtotal = (float)($row->subtotal ?? 0);
+                    $headerTaxRate = (float)($row->tax_rate ?? 0);
+                    $lineTax = 0.0;
+                    if (is_array($items)) {
+                        foreach ($items as $ri) {
+                            if (is_array($ri)) {
+                                $lineTax += \App\Models\SaleReturn::extractEmbeddedLineTax($ri, $headerTax, $headerSubtotal, $headerTaxRate);
+                            }
+                        }
+                    }
+
+                    $shipping = max(0.0, (float)($row->shipping ?? 0));
+                    $grandTotal = (float)($row->grand_total ?? 0);
+                    $rowTax = $headerTax + $lineTax;
+                    $rowNetRev = max(0.0, $grandTotal - $rowTax - $shipping);
+
+                    $headerCost = $hasReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
+                    $layerCost = $layerCostMap[$rid] ?? 0.0;
+                    if ($headerCost > 0.00001) {
+                        $rowCogs = $headerCost;
+                    } elseif ($layerCost > 0.00001) {
+                        $rowCogs = $layerCost;
+                    } elseif (is_array($items)) {
+                        $rowCogs = 0.0;
+                        foreach ($items as $ri) {
                             if (!is_array($ri)) {
                                 continue;
                             }
-                            $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
-                            $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
-                            if ($pid > 0) {
-                                $neededProductIds[$pid] = true;
+                            $qty = (float)($ri['quantity'] ?? 0);
+                            $convRate = (float)($ri['conversion_rate'] ?? 1);
+                            if ($convRate <= 0) {
+                                $convRate = 1.0;
                             }
-                            if ($vid > 0) {
-                                $neededVariantIds[$vid] = true;
+                            $baseQty = (float)($ri['base_quantity'] ?? 0);
+                            if ($baseQty <= 0) {
+                                $baseQty = $qty * $convRate;
+                            }
+                            $itemTotalCost = (float)($ri['total_cost'] ?? 0);
+                            $itemBaseUnitCost = (float)($ri['base_unit_cost'] ?? 0);
+                            $itemUnitCost = (float)($ri['unit_cost'] ?? $ri['cost_price'] ?? 0);
+
+                            if ($itemTotalCost > 0) {
+                                $rowCogs += $itemTotalCost;
+                            } elseif ($itemBaseUnitCost > 0) {
+                                $rowCogs += $baseQty * $itemBaseUnitCost;
+                            } elseif ($itemUnitCost > 0) {
+                                $rowCogs += $qty * $itemUnitCost;
+                            } elseif ($baseQty > 0) {
+                                $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
+                                $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                                $unitFallback = ($vid > 0 && ($variantCostMap[$vid] ?? 0) > 0)
+                                    ? $variantCostMap[$vid]
+                                    : ($productCostMap[$pid] ?? 0.0);
+                                if ($unitFallback > 0) {
+                                    $rowCogs += $baseQty * $unitFallback;
+                                }
                             }
                         }
+                    } else {
+                        $rowCogs = 0.0;
                     }
-                }
-            }
-        }
 
-        $productCostMap = [];
-        if (!empty($neededProductIds)) {
-            foreach (array_chunk(array_keys($neededProductIds), 400) as $chunk) {
-                foreach (DB::table('products')->whereIn('id', $chunk)->get(['id', 'cost_price', 'purchase_price']) as $p) {
-                    $c = (float)($p->cost_price ?? 0);
-                    $productCostMap[(int)$p->id] = $c > 0 ? $c : (float)($p->purchase_price ?? 0);
-                }
-            }
-        }
+                    $result['returns_total'] += $rowNetRev;
+                    $result['returns_tax'] += $rowTax;
+                    $result['returns_shipping'] += $shipping;
+                    $result['returned_cogs'] += $rowCogs;
 
-        $variantCostMap = [];
-        if (!empty($neededVariantIds)) {
-            foreach (array_chunk(array_keys($neededVariantIds), 400) as $chunk) {
-                foreach (DB::table('product_variants')->whereIn('id', $chunk)->get(['id', 'cost_price']) as $v) {
-                    $variantCostMap[(int)$v->id] = (float)($v->cost_price ?? 0);
-                }
-            }
-        }
-
-        foreach ($rows as $row) {
-            $rid = (int)$row->id;
-            $items = $parsedPayloads[$rid] ?? null;
-
-            $lineTax = 0.0;
-            if (is_array($items)) {
-                foreach ($items as $ri) {
-                    if (is_array($ri)) {
-                        $lineTax += max(0.0, (float)($ri['tax'] ?? 0));
-                    }
-                }
-            }
-
-            $headerTax = max(0.0, (float)($row->tax_amount ?? 0));
-            $shipping = max(0.0, (float)($row->shipping ?? 0));
-            $grandTotal = (float)($row->grand_total ?? 0);
-            $rowTax = $headerTax + $lineTax;
-            $rowNetRev = max(0.0, $grandTotal - $rowTax - $shipping);
-
-            $headerCost = $hasReturnCostCol ? (float)($row->return_cost_total ?? 0) : 0.0;
-            $layerCost = $hasSrcl ? (float)($row->layer_cost ?? 0) : 0.0;
-            if ($headerCost > 0.00001) {
-                $rowCogs = $headerCost;
-            } elseif ($layerCost > 0.00001) {
-                $rowCogs = $layerCost;
-            } elseif (is_array($items)) {
-                $rowCogs = 0.0;
-                foreach ($items as $ri) {
-                    if (!is_array($ri)) {
-                        continue;
-                    }
-                    $qty = (float)($ri['quantity'] ?? 0);
-                    $convRate = (float)($ri['conversion_rate'] ?? 1);
-                    if ($convRate <= 0) {
-                        $convRate = 1.0;
-                    }
-                    $baseQty = (float)($ri['base_quantity'] ?? 0);
-                    if ($baseQty <= 0) {
-                        $baseQty = $qty * $convRate;
-                    }
-                    $itemTotalCost = (float)($ri['total_cost'] ?? 0);
-                    $itemBaseUnitCost = (float)($ri['base_unit_cost'] ?? 0);
-                    $itemUnitCost = (float)($ri['unit_cost'] ?? $ri['cost_price'] ?? 0);
-
-                    if ($itemTotalCost > 0) {
-                        $rowCogs += $itemTotalCost;
-                    } elseif ($itemBaseUnitCost > 0) {
-                        $rowCogs += $baseQty * $itemBaseUnitCost;
-                    } elseif ($itemUnitCost > 0) {
-                        $rowCogs += $qty * $itemUnitCost;
-                    } elseif ($baseQty > 0) {
-                        $vid = isset($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
-                        $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
-                        $unitFallback = ($vid > 0 && ($variantCostMap[$vid] ?? 0) > 0)
-                            ? $variantCostMap[$vid]
-                            : ($productCostMap[$pid] ?? 0.0);
-                        if ($unitFallback > 0) {
-                            $rowCogs += $baseQty * $unitFallback;
+                    $rowDateStr = (string)($row->date ?? '');
+                    foreach ($subWindows as $wKey => $bounds) {
+                        [$wStart, $wEnd] = $bounds;
+                        if ($rowDateStr >= $wStart && $rowDateStr <= $wEnd) {
+                            $result['windows'][$wKey]['returns_total'] += $rowNetRev;
+                            $result['windows'][$wKey]['returns_tax'] += $rowTax;
+                            $result['windows'][$wKey]['returns_shipping'] += $shipping;
+                            $result['windows'][$wKey]['returned_cogs'] += $rowCogs;
                         }
                     }
-                }
-            } else {
-                $rowCogs = 0.0;
-            }
 
-            $result['returns_total'] += $rowNetRev;
-            $result['returns_tax'] += $rowTax;
-            $result['returns_shipping'] += $shipping;
-            $result['returned_cogs'] += $rowCogs;
-
-            if ($groupByMonthWarehouse) {
-                $mPeriod = substr((string)($row->date ?? ''), 0, 7);
-                $wName = !empty($row->warehouse_name) ? (string)$row->warehouse_name : 'Main Branch Outlet';
-                if ($mPeriod !== '') {
-                    $mKey = $mPeriod . '_' . $wName;
-                    if (!isset($result['by_month_warehouse'][$mKey])) {
-                        $result['by_month_warehouse'][$mKey] = [
-                            'month_period' => $mPeriod,
-                            'w_name' => $wName,
-                            'returns_total' => 0.0,
-                            'returns_tax' => 0.0,
-                            'returns_shipping' => 0.0,
-                            'returned_cogs' => 0.0,
-                        ];
+                    if ($groupByMonthWarehouse) {
+                        $mPeriod = substr($rowDateStr, 0, 7);
+                        $wName = ($useSrWhIdGrouping && isset($row->warehouse_id) && isset($outletNameById[(int)$row->warehouse_id]))
+                            ? (string)$outletNameById[(int)$row->warehouse_id]
+                            : (!empty($row->warehouse_name) ? (string)$row->warehouse_name : 'Main Branch Outlet');
+                        if ($mPeriod !== '') {
+                            $mKey = $mPeriod . '_' . $wName;
+                            if (!isset($result['by_month_warehouse'][$mKey])) {
+                                $result['by_month_warehouse'][$mKey] = [
+                                    'month_period' => $mPeriod,
+                                    'w_name' => $wName,
+                                    'returns_total' => 0.0,
+                                    'returns_tax' => 0.0,
+                                    'returns_shipping' => 0.0,
+                                    'returned_cogs' => 0.0,
+                                ];
+                            }
+                            $result['by_month_warehouse'][$mKey]['returns_total'] += $rowNetRev;
+                            $result['by_month_warehouse'][$mKey]['returns_tax'] += $rowTax;
+                            $result['by_month_warehouse'][$mKey]['returns_shipping'] += $shipping;
+                            $result['by_month_warehouse'][$mKey]['returned_cogs'] += $rowCogs;
+                        }
                     }
-                    $result['by_month_warehouse'][$mKey]['returns_total'] += $rowNetRev;
-                    $result['by_month_warehouse'][$mKey]['returns_tax'] += $rowTax;
-                    $result['by_month_warehouse'][$mKey]['returns_shipping'] += $shipping;
-                    $result['by_month_warehouse'][$mKey]['returned_cogs'] += $rowCogs;
-                }
-            }
 
-            if ($groupByMonthOnly) {
-                $mIdx = (int)substr((string)($row->date ?? ''), 5, 2);
-                if ($mIdx >= 1 && $mIdx <= 12) {
-                    if (!isset($result['by_month'][$mIdx])) {
-                        $result['by_month'][$mIdx] = [
-                            'returns_total' => 0.0,
-                            'returns_tax' => 0.0,
-                            'returns_shipping' => 0.0,
-                            'returned_cogs' => 0.0,
-                        ];
+                    if ($groupByMonthOnly) {
+                        $mIdx = (int)substr($rowDateStr, 5, 2);
+                        if ($mIdx >= 1 && $mIdx <= 12) {
+                            if (!isset($result['by_month'][$mIdx])) {
+                                $result['by_month'][$mIdx] = $emptyBucket;
+                            }
+                            $result['by_month'][$mIdx]['returns_total'] += $rowNetRev;
+                            $result['by_month'][$mIdx]['returns_tax'] += $rowTax;
+                            $result['by_month'][$mIdx]['returns_shipping'] += $shipping;
+                            $result['by_month'][$mIdx]['returned_cogs'] += $rowCogs;
+                        }
                     }
-                    $result['by_month'][$mIdx]['returns_total'] += $rowNetRev;
-                    $result['by_month'][$mIdx]['returns_tax'] += $rowTax;
-                    $result['by_month'][$mIdx]['returns_shipping'] += $shipping;
-                    $result['by_month'][$mIdx]['returned_cogs'] += $rowCogs;
                 }
             }
         }
 
         $result['returns_total'] = round($result['returns_total'], 2);
         $result['returns_tax'] = round($result['returns_tax'], 2);
+        $result['returns_shipping'] = round($result['returns_shipping'], 2);
         $result['returned_cogs'] = round($result['returned_cogs'], 2);
+        foreach ($result['windows'] as $wKey => $wVals) {
+            $result['windows'][$wKey] = [
+                'returns_total' => round($wVals['returns_total'], 2),
+                'returns_tax' => round($wVals['returns_tax'], 2),
+                'returns_shipping' => round($wVals['returns_shipping'], 2),
+                'returned_cogs' => round($wVals['returned_cogs'], 2),
+            ];
+        }
 
         return $result;
     }
@@ -476,9 +847,59 @@ class ReportController extends Controller
         bool $groupByMonthWarehouse = false,
         bool $groupByMonthOnly = false
     ): array {
-        $cogsFallbackExpr = 'COALESCE(SUM(COALESCE(NULLIF(sale_items.total_cogs, 0), COALESCE(NULLIF(sale_items.base_quantity, 0), COALESCE(sale_items.quantity, 1) * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1)) * COALESCE(NULLIF(sale_items.base_unit_cost, 0), NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0))), 0)';
         $endBound = !empty($endDate) ? (strlen(trim($endDate)) === 10 ? trim($endDate) . ' 23:59:59' : trim($endDate)) : null;
         $startBound = !empty($startDate) ? trim($startDate) : null;
+
+        // Fast indexed early-exit (<1ms): if neither sales nor sale_items in scope have missing/zero COGS,
+        // the fallback query is mathematically guaranteed to match zero rows.
+        $chkSales = DB::table('sales')
+            ->where(function ($q) {
+                $q->whereNull('sales.total_cogs')->orWhere('sales.total_cogs', '<=', 0);
+            });
+        $this->applyActiveDocumentFilter($chkSales, 'sales.status');
+        $this->applyWarehouseFilter($chkSales, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
+        if (!empty($allowedOutlets)) {
+            $chkSales->whereIn('sales.warehouse_id', $allowedOutlets);
+        }
+        if (!empty($startBound)) {
+            $chkSales->where('sales.date', '>=', $startBound);
+        }
+        if (!empty($endBound)) {
+            $chkSales->where('sales.date', '<=', $endBound);
+        }
+
+        $hasUncosted = $chkSales->limit(1)->exists();
+        if (!$hasUncosted) {
+            $chkItems = DB::table('sale_items')
+                ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
+                ->where(function ($q) {
+                    $q->whereNull('sale_items.total_cogs')->orWhere('sale_items.total_cogs', '<=', 0);
+                });
+            $this->applyActiveDocumentFilter($chkItems, 'sales.status');
+            $this->applyWarehouseFilter($chkItems, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
+            if (!empty($allowedOutlets)) {
+                $chkItems->whereIn('sales.warehouse_id', $allowedOutlets);
+            }
+            if (!empty($startBound)) {
+                $chkItems->where('sales.date', '>=', $startBound);
+            }
+            if (!empty($endBound)) {
+                $chkItems->where('sales.date', '<=', $endBound);
+            }
+            $hasUncosted = $chkItems->limit(1)->exists();
+        }
+
+        if (!$hasUncosted) {
+            if ($groupByMonthWarehouse) {
+                return ['total' => 0.0, 'by_month_warehouse' => []];
+            }
+            if ($groupByMonthOnly) {
+                return ['total' => 0.0, 'by_month' => []];
+            }
+            return ['total' => 0.0];
+        }
+
+        $cogsFallbackExpr = 'COALESCE(SUM(COALESCE(NULLIF(sale_items.total_cogs, 0), COALESCE(NULLIF(sale_items.base_quantity, 0), COALESCE(sale_items.quantity, 1) * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1)) * COALESCE(NULLIF(sale_items.base_unit_cost, 0), NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0))), 0)';
 
         $q = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
@@ -554,20 +975,48 @@ class ReportController extends Controller
 
     /**
      * IAS 1.32 Per-Customer Net AR calculation: never nets Customer A's open return credit
-     * against Customer B's open receivable balance.
+     * against Customer B's open receivable balance. Normalizes Walk-in NULL customer_id rows
+     * to the canonical Walk-in customer ID (matching arAgingReport to 0.00 Ks).
      */
     private function computePerCustomerNetAr(?string $warehouse, ?int $warehouseId, ?array $allowedOutlets): array
     {
+        $walkInCustId = DB::table('customers')
+            ->where(function ($q) {
+                $q->whereRaw('LOWER(name) LIKE ?', ['%walk-in%'])
+                  ->orWhereRaw('LOWER(name) LIKE ?', ['%walkin%'])
+                  ->orWhere('customer_id', 'CUST-001');
+            })
+            ->orderBy('id')
+            ->value('id');
+
+        $resolveKey = static function ($rawCid, ?string $rawName) use ($walkInCustId): string {
+            $cId = (int)($rawCid ?: 0);
+            if ($cId > 0) {
+                return (string)$cId;
+            }
+            $cName = trim((string)($rawName ?? '')) ?: 'Walk-in Customer';
+            if ($walkInCustId && (stripos($cName, 'walk-in') !== false || stripos($cName, 'walkin') !== false)) {
+                return (string)((int)$walkInCustId);
+            }
+            return 'name_' . strtolower($cName);
+        };
+
         $salesQ = DB::table('sales');
         $this->applyActiveDocumentFilter($salesQ, 'status');
         $this->applyWarehouseFilter($salesQ, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
         if (!empty($allowedOutlets)) {
             $salesQ->whereIn('warehouse_id', $allowedOutlets);
         }
-        $grossByCust = $salesQ->where('due_amount', '>', 0)
-            ->selectRaw('COALESCE(customer_id, 0) as cid, COALESCE(SUM(due_amount), 0) as due_sum')
-            ->groupBy(DB::raw('COALESCE(customer_id, 0)'))
-            ->pluck('due_sum', 'cid');
+        $grossRows = $salesQ->where('due_amount', '>', 0)
+            ->selectRaw('customer_id as cid, customer_name as cname, COALESCE(SUM(due_amount), 0) as due_sum')
+            ->groupBy('customer_id', 'customer_name')
+            ->get();
+
+        $grossByCust = [];
+        foreach ($grossRows as $gr) {
+            $key = $resolveKey($gr->cid, $gr->cname);
+            $grossByCust[$key] = ($grossByCust[$key] ?? 0.0) + (float)($gr->due_sum ?? 0.0);
+        }
 
         $srQ = DB::table('sale_returns');
         $this->applyActiveDocumentFilter($srQ, 'status');
@@ -575,16 +1024,22 @@ class ReportController extends Controller
         if (!empty($allowedOutlets)) {
             $srQ->whereIn('warehouse_id', $allowedOutlets);
         }
-        $creditByCust = $srQ->where('due_amount', '>', 0)
-            ->selectRaw('COALESCE(customer_id, 0) as cid, COALESCE(SUM(due_amount), 0) as credit_sum')
-            ->groupBy(DB::raw('COALESCE(customer_id, 0)'))
-            ->pluck('credit_sum', 'cid');
+        $creditRows = $srQ->where('due_amount', '>', 0)
+            ->selectRaw('customer_id as cid, customer_name as cname, COALESCE(SUM(due_amount), 0) as credit_sum')
+            ->groupBy('customer_id', 'customer_name')
+            ->get();
 
-        $allCids = array_unique(array_merge($grossByCust->keys()->all(), $creditByCust->keys()->all()));
+        $creditByCust = [];
+        foreach ($creditRows as $cr) {
+            $key = $resolveKey($cr->cid, $cr->cname);
+            $creditByCust[$key] = ($creditByCust[$key] ?? 0.0) + (float)($cr->credit_sum ?? 0.0);
+        }
+
+        $allKeys = array_unique(array_merge(array_keys($grossByCust), array_keys($creditByCust)));
         $totalNetAr = 0.0;
         $totalCreditBalance = 0.0;
-        foreach ($allCids as $cid) {
-            $net = round((float)($grossByCust[$cid] ?? 0.0) - (float)($creditByCust[$cid] ?? 0.0), 2);
+        foreach ($allKeys as $key) {
+            $net = round((float)($grossByCust[$key] ?? 0.0) - (float)($creditByCust[$key] ?? 0.0), 2);
             if ($net > 0) {
                 $totalNetAr += $net;
             } elseif ($net < 0) {
@@ -1093,8 +1548,8 @@ class ReportController extends Controller
         return $includePostWindow ? ['period' => $period, 'post' => $post] : $period;
     }
     /**
-     * Ultra-fast High-Performance Executive Dashboard Analytics Pipeline
-     * Single-pass SQL aggregation & sub-5ms caching execution
+     * High-Performance Executive Dashboard Analytics Pipeline
+     * Single-pass live SQL aggregation with covering indexes (zero-cache real-time ledger)
      */
     public function dashboardSummary(Request $request)
     {
@@ -1103,9 +1558,14 @@ class ReportController extends Controller
         $forceRefresh = $request->boolean('force_refresh') || $request->query('force_refresh') === 'true' || $request->query('force_refresh') === '1';
         $compact = $request->boolean('compact') || $request->query('compact') === 'true' || $request->query('compact') === '1';
 
-        $dateFilter = strtolower(trim((string)$request->query('date_filter', 'this_month')));
+        $rawDateFilter = $request->query('date_filter');
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
+        if ($rawDateFilter === null || trim((string)$rawDateFilter) === '') {
+            $dateFilter = (!empty($startDate) || !empty($endDate)) ? 'custom' : 'this_month';
+        } else {
+            $dateFilter = strtolower(trim((string)$rawDateFilter));
+        }
 
         // Resolve standard presets if start_date/end_date not provided explicitly
         switch ($dateFilter) {
@@ -1184,10 +1644,74 @@ class ReportController extends Controller
         };
 
         // Always query live DB (invalidateDashboardCache is a no-op in zero-cache mode)
-        $useShortCache = false;
-        $scopeCacheKey = md5($warehouse . '|' . ($allowedOutlets === null ? 'all' : implode(',', $allowedOutlets)) . '|' . ($canViewCost ? '1' : '0'));
+        $yearStart = "{$year}-01-01";
+        $yearEnd = "{$year}-12-31 23:59:59";
+        $periodEndBound = !empty($endDate) ? ($endDate . ' 23:59:59') : null;
+        $periodInsideYear = !empty($startDate) && !empty($periodEndBound)
+            && $startDate >= $yearStart && $periodEndBound <= $yearEnd;
+        $pulseStart = min($yesterdayStart, $todayStart);
+        $pulseInsideYear = ($pulseStart >= $yearStart && $todayEnd <= $yearEnd);
 
-        // 1. Base query scopes
+        // Compute widest bounding range for one-shot embedded line-tax detection
+        if ($startDate === null || $periodEndBound === null) {
+            $wideStart = null;
+            $wideEnd = null;
+        } elseif ($periodInsideYear && $pulseInsideYear) {
+            $wideStart = $yearStart;
+            $wideEnd = $yearEnd;
+        } else {
+            $wideStart = min($yearStart, $startDate, $pulseStart);
+            $wideEnd = max($yearEnd, $periodEndBound, $todayEnd);
+        }
+
+        $isSqlite = DB::connection()->getDriverName() === 'sqlite';
+        $monthExprSales = $isSqlite ? "CAST(strftime('%m', sales.date) AS integer)" : 'MONTH(sales.date)';
+        $monthExprPurch = $isSqlite ? "CAST(strftime('%m', purchases.date) AS integer)" : 'MONTH(purchases.date)';
+        $monthExprGeneric = $isSqlite ? "CAST(strftime('%m', date) AS integer)" : 'MONTH(date)';
+        $monthExprAdj = $isSqlite ? "CAST(strftime('%m', stock_adjustments.date) AS integer)" : 'MONTH(stock_adjustments.date)';
+
+        // 1. Base query scopes (single-roundtrip NULL warehouse_id & return-items sync probe keeps covering indexes active for branch-name filters)
+        $purchaseAccounting = $this->accounting();
+        $whIdFilterEligible = empty($warehouse) || $warehouse === 'All' || $warehouseId !== null;
+        $hasReturnItemsTable = $purchaseAccounting->schemaHasTable('sale_return_items')
+            && $purchaseAccounting->schemaHasColumn('sale_returns', 'has_return_items');
+
+        $nullFlags = null;
+        if ($whIdFilterEligible) {
+            $unsyncedSelect = $hasReturnItemsTable
+                ? ', EXISTS(SELECT 1 FROM sale_returns WHERE has_return_items = 0 LIMIT 1) as sr_unsynced_items'
+                : ', 1 as sr_unsynced_items';
+            $nullFlags = DB::selectOne("
+                SELECT
+                    EXISTS(SELECT 1 FROM sales WHERE warehouse_id IS NULL LIMIT 1) as sales_null_wh,
+                    EXISTS(SELECT 1 FROM sale_returns WHERE warehouse_id IS NULL LIMIT 1) as sr_null_wh,
+                    EXISTS(SELECT 1 FROM purchases WHERE warehouse_id IS NULL LIMIT 1) as pur_null_wh,
+                    EXISTS(SELECT 1 FROM purchase_returns WHERE warehouse_id IS NULL LIMIT 1) as pr_null_wh,
+                    EXISTS(SELECT 1 FROM stock_adjustments WHERE warehouse_id IS NULL LIMIT 1) as sa_null_wh,
+                    EXISTS(SELECT 1 FROM expenses WHERE warehouse_id IS NULL LIMIT 1) as exp_null_wh
+                    {$unsyncedSelect}
+            ");
+        }
+
+        $salesNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->sales_null_wh ?? true);
+        $srNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->sr_null_wh ?? true);
+        $purNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->pur_null_wh ?? true);
+        $prNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->pr_null_wh ?? true);
+        $saNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->sa_null_wh ?? true);
+        $expNoNullWh = $whIdFilterEligible && $nullFlags !== null && !(bool)($nullFlags->exp_null_wh ?? true);
+        $srHasUnsyncedItems = $hasReturnItemsTable
+            ? ($nullFlags !== null
+                ? (bool)($nullFlags->sr_unsynced_items ?? true)
+                : DB::table('sale_returns')->where('has_return_items', 0)->limit(1)->exists())
+            : true;
+
+        $salesCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $salesNoNullWh;
+        $srCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $srNoNullWh;
+        $purCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $purNoNullWh;
+        $prCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $prNoNullWh;
+        $saCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $saNoNullWh;
+        $expCoverEligible = empty($warehouse) || $warehouse === 'All' || is_numeric($warehouse) || $expNoNullWh;
+
         $salesBaseQuery = DB::table('sales');
         $this->applyActiveDocumentFilter($salesBaseQuery, 'sales.status');
         $purchBaseQuery = DB::table('purchases')->whereIn('purchases.status', ['Received', 'Completed']);
@@ -1195,20 +1719,24 @@ class ReportController extends Controller
         $expBaseQuery = DB::table('expenses');
         $this->applyActiveExpenseFilter($expBaseQuery, 'payment_status', 'status');
 
-        $this->applyWarehouseFilter($salesBaseQuery, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
-        $this->applyWarehouseFilter($purchBaseQuery, $warehouse, $warehouseId, 'purchases.warehouse_name', 'purchases.warehouse_id');
-        $this->applyWarehouseFilter($expBaseQuery, $warehouse, $warehouseId, 'expenses.warehouse_name', 'expenses.warehouse_id');
+        $this->applyCoverAwareWarehouseFilter($salesBaseQuery, $warehouse, $warehouseId, $salesNoNullWh, 'sales.warehouse_name', 'sales.warehouse_id');
+        $this->applyCoverAwareWarehouseFilter($purchBaseQuery, $warehouse, $warehouseId, $purNoNullWh, 'purchases.warehouse_name', 'purchases.warehouse_id');
+        $this->applyCoverAwareWarehouseFilter($expBaseQuery, $warehouse, $warehouseId, $expNoNullWh, 'expenses.warehouse_name', 'expenses.warehouse_id');
         if (!empty($allowedOutlets)) {
             $salesBaseQuery->whereIn('sales.warehouse_id', $allowedOutlets);
             $purchBaseQuery->whereIn('purchases.warehouse_id', $allowedOutlets);
             $expBaseQuery->whereIn('expenses.warehouse_id', $allowedOutlets);
         }
 
-        // Helper for scoped sale_items tax subquery (strictly matches ReportController::profitLoss IFRS/GAAP revenue)
-        $buildSiTaxSub = function (?string $fromDate, ?string $toDateEnd) use ($warehouse, $warehouseId, $allowedOutlets) {
+        // One-shot embedded line-tax checks: skip sale_items/purchase_items tax joins when zero genuine embedded line tax exists
+        $hasEmbeddedSaleLineTax = $this->hasAnyEmbeddedSaleItemTax($wideStart, $wideEnd, $warehouse, $warehouseId, $allowedOutlets);
+        $embeddedSaleTaxExpr = $this->embeddedSaleItemTaxSql('si', 's');
+
+        $buildSiTaxSub = function (?string $fromDate, ?string $toDateEnd) use ($warehouse, $warehouseId, $allowedOutlets, $embeddedSaleTaxExpr) {
             $q = DB::table('sale_items as si')
                 ->join('sales as s', 's.id', '=', 'si.sale_id')
-                ->where('si.tax', '>', 0);
+                ->where('si.tax', '>', 0)
+                ->whereRaw("{$embeddedSaleTaxExpr} > 0");
             $this->applyWarehouseFilter($q, $warehouse, $warehouseId, 's.warehouse_name', 's.warehouse_id');
             if (!empty($allowedOutlets)) {
                 $q->whereIn('s.warehouse_id', $allowedOutlets);
@@ -1216,58 +1744,180 @@ class ReportController extends Controller
             if (!empty($fromDate) && !empty($toDateEnd)) {
                 $q->where('s.date', '>=', $fromDate)->where('s.date', '<=', $toDateEnd);
             }
-            return $q->select('si.sale_id', DB::raw('COALESCE(SUM(si.tax), 0) as item_tax_sum'))
+            return $q->select('si.sale_id', DB::raw("COALESCE(SUM({$embeddedSaleTaxExpr}), 0) as item_tax_sum"))
                 ->groupBy('si.sale_id');
         };
 
-        $plSalesTaxSql = 'COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0) + COALESCE(sales.shipping, 0)';
-        $plNetSaleSql = "CASE WHEN (sales.grand_total - ({$plSalesTaxSql})) < 0 THEN 0 ELSE (sales.grand_total - ({$plSalesTaxSql})) END";
-        $srNetRevSql = 'CASE WHEN (sr.grand_total - COALESCE(sr.tax_amount, 0) - COALESCE(sr.shipping, 0)) < 0 THEN 0 ELSE (sr.grand_total - COALESCE(sr.tax_amount, 0) - COALESCE(sr.shipping, 0)) END';
-        $cogsFallbackExpr = 'COALESCE(SUM(COALESCE(NULLIF(sale_items.total_cogs, 0), COALESCE(NULLIF(sale_items.base_quantity, 0), COALESCE(sale_items.quantity, 1) * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1)) * COALESCE(NULLIF(sale_items.base_unit_cost, 0), NULLIF(product_variants.cost_price, 0), NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0))), 0)';
+        $salesTaxOnlySql = $hasEmbeddedSaleLineTax
+            ? '(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0))'
+            : 'COALESCE(sales.tax_amount, 0)';
+        $plSalesTaxSql = $hasEmbeddedSaleLineTax
+            ? '(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0) + COALESCE(sales.shipping, 0))'
+            : '(COALESCE(sales.tax_amount, 0) + COALESCE(sales.shipping, 0))';
+        $plNetSaleSql = "CASE WHEN (sales.grand_total - {$plSalesTaxSql}) < 0 THEN 0 ELSE (sales.grand_total - {$plSalesTaxSql}) END";
 
-        // 2. Single-Pass Consolidated Period Sales Aggregation (Tax-Exclusive & Ex-Shipping matching P&L)
-        $periodSiTaxSub = $buildSiTaxSub($startDate, !empty($endDate) ? $endDate . ' 23:59:59' : null);
-        $periodSalesQuery = (clone $salesBaseQuery)
-            ->leftJoinSub($periodSiTaxSub, 'sit', 'sit.sale_id', '=', 'sales.id');
-        $applyDateScope($periodSalesQuery, 'sales.date');
-        $periodSalesAgg = $periodSalesQuery->selectRaw("
-            COALESCE(SUM({$plNetSaleSql}), 0) as total_sales,
-            COALESCE(SUM(sales.grand_total), 0) as gross_invoiced_sales,
-            COALESCE(SUM(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0)), 0) as tax_collected,
-            COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as sales_shipping,
-            COALESCE(SUM(sales.paid_amount), 0) as paid_amount,
-            COALESCE(SUM(sales.due_amount), 0) as due_amount,
-            COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs,
-            COALESCE(SUM(CASE WHEN sales.total_cogs IS NULL OR sales.total_cogs <= 0 THEN 1 ELSE 0 END), 0) as missing_cogs_count,
-            COUNT(sales.id) as orders_count
-        ")->first();
+        $monthlySales = array_fill(0, 12, 0.0);
+        $monthlyShipping = array_fill(0, 12, 0.0);
+        $monthlyPurchases = array_fill(0, 12, 0.0);
+        $monthlyExpenses = array_fill(0, 12, 0.0);
+        $monthlyProfit = array_fill(0, 12, 0.0);
+        $monthlyCogs = array_fill(0, 12, 0.0);
+        $monthlyPrVariance = array_fill(0, 12, 0.0);
+        $monthlyAdjNet = array_fill(0, 12, 0.0);
 
-        $totalSales = round((float)($periodSalesAgg->total_sales ?? 0), 2);
-        $grossInvoicedSales = round((float)($periodSalesAgg->gross_invoiced_sales ?? 0), 2);
-        $taxCollected = round((float)($periodSalesAgg->tax_collected ?? 0), 2);
-        $periodSalesShipping = round((float)($periodSalesAgg->sales_shipping ?? 0), 2);
-        $periodPaid = round((float)($periodSalesAgg->paid_amount ?? 0), 2);
-        $periodDue = round((float)($periodSalesAgg->due_amount ?? 0), 2);
-        $ordersCount = (int)($periodSalesAgg->orders_count ?? 0);
-        $totalCogs = (float)($periodSalesAgg->total_cogs ?? 0);
-        $missingPeriodCogsCount = (int)($periodSalesAgg->missing_cogs_count ?? 0);
+        // 2. Single-Pass Sales Aggregation (Year Monthly + Period + Today/Yesterday when inside Year)
+        $yearSalesQ = (clone $salesBaseQuery)
+            ->where('sales.date', '>=', $yearStart)
+            ->where('sales.date', '<=', $yearEnd);
+        if (!$hasEmbeddedSaleLineTax && $salesCoverEligible && $this->cachedHasTableIndex('sales', 'idx_sales_dash_cover')) {
+            $yearSalesQ->from(DB::raw('`sales` FORCE INDEX (`idx_sales_dash_cover`)'));
+        }
+        if ($hasEmbeddedSaleLineTax) {
+            $yearSalesQ->leftJoinSub($buildSiTaxSub($yearStart, $yearEnd), 'sit', 'sit.sale_id', '=', 'sales.id');
+        }
 
-        // Real-time Pulse Metrics (Today vs Yesterday, Tax-Exclusive & Ex-Shipping matching P&L)
-        $pulseStart = min($yesterdayStart, $todayStart);
-        $pulseSiTaxSub = $buildSiTaxSub($pulseStart, $todayEnd);
-        $pulseSalesAgg = (clone $salesBaseQuery)
-            ->leftJoinSub($pulseSiTaxSub, 'sit', 'sit.sale_id', '=', 'sales.id')
-            ->where('sales.date', '>=', $pulseStart)
-            ->where('sales.date', '<=', $todayEnd)
-            ->selectRaw("
+        $salesSelectParts = [
+            "{$monthExprSales} as m",
+            "COALESCE(SUM({$plNetSaleSql}), 0) as m_sales",
+            "COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as m_shipping",
+            "COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as m_cogs",
+        ];
+        $salesSelectBindings = [];
+
+        if ($periodInsideYear) {
+            $pCond = 'sales.date >= ? AND sales.date <= ?';
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN {$plNetSaleSql} ELSE 0 END), 0) as p_sales";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN sales.grand_total ELSE 0 END), 0) as p_gross_invoiced";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN {$salesTaxOnlySql} ELSE 0 END), 0) as p_tax_collected";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN COALESCE(sales.shipping, 0) ELSE 0 END), 0) as p_shipping";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN sales.paid_amount ELSE 0 END), 0) as p_paid";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN sales.due_amount ELSE 0 END), 0) as p_due";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as p_cogs";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN 1 ELSE 0 END), 0) as p_orders_count";
+            $salesSelectBindings[] = $startDate;
+            $salesSelectBindings[] = $periodEndBound;
+        }
+
+        if ($pulseInsideYear) {
+            $tCond = 'sales.date >= ? AND sales.date <= ?';
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN {$plNetSaleSql} ELSE 0 END), 0) as t_sales";
+            $salesSelectBindings[] = $todayStart;
+            $salesSelectBindings[] = $todayEnd;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN 1 ELSE 0 END), 0) as t_orders_count";
+            $salesSelectBindings[] = $todayStart;
+            $salesSelectBindings[] = $todayEnd;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN COALESCE(sales.shipping, 0) ELSE 0 END), 0) as t_shipping";
+            $salesSelectBindings[] = $todayStart;
+            $salesSelectBindings[] = $todayEnd;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} AND sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as t_cogs";
+            $salesSelectBindings[] = $todayStart;
+            $salesSelectBindings[] = $todayEnd;
+            $salesSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN {$plNetSaleSql} ELSE 0 END), 0) as y_sales";
+            $salesSelectBindings[] = $yesterdayStart;
+            $salesSelectBindings[] = $yesterdayEnd;
+        }
+
+        $salesYearRows = $yearSalesQ
+            ->selectRaw(implode(', ', $salesSelectParts), $salesSelectBindings)
+            ->groupBy(DB::raw($monthExprSales))
+            ->get();
+
+        $totalSales = 0.0;
+        $grossInvoicedSales = 0.0;
+        $taxCollected = 0.0;
+        $periodSalesShipping = 0.0;
+        $periodPaid = 0.0;
+        $periodDue = 0.0;
+        $ordersCount = 0;
+        $totalCogs = 0.0;
+
+        $todayGrossSales = 0.0;
+        $todaySalesCount = 0;
+        $todaySalesShipping = 0.0;
+        $todayCogs = 0.0;
+        $yesterdaySales = 0.0;
+
+        foreach ($salesYearRows as $row) {
+            $mIdx = (int)$row->m;
+            if ($mIdx >= 1 && $mIdx <= 12) {
+                $monthlySales[$mIdx - 1] = round((float)$row->m_sales, 2);
+                $monthlyShipping[$mIdx - 1] = round((float)($row->m_shipping ?? 0), 2);
+                $monthlyCogs[$mIdx - 1] = round((float)($row->m_cogs ?? 0), 2);
+            }
+            if ($periodInsideYear) {
+                $totalSales += (float)($row->p_sales ?? 0);
+                $grossInvoicedSales += (float)($row->p_gross_invoiced ?? 0);
+                $taxCollected += (float)($row->p_tax_collected ?? 0);
+                $periodSalesShipping += (float)($row->p_shipping ?? 0);
+                $periodPaid += (float)($row->p_paid ?? 0);
+                $periodDue += (float)($row->p_due ?? 0);
+                $totalCogs += (float)($row->p_cogs ?? 0);
+                $ordersCount += (int)($row->p_orders_count ?? 0);
+            }
+            if ($pulseInsideYear) {
+                $todayGrossSales += (float)($row->t_sales ?? 0);
+                $todaySalesCount += (int)($row->t_orders_count ?? 0);
+                $todaySalesShipping += (float)($row->t_shipping ?? 0);
+                $todayCogs += (float)($row->t_cogs ?? 0);
+                $yesterdaySales += (float)($row->y_sales ?? 0);
+            }
+        }
+
+        if (!$periodInsideYear) {
+            $periodSalesQuery = (clone $salesBaseQuery);
+            if ($hasEmbeddedSaleLineTax) {
+                $periodSalesQuery->leftJoinSub($buildSiTaxSub($startDate, $periodEndBound), 'sit', 'sit.sale_id', '=', 'sales.id');
+            }
+            $applyDateScope($periodSalesQuery, 'sales.date');
+            $periodSalesAgg = $periodSalesQuery->selectRaw("
+                COALESCE(SUM({$plNetSaleSql}), 0) as total_sales,
+                COALESCE(SUM(sales.grand_total), 0) as gross_invoiced_sales,
+                COALESCE(SUM({$salesTaxOnlySql}), 0) as tax_collected,
+                COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as sales_shipping,
+                COALESCE(SUM(sales.paid_amount), 0) as paid_amount,
+                COALESCE(SUM(sales.due_amount), 0) as due_amount,
+                COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs,
+                COUNT(sales.id) as orders_count
+            ")->first();
+
+            $totalSales = (float)($periodSalesAgg->total_sales ?? 0);
+            $grossInvoicedSales = (float)($periodSalesAgg->gross_invoiced_sales ?? 0);
+            $taxCollected = (float)($periodSalesAgg->tax_collected ?? 0);
+            $periodSalesShipping = (float)($periodSalesAgg->sales_shipping ?? 0);
+            $periodPaid = (float)($periodSalesAgg->paid_amount ?? 0);
+            $periodDue = (float)($periodSalesAgg->due_amount ?? 0);
+            $ordersCount = (int)($periodSalesAgg->orders_count ?? 0);
+            $totalCogs = (float)($periodSalesAgg->total_cogs ?? 0);
+        }
+
+        if (!$pulseInsideYear) {
+            $pulseSalesQ = (clone $salesBaseQuery)
+                ->where('sales.date', '>=', $pulseStart)
+                ->where('sales.date', '<=', $todayEnd);
+            if ($hasEmbeddedSaleLineTax) {
+                $pulseSalesQ->leftJoinSub($buildSiTaxSub($pulseStart, $todayEnd), 'sit', 'sit.sale_id', '=', 'sales.id');
+            }
+            $pulseSalesAgg = $pulseSalesQ->selectRaw("
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN {$plNetSaleSql} ELSE 0 END), 0) as today_sales,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN 1 ELSE 0 END), 0) as today_sales_count,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN COALESCE(sales.shipping, 0) ELSE 0 END), 0) as today_shipping,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? AND sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as today_cogs,
-                COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? AND (sales.total_cogs IS NULL OR sales.total_cogs <= 0) THEN 1 ELSE 0 END), 0) as today_missing_cogs,
                 COALESCE(SUM(CASE WHEN sales.date >= ? AND sales.date <= ? THEN {$plNetSaleSql} ELSE 0 END), 0) as yesterday_sales
             ", [
-                $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
                 $todayStart, $todayEnd,
@@ -1275,14 +1925,24 @@ class ReportController extends Controller
                 $yesterdayStart, $yesterdayEnd,
             ])->first();
 
-        $todayGrossSales = round((float)($pulseSalesAgg->today_sales ?? 0), 2);
-        $todaySalesCount = (int)($pulseSalesAgg->today_sales_count ?? 0);
-        $todaySalesShipping = round((float)($pulseSalesAgg->today_shipping ?? 0), 2);
-        $todayCogs = (float)($pulseSalesAgg->today_cogs ?? 0);
-        $todayMissingCogsCount = (int)($pulseSalesAgg->today_missing_cogs ?? 0);
-        $yesterdaySales = round((float)($pulseSalesAgg->yesterday_sales ?? 0), 2);
+            $todayGrossSales = (float)($pulseSalesAgg->today_sales ?? 0);
+            $todaySalesCount = (int)($pulseSalesAgg->today_sales_count ?? 0);
+            $todaySalesShipping = (float)($pulseSalesAgg->today_shipping ?? 0);
+            $todayCogs = (float)($pulseSalesAgg->today_cogs ?? 0);
+            $yesterdaySales = (float)($pulseSalesAgg->yesterday_sales ?? 0);
+        }
 
-        // Sales Returns & Returned-Goods COGS (Tax-Exclusive & Ex-Shipping matching P&L, with unlayered catalog COGS + line-tax support)
+        $totalSales = round($totalSales, 2);
+        $grossInvoicedSales = round($grossInvoicedSales, 2);
+        $taxCollected = round($taxCollected, 2);
+        $periodSalesShipping = round($periodSalesShipping, 2);
+        $periodPaid = round($periodPaid, 2);
+        $periodDue = round($periodDue, 2);
+        $todayGrossSales = round($todayGrossSales, 2);
+        $todaySalesShipping = round($todaySalesShipping, 2);
+        $yesterdaySales = round($yesterdaySales, 2);
+
+        // 2b. Single-Pass Sales Returns & Returned-Goods COGS (Year Monthly + Period + Today/Yesterday)
         $totalSaleReturns = 0.0;
         $totalReturnedCogs = 0.0;
         $periodReturnShipping = 0.0;
@@ -1291,18 +1951,69 @@ class ReportController extends Controller
         $todayReturnShipping = 0.0;
         $yesterdaySaleReturns = 0.0;
         try {
-            $srPeriod = $this->computeSaleReturnAdjustments($startDate, $endDate, $warehouse, $warehouseId, $allowedOutlets);
+            $srSubWindows = [];
+            if ($periodInsideYear) {
+                $srSubWindows['period'] = [$startDate, $periodEndBound];
+            }
+            if ($pulseInsideYear) {
+                $srSubWindows['today'] = [$todayStart, $todayEnd];
+                $srSubWindows['yesterday'] = [$yesterdayStart, $yesterdayEnd];
+            }
+
+            $srYearAdj = $this->computeSaleReturnAdjustments(
+                $yearStart,
+                $yearEnd,
+                $warehouse,
+                $warehouseId,
+                $allowedOutlets,
+                false,
+                true,
+                $srSubWindows,
+                [],
+                $srNoNullWh
+            );
+
+            foreach ($srYearAdj['by_month'] ?? [] as $mIdx => $srM) {
+                if ($mIdx >= 1 && $mIdx <= 12) {
+                    $monthlySales[$mIdx - 1] = round($monthlySales[$mIdx - 1] - (float)$srM['returns_total'], 2);
+                    $monthlyShipping[$mIdx - 1] = round($monthlyShipping[$mIdx - 1] - (float)($srM['returns_shipping'] ?? 0.0), 2);
+                    $monthlyCogs[$mIdx - 1] = round($monthlyCogs[$mIdx - 1] - (float)$srM['returned_cogs'], 2);
+                }
+            }
+
+            if ($periodInsideYear) {
+                $srPeriod = $srYearAdj['windows']['period'];
+            } else {
+                $srPeriod = $this->computeSaleReturnAdjustments($startDate, $endDate, $warehouse, $warehouseId, $allowedOutlets, false, false, [], [], $srNoNullWh);
+            }
             $totalSaleReturns = $srPeriod['returns_total'];
             $taxCollected = round(max(0.0, $taxCollected - $srPeriod['returns_tax']), 2);
             $periodReturnShipping = (float)($srPeriod['returns_shipping'] ?? 0.0);
             $totalReturnedCogs = $srPeriod['returned_cogs'];
 
-            $srToday = $this->computeSaleReturnAdjustments($todayStart, $todayEnd, $warehouse, $warehouseId, $allowedOutlets);
+            if ($pulseInsideYear) {
+                $srToday = $srYearAdj['windows']['today'];
+                $srYesterday = $srYearAdj['windows']['yesterday'];
+            } else {
+                $srPulse = $this->computeSaleReturnAdjustments(
+                    $pulseStart,
+                    $todayEnd,
+                    $warehouse,
+                    $warehouseId,
+                    $allowedOutlets,
+                    false,
+                    false,
+                    [
+                        'today' => [$todayStart, $todayEnd],
+                        'yesterday' => [$yesterdayStart, $yesterdayEnd],
+                    ]
+                );
+                $srToday = $srPulse['windows']['today'];
+                $srYesterday = $srPulse['windows']['yesterday'];
+            }
             $todaySaleReturns = $srToday['returns_total'];
             $todayReturnShipping = (float)($srToday['returns_shipping'] ?? 0.0);
             $todayReturnedCogs = $srToday['returned_cogs'];
-
-            $srYesterday = $this->computeSaleReturnAdjustments($yesterdayStart, $yesterdayEnd, $warehouse, $warehouseId, $allowedOutlets);
             $yesterdaySaleReturns = $srYesterday['returns_total'];
         } catch (\Throwable $e) {}
 
@@ -1318,154 +2029,500 @@ class ReportController extends Controller
         $averageOrderValue = $ordersCount > 0 ? round($netSales / $ordersCount, 2) : 0.0;
         $cashRatioPct = $grossInvoicedSales > 0 ? round(($periodPaid / $grossInvoicedSales) * 100, 1) : 0.0;
 
-        // 3. Consolidated Purchases Aggregation via Date-Scoped Tax Subquery (zero full-table purchase_items scan)
-        $buildPurchTaxSub = function (?string $fromDate, ?string $toDateEnd) use ($warehouse, $warehouseId, $allowedOutlets) {
-            $q = DB::table('purchase_items as pi')
-                ->join('purchases as p', 'p.id', '=', 'pi.purchase_id')
-                ->where('p.is_tax_recoverable', 1)
-                ->where('pi.tax', '>', 0);
-            $this->applyWarehouseFilter($q, $warehouse, $warehouseId, 'p.warehouse_name', 'p.warehouse_id');
-            if (!empty($allowedOutlets)) {
-                $q->whereIn('p.warehouse_id', $allowedOutlets);
-            }
-            if (!empty($fromDate) && !empty($toDateEnd)) {
-                $q->where('p.date', '>=', $fromDate)->where('p.date', '<=', $toDateEnd);
-            }
-            return $q->select('pi.purchase_id', DB::raw('COALESCE(SUM(pi.tax), 0) as item_tax'))
-                ->groupBy('pi.purchase_id');
-        };
-
-        $netPurchJoinedSql = 'CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pt.item_tax, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pt.item_tax, 0)) END ELSE purchases.grand_total END';
-
-        $periodPurchTaxSub = $buildPurchTaxSub($startDate, !empty($endDate) ? $endDate . ' 23:59:59' : null);
-        $periodPurchQuery = (clone $purchBaseQuery)->leftJoinSub($periodPurchTaxSub, 'pt', 'pt.purchase_id', '=', 'purchases.id');
-        $applyDateScope($periodPurchQuery, 'purchases.date');
-        $periodPurchAgg = $periodPurchQuery->selectRaw("
-            COALESCE(SUM({$netPurchJoinedSql}), 0) as total_purchases,
-            COALESCE(SUM(purchases.paid_amount), 0) as paid_amount,
-            COALESCE(SUM(purchases.due_amount), 0) as due_amount,
-            COUNT(*) as purchases_count
-        ")->first();
-
-        $totalPurchases = round((float)($periodPurchAgg->total_purchases ?? 0), 2);
-        $periodPurchDue = round((float)($periodPurchAgg->due_amount ?? 0), 2);
-
-        $todayPurchTaxSub = $buildPurchTaxSub($todayStart, $todayEnd);
-        $todayPurchases = round((float)(clone $purchBaseQuery)
-            ->leftJoinSub($todayPurchTaxSub, 'pt', 'pt.purchase_id', '=', 'purchases.id')
-            ->where('purchases.date', '>=', $todayStart)
-            ->where('purchases.date', '<=', $todayEnd)
-            ->selectRaw("COALESCE(SUM({$netPurchJoinedSql}), 0) as total")
-            ->value('total'), 2);
-
-        $purchaseAccounting = $this->accounting();
+        // 3. Single-Pass Purchases, Purchase Returns, Missing COGS & Operating Adjustments (only when $canViewCost)
+        $totalPurchases = 0.0;
+        $periodPurchDue = 0.0;
+        $todayPurchases = 0.0;
         $totalPurchaseReturns = 0.0;
         $totalPurchaseReturnVariance = 0.0;
         $todayPurchaseReturnVariance = 0.0;
-        try {
-            $prBaseQuery = DB::table('purchase_returns')->whereIn('status', ['Completed', 'Received']);
-            $this->applyWarehouseFilter($prBaseQuery, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
-            if (!empty($allowedOutlets)) {
-                $prBaseQuery->whereIn('warehouse_id', $allowedOutlets);
-            }
-            $prPeriodQuery = clone $prBaseQuery;
-            $applyDateScope($prPeriodQuery, 'date');
-            $prAgg = (clone $prPeriodQuery)->selectRaw('
-                COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) != 1 THEN grand_total ELSE 0 END), 0) as non_recov_total,
-                COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 1 THEN 1 ELSE 0 END), 0) as recov_count,
-                COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as total_variance
-            ')->first();
-            $totalPurchaseReturns = (float)($prAgg->non_recov_total ?? 0);
-            $totalPurchaseReturnVariance = round((float)($prAgg->total_variance ?? 0), 2);
-
-            if ((int)($prAgg->recov_count ?? 0) > 0) {
-                $recovPrRows = (clone $prPeriodQuery)
-                    ->where('is_tax_recoverable', 1)
-                    ->select(['grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])
-                    ->get();
-                foreach ($recovPrRows as $prRow) {
-                    $totalPurchaseReturns += $purchaseAccounting->netPurchaseReturnAmount($prRow);
-                }
-            }
-            $totalPurchaseReturns = round($totalPurchaseReturns, 2);
-
-            $todayPurchaseReturnVariance = round((float)(clone $prBaseQuery)
-                ->where('date', '>=', $todayStart)
-                ->where('date', '<=', $todayEnd)
-                ->sum('cost_variance'), 2);
-        } catch (\Throwable $e) {}
-
-        $netPurchases = round($totalPurchases - $totalPurchaseReturns, 2);
-
-        // 4. Consolidated Expenses Aggregation (Period + Today)
-        $periodExpQuery = clone $expBaseQuery;
-        $applyDateScope($periodExpQuery, 'date');
-        $totalExpenses = round((float)$periodExpQuery->sum('amount'), 2);
-
-        $todayExpenses = round((float)(clone $expBaseQuery)
-            ->where('date', '>=', $todayStart)
-            ->where('date', '<=', $todayEnd)
-            ->sum('amount'), 2);
-
-        // 5. Accurate Partial-Missing & Mixed-Invoice COGS Fallback (Period + Today, matching ReportController::profitLoss)
-        try {
-            $missingPeriodRes = $this->computeMixedInvoiceMissingCogs($startDate, $endDate, $warehouse, $warehouseId, $allowedOutlets);
-            $totalCogs += (float)($missingPeriodRes['total'] ?? 0);
-        } catch (\Throwable $e) {}
-
-        try {
-            $missingTodayRes = $this->computeMixedInvoiceMissingCogs($todayStart, $todayEnd, $warehouse, $warehouseId, $allowedOutlets);
-            $todayCogs += (float)($missingTodayRes['total'] ?? 0);
-        } catch (\Throwable $e) {}
-
-        // 4b. Operating Stock Adjustments
         $totalAdjustmentLoss = 0.0;
         $totalAdjustmentGain = 0.0;
         $todayAdjustmentNet = 0.0;
         $nonPnlAdjustments = 0.0;
-        try {
-            $effAdjTypeSql = $this->effectiveAdjustmentTypeSql();
-            $opAdjBase = DB::table('stock_adjustment_items')
-                ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id');
-            $this->applyWarehouseFilter($opAdjBase, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
-            if (!empty($allowedOutlets)) {
-                $opAdjBase->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
-            }
-            $this->applyOperatingAdjustmentScope($opAdjBase, true);
 
-            $periodOpAdj = clone $opAdjBase;
-            $applyDateScope($periodOpAdj, 'stock_adjustments.date');
-            $adjAgg = $periodOpAdj->selectRaw("
-                COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_loss,
-                COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_gain
-            ")->first();
-            $totalAdjustmentLoss = (float)($adjAgg->adj_loss ?? 0);
-            $totalAdjustmentGain = (float)($adjAgg->adj_gain ?? 0);
+        if ($canViewCost) {
+            $hasEmbeddedPurchLineTax = $this->hasAnyEmbeddedPurchaseItemTax($wideStart, $wideEnd, $warehouse, $warehouseId, $allowedOutlets);
+            $embeddedPurchTaxExpr = $this->embeddedPurchaseItemTaxSql('pi', 'p');
 
-            $todayOpAdj = (clone $opAdjBase)
-                ->where('stock_adjustments.date', '>=', $todayStart)
-                ->where('stock_adjustments.date', '<=', $todayEnd)
-                ->selectRaw("
-                    COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) -
-                    COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as net_adj
-                ")->value('net_adj');
-            $todayAdjustmentNet = (float)($todayOpAdj ?? 0);
-
-            if (!$compact) {
-                $nonPnlQuery = DB::table('stock_adjustment_items')
-                    ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id');
-                $this->applyWarehouseFilter($nonPnlQuery, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+            $buildPurchTaxSub = function (?string $fromDate, ?string $toDateEnd) use ($warehouse, $warehouseId, $allowedOutlets, $embeddedPurchTaxExpr) {
+                $q = DB::table('purchase_items as pi')
+                    ->join('purchases as p', 'p.id', '=', 'pi.purchase_id')
+                    ->where('p.is_tax_recoverable', 1)
+                    ->where('pi.tax', '>', 0)
+                    ->whereRaw("{$embeddedPurchTaxExpr} > 0");
+                $this->applyWarehouseFilter($q, $warehouse, $warehouseId, 'p.warehouse_name', 'p.warehouse_id');
                 if (!empty($allowedOutlets)) {
-                    $nonPnlQuery->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+                    $q->whereIn('p.warehouse_id', $allowedOutlets);
                 }
-                $this->applyOperatingAdjustmentScope($nonPnlQuery, false);
-                $applyDateScope($nonPnlQuery, 'stock_adjustments.date');
-                $nonPnlAdjustments = (float)$nonPnlQuery->selectRaw("
-                    COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE -stock_adjustment_items.subtotal END), 0) as net_cap
-                ")->value('net_cap');
-            }
-        } catch (\Throwable $e) {}
+                if (!empty($fromDate) && !empty($toDateEnd)) {
+                    $q->where('p.date', '>=', $fromDate)->where('p.date', '<=', $toDateEnd);
+                }
+                return $q->select('pi.purchase_id', DB::raw("COALESCE(SUM({$embeddedPurchTaxExpr}), 0) as item_tax"))
+                    ->groupBy('pi.purchase_id');
+            };
 
+            $netPurchJoinedSql = $hasEmbeddedPurchLineTax
+                ? 'CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pt.item_tax, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pt.item_tax, 0)) END ELSE purchases.grand_total END'
+                : 'CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0)) END ELSE purchases.grand_total END';
+
+            $yearPurchQ = (clone $purchBaseQuery)
+                ->where('purchases.date', '>=', $yearStart)
+                ->where('purchases.date', '<=', $yearEnd);
+            if (!$hasEmbeddedPurchLineTax && $purCoverEligible && $this->cachedHasTableIndex('purchases', 'idx_pur_dash_cover')) {
+                $yearPurchQ->from(DB::raw('`purchases` FORCE INDEX (`idx_pur_dash_cover`)'));
+            }
+            if ($hasEmbeddedPurchLineTax) {
+                $yearPurchQ->leftJoinSub($buildPurchTaxSub($yearStart, $yearEnd), 'pt', 'pt.purchase_id', '=', 'purchases.id');
+            }
+
+            $purchSelectParts = [
+                "{$monthExprPurch} as m",
+                "COALESCE(SUM({$netPurchJoinedSql}), 0) as m_total",
+            ];
+            $purchSelectBindings = [];
+            if ($periodInsideYear) {
+                $pCond = 'purchases.date >= ? AND purchases.date <= ?';
+                $purchSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN {$netPurchJoinedSql} ELSE 0 END), 0) as p_total";
+                $purchSelectBindings[] = $startDate;
+                $purchSelectBindings[] = $periodEndBound;
+                $purchSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN purchases.due_amount ELSE 0 END), 0) as p_due";
+                $purchSelectBindings[] = $startDate;
+                $purchSelectBindings[] = $periodEndBound;
+            }
+            if ($pulseInsideYear) {
+                $tCond = 'purchases.date >= ? AND purchases.date <= ?';
+                $purchSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN {$netPurchJoinedSql} ELSE 0 END), 0) as t_total";
+                $purchSelectBindings[] = $todayStart;
+                $purchSelectBindings[] = $todayEnd;
+            }
+
+            $purchYearRows = $yearPurchQ
+                ->selectRaw(implode(', ', $purchSelectParts), $purchSelectBindings)
+                ->groupBy(DB::raw($monthExprPurch))
+                ->get();
+
+            foreach ($purchYearRows as $pr) {
+                $mIdx = (int)$pr->m;
+                if ($mIdx >= 1 && $mIdx <= 12) {
+                    $monthlyPurchases[$mIdx - 1] = round((float)$pr->m_total, 2);
+                }
+                if ($periodInsideYear) {
+                    $totalPurchases += (float)($pr->p_total ?? 0);
+                    $periodPurchDue += (float)($pr->p_due ?? 0);
+                }
+                if ($pulseInsideYear) {
+                    $todayPurchases += (float)($pr->t_total ?? 0);
+                }
+            }
+
+            if (!$periodInsideYear) {
+                $periodPurchQuery = (clone $purchBaseQuery);
+                if ($hasEmbeddedPurchLineTax) {
+                    $periodPurchQuery->leftJoinSub($buildPurchTaxSub($startDate, $periodEndBound), 'pt', 'pt.purchase_id', '=', 'purchases.id');
+                }
+                $applyDateScope($periodPurchQuery, 'purchases.date');
+                $periodPurchAgg = $periodPurchQuery->selectRaw("
+                    COALESCE(SUM({$netPurchJoinedSql}), 0) as total_purchases,
+                    COALESCE(SUM(purchases.due_amount), 0) as due_amount
+                ")->first();
+                $totalPurchases = (float)($periodPurchAgg->total_purchases ?? 0);
+                $periodPurchDue = (float)($periodPurchAgg->due_amount ?? 0);
+            }
+
+            if (!$pulseInsideYear) {
+                $todayPurchQ = (clone $purchBaseQuery)
+                    ->where('purchases.date', '>=', $todayStart)
+                    ->where('purchases.date', '<=', $todayEnd);
+                if ($hasEmbeddedPurchLineTax) {
+                    $todayPurchQ->leftJoinSub($buildPurchTaxSub($todayStart, $todayEnd), 'pt', 'pt.purchase_id', '=', 'purchases.id');
+                }
+                $todayPurchases = (float)$todayPurchQ->selectRaw("COALESCE(SUM({$netPurchJoinedSql}), 0) as total")->value('total');
+            }
+
+            $totalPurchases = round($totalPurchases, 2);
+            $periodPurchDue = round($periodPurchDue, 2);
+            $todayPurchases = round($todayPurchases, 2);
+
+            // 3b. Single-Pass Purchase Returns (Year Monthly + Period + Today Variance)
+            try {
+                $prBaseQuery = DB::table('purchase_returns')->whereIn('status', ['Completed', 'Received']);
+                $this->applyCoverAwareWarehouseFilter($prBaseQuery, $warehouse, $warehouseId, $prNoNullWh, 'warehouse_name', 'warehouse_id');
+                if (!empty($allowedOutlets)) {
+                    $prBaseQuery->whereIn('warehouse_id', $allowedOutlets);
+                }
+
+                $prYearBase = (clone $prBaseQuery)
+                    ->where('date', '>=', $yearStart)
+                    ->where('date', '<=', $yearEnd);
+
+                $prYearAggQ = clone $prYearBase;
+                if ($prCoverEligible && $this->cachedHasTableIndex('purchase_returns', 'idx_pr_dash_cover')) {
+                    $prYearAggQ->from(DB::raw('`purchase_returns` FORCE INDEX (`idx_pr_dash_cover`)'));
+                }
+
+                $prSelectParts = [
+                    "{$monthExprGeneric} as m",
+                    "COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) != 1 THEN grand_total ELSE 0 END), 0) as m_non_recov",
+                    "COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 1 THEN 1 ELSE 0 END), 0) as m_recov_cnt",
+                    "COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as m_var",
+                ];
+                $prSelectBindings = [];
+                if ($periodInsideYear) {
+                    $pCond = 'date >= ? AND date <= ?';
+                    $prSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND COALESCE(is_tax_recoverable, 0) != 1 THEN grand_total ELSE 0 END), 0) as p_non_recov";
+                    $prSelectBindings[] = $startDate;
+                    $prSelectBindings[] = $periodEndBound;
+                    $prSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} THEN COALESCE(cost_variance, 0) ELSE 0 END), 0) as p_var";
+                    $prSelectBindings[] = $startDate;
+                    $prSelectBindings[] = $periodEndBound;
+                }
+                if ($pulseInsideYear) {
+                    $tCond = 'date >= ? AND date <= ?';
+                    $prSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} THEN COALESCE(cost_variance, 0) ELSE 0 END), 0) as t_var";
+                    $prSelectBindings[] = $todayStart;
+                    $prSelectBindings[] = $todayEnd;
+                }
+
+                $prYearRows = $prYearAggQ
+                    ->selectRaw(implode(', ', $prSelectParts), $prSelectBindings)
+                    ->groupBy(DB::raw($monthExprGeneric))
+                    ->get();
+
+                $hasRecovPrYear = false;
+                foreach ($prYearRows as $pmRow) {
+                    $mIdx = (int)$pmRow->m;
+                    if ($mIdx >= 1 && $mIdx <= 12) {
+                        // Keep signed monthly net purchases so SUM(monthly_trends.purchases) === annual net_purchases
+                        $monthlyPurchases[$mIdx - 1] = round($monthlyPurchases[$mIdx - 1] - (float)$pmRow->m_non_recov, 2);
+                        $monthlyPrVariance[$mIdx - 1] = round($monthlyPrVariance[$mIdx - 1] + (float)$pmRow->m_var, 2);
+                        if ((int)($pmRow->m_recov_cnt ?? 0) > 0) {
+                            $hasRecovPrYear = true;
+                        }
+                    }
+                    if ($periodInsideYear) {
+                        $totalPurchaseReturns += (float)($pmRow->p_non_recov ?? 0);
+                        $totalPurchaseReturnVariance += (float)($pmRow->p_var ?? 0);
+                    }
+                    if ($pulseInsideYear) {
+                        $todayPurchaseReturnVariance += (float)($pmRow->t_var ?? 0);
+                    }
+                }
+
+                if ($hasRecovPrYear) {
+                    $recovPrYearRows = (clone $prYearBase)
+                        ->where('is_tax_recoverable', 1)
+                        ->select(['date', 'grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])
+                        ->get();
+                    foreach ($recovPrYearRows as $prMRow) {
+                        $netPrAmt = $purchaseAccounting->netPurchaseReturnAmount($prMRow);
+                        $dStr = (string)($prMRow->date ?? '');
+                        $mIdx = (int)substr($dStr, 5, 2);
+                        if ($mIdx >= 1 && $mIdx <= 12) {
+                            $monthlyPurchases[$mIdx - 1] = round($monthlyPurchases[$mIdx - 1] - $netPrAmt, 2);
+                        }
+                        if ($periodInsideYear && $dStr >= $startDate && $dStr <= $periodEndBound) {
+                            $totalPurchaseReturns += $netPrAmt;
+                        }
+                    }
+                }
+
+                if (!$periodInsideYear) {
+                    $prPeriodQuery = clone $prBaseQuery;
+                    $applyDateScope($prPeriodQuery, 'date');
+                    $prAgg = (clone $prPeriodQuery)->selectRaw('
+                        COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) != 1 THEN grand_total ELSE 0 END), 0) as non_recov_total,
+                        COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 1 THEN 1 ELSE 0 END), 0) as recov_count,
+                        COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as total_variance
+                    ')->first();
+                    $totalPurchaseReturns = (float)($prAgg->non_recov_total ?? 0);
+                    $totalPurchaseReturnVariance = (float)($prAgg->total_variance ?? 0);
+
+                    if ((int)($prAgg->recov_count ?? 0) > 0) {
+                        $recovPrRows = (clone $prPeriodQuery)
+                            ->where('is_tax_recoverable', 1)
+                            ->select(['grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])
+                            ->get();
+                        foreach ($recovPrRows as $prRow) {
+                            $totalPurchaseReturns += $purchaseAccounting->netPurchaseReturnAmount($prRow);
+                        }
+                    }
+                }
+
+                if (!$pulseInsideYear) {
+                    $todayPurchaseReturnVariance = (float)(clone $prBaseQuery)
+                        ->where('date', '>=', $todayStart)
+                        ->where('date', '<=', $todayEnd)
+                        ->sum('cost_variance');
+                }
+
+                $totalPurchaseReturns = round($totalPurchaseReturns, 2);
+                $totalPurchaseReturnVariance = round($totalPurchaseReturnVariance, 2);
+                $todayPurchaseReturnVariance = round($todayPurchaseReturnVariance, 2);
+            } catch (\Throwable $e) {}
+
+            // 3c. Accurate Partial-Missing & Mixed-Invoice COGS Fallback (skips sub-windows when year total is 0)
+            $yearMissingCogsTotal = 0.0;
+            try {
+                $missingMonthly = $this->computeMixedInvoiceMissingCogs(
+                    $yearStart,
+                    $yearEnd,
+                    $warehouse,
+                    $warehouseId,
+                    $allowedOutlets,
+                    false,
+                    true
+                );
+                $yearMissingCogsTotal = (float)($missingMonthly['total'] ?? 0.0);
+                foreach ($missingMonthly['by_month'] ?? [] as $mIdx => $cogsSum) {
+                    if ($mIdx >= 1 && $mIdx <= 12) {
+                        $monthlyCogs[$mIdx - 1] = round($monthlyCogs[$mIdx - 1] + (float)$cogsSum, 2);
+                    }
+                }
+            } catch (\Throwable $e) {}
+
+            if (!$periodInsideYear || $yearMissingCogsTotal > 0.00001) {
+                try {
+                    $missingPeriodRes = $this->computeMixedInvoiceMissingCogs($startDate, $endDate, $warehouse, $warehouseId, $allowedOutlets);
+                    $totalCogs += (float)($missingPeriodRes['total'] ?? 0);
+                } catch (\Throwable $e) {}
+            }
+
+            if (!$pulseInsideYear || $yearMissingCogsTotal > 0.00001) {
+                try {
+                    $missingTodayRes = $this->computeMixedInvoiceMissingCogs($todayStart, $todayEnd, $warehouse, $warehouseId, $allowedOutlets);
+                    $todayCogs += (float)($missingTodayRes['total'] ?? 0);
+                } catch (\Throwable $e) {}
+            }
+
+            // 3d. Single-Pass Operating Stock Adjustments (Covering header fast path + exact items fallback for mixed/zero-header rows)
+            try {
+                $effAdjTypeSql = $this->effectiveAdjustmentTypeSql();
+                $normAdjTypeSql = "LOWER(TRIM(COALESCE(stock_adjustments.type, '')))";
+                $isSimpleAdjHdrSql = "({$normAdjTypeSql} IN ('addition', 'subtraction') AND stock_adjustments.total_value IS NOT NULL AND ABS(stock_adjustments.total_value) > 0.0001)";
+
+                $saHdrBase = DB::table($this->tableWithCoverIndex('stock_adjustments', null, 'idx_sa_dash_pnl_cover', $saCoverEligible));
+                $this->applyCoverAwareWarehouseFilter($saHdrBase, $warehouse, $warehouseId, $saNoNullWh, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+                if (!empty($allowedOutlets)) {
+                    $saHdrBase->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+                }
+                $this->applyOperatingAdjustmentScope($saHdrBase, true);
+
+                $saHdrSelectParts = [
+                    "{$monthExprAdj} as m",
+                    "COALESCE(SUM(CASE WHEN {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'addition' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as m_gain",
+                    "COALESCE(SUM(CASE WHEN {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'subtraction' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as m_loss",
+                    "COALESCE(SUM(CASE WHEN NOT {$isSimpleAdjHdrSql} THEN 1 ELSE 0 END), 0) as fb_cnt",
+                ];
+                $saHdrBindings = [];
+                if ($periodInsideYear) {
+                    $pCond = 'stock_adjustments.date >= ? AND stock_adjustments.date <= ?';
+                    $saHdrSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'addition' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as p_gain";
+                    $saHdrBindings[] = $startDate;
+                    $saHdrBindings[] = $periodEndBound;
+                    $saHdrSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'subtraction' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as p_loss";
+                    $saHdrBindings[] = $startDate;
+                    $saHdrBindings[] = $periodEndBound;
+                }
+                if ($pulseInsideYear) {
+                    $tCond = 'stock_adjustments.date >= ? AND stock_adjustments.date <= ?';
+                    $saHdrSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'addition' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as t_gain";
+                    $saHdrBindings[] = $todayStart;
+                    $saHdrBindings[] = $todayEnd;
+                    $saHdrSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'subtraction' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as t_loss";
+                    $saHdrBindings[] = $todayStart;
+                    $saHdrBindings[] = $todayEnd;
+                }
+
+                $saHdrYearRows = (clone $saHdrBase)
+                    ->where('stock_adjustments.date', '>=', $yearStart)
+                    ->where('stock_adjustments.date', '<=', $yearEnd)
+                    ->selectRaw(implode(', ', $saHdrSelectParts), $saHdrBindings)
+                    ->groupBy(DB::raw($monthExprAdj))
+                    ->get();
+
+                $saFallbackCount = 0;
+                foreach ($saHdrYearRows as $am) {
+                    $mIdx = (int)$am->m;
+                    if ($mIdx >= 1 && $mIdx <= 12) {
+                        $monthlyAdjNet[$mIdx - 1] = round((float)$am->m_gain - (float)$am->m_loss, 2);
+                    }
+                    if ($periodInsideYear) {
+                        $totalAdjustmentGain += (float)($am->p_gain ?? 0);
+                        $totalAdjustmentLoss += (float)($am->p_loss ?? 0);
+                    }
+                    if ($pulseInsideYear) {
+                        $todayAdjustmentNet += (float)($am->t_gain ?? 0) - (float)($am->t_loss ?? 0);
+                    }
+                    $saFallbackCount += (int)($am->fb_cnt ?? 0);
+                }
+
+                $opAdjBase = null;
+                $getOpAdjBase = function () use (&$opAdjBase, $warehouse, $warehouseId, $allowedOutlets) {
+                    if ($opAdjBase === null) {
+                        $opAdjBase = DB::table('stock_adjustment_items')
+                            ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id');
+                        $this->applyWarehouseFilter($opAdjBase, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+                        if (!empty($allowedOutlets)) {
+                            $opAdjBase->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+                        }
+                        $this->applyOperatingAdjustmentScope($opAdjBase, true);
+                    }
+                    return clone $opAdjBase;
+                };
+
+                // Exact items fallback ONLY for Mixed / NULL / zero-header rows inside Year
+                if ($saFallbackCount > 0) {
+                    $fbSelectParts = [
+                        "{$monthExprAdj} as m",
+                        "COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as m_gain",
+                        "COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as m_loss",
+                    ];
+                    $fbBindings = [];
+                    if ($periodInsideYear) {
+                        $pCond = 'stock_adjustments.date >= ? AND stock_adjustments.date <= ?';
+                        $fbSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as p_gain";
+                        $fbBindings[] = $startDate;
+                        $fbBindings[] = $periodEndBound;
+                        $fbSelectParts[] = "COALESCE(SUM(CASE WHEN {$pCond} AND {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as p_loss";
+                        $fbBindings[] = $startDate;
+                        $fbBindings[] = $periodEndBound;
+                    }
+                    if ($pulseInsideYear) {
+                        $tCond = 'stock_adjustments.date >= ? AND stock_adjustments.date <= ?';
+                        $fbSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} AND {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as t_gain";
+                        $fbBindings[] = $todayStart;
+                        $fbBindings[] = $todayEnd;
+                        $fbSelectParts[] = "COALESCE(SUM(CASE WHEN {$tCond} AND {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as t_loss";
+                        $fbBindings[] = $todayStart;
+                        $fbBindings[] = $todayEnd;
+                    }
+
+                    $adjFbRows = $getOpAdjBase()
+                        ->where('stock_adjustments.date', '>=', $yearStart)
+                        ->where('stock_adjustments.date', '<=', $yearEnd)
+                        ->whereRaw("NOT {$isSimpleAdjHdrSql}")
+                        ->selectRaw(implode(', ', $fbSelectParts), $fbBindings)
+                        ->groupBy(DB::raw($monthExprAdj))
+                        ->get();
+
+                    foreach ($adjFbRows as $am) {
+                        $mIdx = (int)$am->m;
+                        if ($mIdx >= 1 && $mIdx <= 12) {
+                            $monthlyAdjNet[$mIdx - 1] = round($monthlyAdjNet[$mIdx - 1] + (float)$am->m_gain - (float)$am->m_loss, 2);
+                        }
+                        if ($periodInsideYear) {
+                            $totalAdjustmentGain += (float)($am->p_gain ?? 0);
+                            $totalAdjustmentLoss += (float)($am->p_loss ?? 0);
+                        }
+                        if ($pulseInsideYear) {
+                            $todayAdjustmentNet += (float)($am->t_gain ?? 0) - (float)($am->t_loss ?? 0);
+                        }
+                    }
+                }
+
+                if (!$periodInsideYear) {
+                    $periodOpAdj = $getOpAdjBase();
+                    $applyDateScope($periodOpAdj, 'stock_adjustments.date');
+                    $adjAgg = $periodOpAdj->selectRaw("
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_loss,
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_gain
+                    ")->first();
+                    $totalAdjustmentLoss = (float)($adjAgg->adj_loss ?? 0);
+                    $totalAdjustmentGain = (float)($adjAgg->adj_gain ?? 0);
+                }
+
+                if (!$pulseInsideYear) {
+                    $todayOpAdj = $getOpAdjBase()
+                        ->where('stock_adjustments.date', '>=', $todayStart)
+                        ->where('stock_adjustments.date', '<=', $todayEnd)
+                        ->selectRaw("
+                            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) -
+                            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as net_adj
+                        ")->value('net_adj');
+                    $todayAdjustmentNet = (float)($todayOpAdj ?? 0);
+                }
+
+                if (!$compact) {
+                    $nonPnlQuery = DB::table('stock_adjustment_items')
+                        ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id');
+                    $this->applyWarehouseFilter($nonPnlQuery, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+                    if (!empty($allowedOutlets)) {
+                        $nonPnlQuery->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+                    }
+                    $this->applyOperatingAdjustmentScope($nonPnlQuery, false);
+                    $applyDateScope($nonPnlQuery, 'stock_adjustments.date');
+                    $nonPnlAdjustments = (float)$nonPnlQuery->selectRaw("
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE -stock_adjustment_items.subtotal END), 0) as net_cap
+                    ")->value('net_cap');
+                }
+            } catch (\Throwable $e) {}
+        }
+
+        $netPurchases = round($totalPurchases - $totalPurchaseReturns, 2);
+
+        // 4. Single-Pass Expenses Aggregation (Year Monthly + Period + Today)
+        $expSelectParts = [
+            "{$monthExprGeneric} as m",
+            'COALESCE(SUM(amount), 0) as m_total',
+        ];
+        $expSelectBindings = [];
+        if ($periodInsideYear) {
+            $expSelectParts[] = 'COALESCE(SUM(CASE WHEN date >= ? AND date <= ? THEN amount ELSE 0 END), 0) as p_total';
+            $expSelectBindings[] = $startDate;
+            $expSelectBindings[] = $periodEndBound;
+        }
+        if ($pulseInsideYear) {
+            $expSelectParts[] = 'COALESCE(SUM(CASE WHEN date >= ? AND date <= ? THEN amount ELSE 0 END), 0) as t_total';
+            $expSelectBindings[] = $todayStart;
+            $expSelectBindings[] = $todayEnd;
+        }
+
+        $expYearQ = (clone $expBaseQuery)
+            ->where('date', '>=', $yearStart)
+            ->where('date', '<=', $yearEnd);
+        if (
+            $expCoverEligible
+            && !$purchaseAccounting->schemaHasColumn('expenses', 'status')
+            && $this->cachedHasTableIndex('expenses', 'idx_exp_dash_cover')
+        ) {
+            $expYearQ->from(DB::raw('`expenses` FORCE INDEX (`idx_exp_dash_cover`)'));
+        }
+        $expYearRows = $expYearQ
+            ->selectRaw(implode(', ', $expSelectParts), $expSelectBindings)
+            ->groupBy(DB::raw($monthExprGeneric))
+            ->get();
+
+        $totalExpenses = 0.0;
+        $todayExpenses = 0.0;
+        foreach ($expYearRows as $er) {
+            $mIdx = (int)$er->m;
+            if ($mIdx >= 1 && $mIdx <= 12) {
+                $monthlyExpenses[$mIdx - 1] = round((float)$er->m_total, 2);
+            }
+            if ($periodInsideYear) {
+                $totalExpenses += (float)($er->p_total ?? 0);
+            }
+            if ($pulseInsideYear) {
+                $todayExpenses += (float)($er->t_total ?? 0);
+            }
+        }
+
+        if (!$periodInsideYear) {
+            $periodExpQuery = clone $expBaseQuery;
+            $applyDateScope($periodExpQuery, 'date');
+            $totalExpenses = (float)$periodExpQuery->sum('amount');
+        }
+        if (!$pulseInsideYear) {
+            $todayExpenses = (float)(clone $expBaseQuery)
+                ->where('date', '>=', $todayStart)
+                ->where('date', '<=', $todayEnd)
+                ->sum('amount');
+        }
+        $totalExpenses = round($totalExpenses, 2);
+        $todayExpenses = round($todayExpenses, 2);
+
+        // Finalize Period, Today & Monthly P&L Metrics
         $totalCogs = round($totalCogs - $totalReturnedCogs, 2);
         $todayCogs = round($todayCogs - $todayReturnedCogs, 2);
         $grossProfit = round($netSales - $totalCogs, 2);
@@ -1474,56 +2531,54 @@ class ReportController extends Controller
         $todayGrossProfit = round($todaySales - $todayCogs, 2);
         $todayProfit = round($todayGrossProfit + $todayShippingIncome - $todayExpenses + $todayAdjustmentNet + $todayPurchaseReturnVariance, 2);
 
-        // 6. Balance Sheet Snapshot (AR, AP, Shelf Inventory Cost Valuation — independent of date_filter)
-        $computeBalanceSheet = function () use ($warehouse, $warehouseId, $allowedOutlets, $canViewCost, $purchaseAccounting): array {
-            $arStats = $this->computePerCustomerNetAr($warehouse, $warehouseId, $allowedOutlets);
-            $customerDue = (float)$arStats['net_ar'];
-
-            $supplierDue = $canViewCost
-                ? $purchaseAccounting->computeNetSupplierPayable($warehouse, !empty($allowedOutlets) ? $allowedOutlets : null)
-                : 0.0;
-
-            $inventoryValuationCost = 0.0;
-            $fifoBatchValuation = 0.0;
-            $masterInventoryValuation = 0.0;
-            $totalInStockUnits = 0.0;
-
-            if ($canViewCost) {
-                // includeInTransit=false: Dashboard displays shelf inventory valuation only (skips 266ms stock_transfer_items scan)
-                $valuation = app(InventoryReconciliationService::class)->computeValuationSummary(
-                    $warehouseId,
-                    !empty($allowedOutlets) ? $allowedOutlets : null,
-                    null,
-                    null,
-                    false
-                );
-                $inventoryValuationCost = round((float)$valuation['effective_valuation'], 2);
-                $fifoBatchValuation = round((float)$valuation['fifo_batch_valuation'], 2);
-                $masterInventoryValuation = round((float)$valuation['master_valuation'], 2);
-                $totalInStockUnits = round((float)($valuation['total_book_qty'] ?? 0), 4);
+        if ($canViewCost) {
+            for ($i = 0; $i < 12; $i++) {
+                $monthlyProfit[$i] = round($monthlySales[$i] - $monthlyCogs[$i] + $monthlyShipping[$i] - $monthlyExpenses[$i] + $monthlyPrVariance[$i] + $monthlyAdjNet[$i], 2);
             }
+        }
 
-            return [
-                'customer_due' => $customerDue,
-                'supplier_due' => $supplierDue,
-                'inventory_valuation_cost' => $inventoryValuationCost,
-                'fifo_batch_valuation' => $fifoBatchValuation,
-                'master_inventory_valuation' => $masterInventoryValuation,
-                'total_in_stock_units' => $totalInStockUnits,
-            ];
-        };
+        $monthlyTrends = [
+            'year' => $year,
+            'months' => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+            'sales' => $monthlySales,
+            'purchases' => $canViewCost ? $monthlyPurchases : array_fill(0, 12, 0.0),
+            'expenses' => $monthlyExpenses,
+            'net_profit' => $canViewCost ? $monthlyProfit : array_fill(0, 12, 0.0),
+        ];
 
-        $bsCacheKey = "dash_bs_v2_{$scopeCacheKey}";
-        $balanceSheet = $useShortCache
-            ? Cache::remember($bsCacheKey, 20, $computeBalanceSheet)
-            : $computeBalanceSheet();
+        // 5. Balance Sheet Snapshot (AR, AP, Shelf Inventory Cost Valuation — independent of date_filter)
+        $arStats = $this->computePerCustomerNetAr($warehouse, $warehouseId, $allowedOutlets);
+        $customerDue = (float)$arStats['net_ar'];
 
-        $customerDue = $balanceSheet['customer_due'];
-        $supplierDue = $balanceSheet['supplier_due'];
-        $inventoryValuationCost = $balanceSheet['inventory_valuation_cost'];
-        $fifoBatchValuation = $balanceSheet['fifo_batch_valuation'];
-        $masterInventoryValuation = $balanceSheet['master_inventory_valuation'];
-        $totalInStockUnits = $balanceSheet['total_in_stock_units'];
+        $supplierDue = $canViewCost
+            ? $purchaseAccounting->computeNetSupplierPayable(
+                $warehouse,
+                !empty($allowedOutlets) ? $allowedOutlets : null,
+                $warehouseId
+            )
+            : 0.0;
+
+        $inventoryValuationCost = 0.0;
+        $fifoBatchValuation = 0.0;
+        $masterInventoryValuation = 0.0;
+        $totalInStockUnits = 0.0;
+
+        if ($canViewCost && $whIdFilterEligible) {
+            // includeInTransit=false & includeMasterAndRetail=!$compact: Dashboard compact mode displays shelf FIFO cost valuation only
+            $valuation = app(InventoryReconciliationService::class)->computeValuationSummary(
+                $warehouseId,
+                !empty($allowedOutlets) ? $allowedOutlets : null,
+                null,
+                null,
+                false,
+                null,
+                !$compact
+            );
+            $inventoryValuationCost = round((float)$valuation['effective_valuation'], 2);
+            $fifoBatchValuation = round((float)$valuation['fifo_batch_valuation'], 2);
+            $masterInventoryValuation = round((float)$valuation['master_valuation'], 2);
+            $totalInStockUnits = round((float)($valuation['total_book_qty'] ?? 0), 4);
+        }
 
         // Optional extra dashboard lists (skipped in compact=1 mode used by DashboardScreen -> saves ~700ms!)
         $totalProducts = 0;
@@ -1715,228 +2770,7 @@ class ReportController extends Controller
             } catch (\Throwable $e) {}
         }
 
-        // 7. Monthly 12-Month Trends for Selected Year (IFRS/GAAP Tax-Exclusive, Partial-COGS Fallback, Live DB)
-        $computeMonthlyTrends = function () use (
-            $year, $warehouse, $warehouseId, $allowedOutlets, $canViewCost,
-            $salesBaseQuery, $purchBaseQuery, $expBaseQuery,
-            $buildSiTaxSub, $buildPurchTaxSub,
-            $plNetSaleSql, $netPurchJoinedSql,
-            $purchaseAccounting
-        ): array {
-            $monthlySales = array_fill(0, 12, 0.0);
-            $monthlyShipping = array_fill(0, 12, 0.0);
-            $monthlyPurchases = array_fill(0, 12, 0.0);
-            $monthlyExpenses = array_fill(0, 12, 0.0);
-            $monthlyProfit = array_fill(0, 12, 0.0);
-            $monthlyCogs = array_fill(0, 12, 0.0);
-
-            // Use YYYY-01-01 (10-char) lower bound so date-only rows on Jan 1 are never missed
-            $yearStart = "{$year}-01-01";
-            $yearEnd = "{$year}-12-31 23:59:59";
-
-            $isSqlite = DB::connection()->getDriverName() === 'sqlite';
-            $monthExprSales = $isSqlite ? "CAST(strftime('%m', sales.date) AS integer)" : 'MONTH(sales.date)';
-            $monthExprGeneric = $isSqlite ? "CAST(strftime('%m', date) AS integer)" : 'MONTH(date)';
-
-            $yearSiTaxSub = $buildSiTaxSub($yearStart, $yearEnd);
-            $salesMonthlyData = (clone $salesBaseQuery)
-                ->leftJoinSub($yearSiTaxSub, 'sit', 'sit.sale_id', '=', 'sales.id')
-                ->where('sales.date', '>=', $yearStart)
-                ->where('sales.date', '<=', $yearEnd)
-                ->selectRaw("
-                    {$monthExprSales} as m,
-                    COALESCE(SUM({$plNetSaleSql}), 0) as total,
-                    COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as total_shipping,
-                    COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs
-                ")
-                ->groupBy(DB::raw($monthExprSales))
-                ->get();
-
-            foreach ($salesMonthlyData as $row) {
-                $mIdx = (int)$row->m;
-                if ($mIdx >= 1 && $mIdx <= 12) {
-                    $monthlySales[$mIdx - 1] = round((float)$row->total, 2);
-                    $monthlyShipping[$mIdx - 1] = round((float)($row->total_shipping ?? 0), 2);
-                    $monthlyCogs[$mIdx - 1] = round((float)($row->total_cogs ?? 0), 2);
-                }
-            }
-
-            if ($canViewCost) {
-                try {
-                    $missingMonthly = $this->computeMixedInvoiceMissingCogs(
-                        $yearStart,
-                        $yearEnd,
-                        $warehouse,
-                        $warehouseId,
-                        $allowedOutlets,
-                        false,
-                        true
-                    );
-                    foreach ($missingMonthly['by_month'] ?? [] as $mIdx => $cogsSum) {
-                        if ($mIdx >= 1 && $mIdx <= 12) {
-                            $monthlyCogs[$mIdx - 1] = round($monthlyCogs[$mIdx - 1] + (float)$cogsSum, 2);
-                        }
-                    }
-                } catch (\Throwable $e) {}
-            }
-
-            // Deduct monthly sale returns & returned COGS (Tax-Exclusive & Ex-Shipping, with catalog COGS + line-tax fallback)
-            try {
-                $srYearAdj = $this->computeSaleReturnAdjustments(
-                    $yearStart,
-                    $yearEnd,
-                    $warehouse,
-                    $warehouseId,
-                    $allowedOutlets,
-                    false,
-                    true
-                );
-                foreach ($srYearAdj['by_month'] ?? [] as $mIdx => $srM) {
-                    if ($mIdx >= 1 && $mIdx <= 12) {
-                        $monthlySales[$mIdx - 1] = round($monthlySales[$mIdx - 1] - (float)$srM['returns_total'], 2);
-                        $monthlyShipping[$mIdx - 1] = round($monthlyShipping[$mIdx - 1] - (float)($srM['returns_shipping'] ?? 0.0), 2);
-                        $monthlyCogs[$mIdx - 1] = round($monthlyCogs[$mIdx - 1] - (float)$srM['returned_cogs'], 2);
-                    }
-                }
-            } catch (\Throwable $e) {}
-
-            // Group purchases & purchase returns by month (only needed when canViewCost)
-            $monthlyPrVariance = array_fill(0, 12, 0.0);
-            if ($canViewCost) {
-                $yearPurchTaxSub = $buildPurchTaxSub($yearStart, $yearEnd);
-                $purchMonthExpr = $isSqlite ? "CAST(strftime('%m', purchases.date) AS integer)" : 'MONTH(purchases.date)';
-                $purchasesByMonth = (clone $purchBaseQuery)
-                    ->leftJoinSub($yearPurchTaxSub, 'pt', 'pt.purchase_id', '=', 'purchases.id')
-                    ->where('purchases.date', '>=', $yearStart)
-                    ->where('purchases.date', '<=', $yearEnd)
-                    ->selectRaw("{$purchMonthExpr} as m, COALESCE(SUM({$netPurchJoinedSql}), 0) as total")
-                    ->groupBy(DB::raw($purchMonthExpr))
-                    ->pluck('total', 'm');
-
-                foreach ($purchasesByMonth as $m => $tot) {
-                    $mIdx = (int)$m;
-                    if ($mIdx >= 1 && $mIdx <= 12) {
-                        $monthlyPurchases[$mIdx - 1] = round((float)$tot, 2);
-                    }
-                }
-
-                try {
-                    $prYearBase = DB::table('purchase_returns')
-                        ->whereIn('status', ['Completed', 'Received'])
-                        ->where('date', '>=', $yearStart)
-                        ->where('date', '<=', $yearEnd);
-                    $this->applyWarehouseFilter($prYearBase, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
-                    if (!empty($allowedOutlets)) {
-                        $prYearBase->whereIn('warehouse_id', $allowedOutlets);
-                    }
-
-                    $prMonthAggs = (clone $prYearBase)
-                        ->selectRaw("
-                            {$monthExprGeneric} as m,
-                            COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) != 1 THEN grand_total ELSE 0 END), 0) as non_recov,
-                            COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 1 THEN 1 ELSE 0 END), 0) as recov_cnt,
-                            COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as var_sum
-                        ")
-                        ->groupBy(DB::raw($monthExprGeneric))
-                        ->get();
-
-                    $hasRecovPrYear = false;
-                    foreach ($prMonthAggs as $pmRow) {
-                        $mIdx = (int)$pmRow->m;
-                        if ($mIdx >= 1 && $mIdx <= 12) {
-                            $monthlyPurchases[$mIdx - 1] = max(0.0, round($monthlyPurchases[$mIdx - 1] - (float)$pmRow->non_recov, 2));
-                            $monthlyPrVariance[$mIdx - 1] = round($monthlyPrVariance[$mIdx - 1] + (float)$pmRow->var_sum, 2);
-                            if ((int)($pmRow->recov_cnt ?? 0) > 0) {
-                                $hasRecovPrYear = true;
-                            }
-                        }
-                    }
-
-                    if ($hasRecovPrYear) {
-                        $recovPrYearRows = (clone $prYearBase)
-                            ->where('is_tax_recoverable', 1)
-                            ->select(['date', 'grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])
-                            ->get();
-                        foreach ($recovPrYearRows as $prMRow) {
-                            $mIdx = (int)substr((string)$prMRow->date, 5, 2);
-                            if ($mIdx >= 1 && $mIdx <= 12) {
-                                $netPrAmt = $purchaseAccounting->netPurchaseReturnAmount($prMRow);
-                                $monthlyPurchases[$mIdx - 1] = max(0.0, round($monthlyPurchases[$mIdx - 1] - $netPrAmt, 2));
-                            }
-                        }
-                    }
-                } catch (\Throwable $e) {}
-            }
-
-            // Group expenses by month
-            $expensesByMonth = (clone $expBaseQuery)
-                ->where('date', '>=', $yearStart)
-                ->where('date', '<=', $yearEnd)
-                ->selectRaw("{$monthExprGeneric} as m, COALESCE(SUM(amount), 0) as total")
-                ->groupBy(DB::raw($monthExprGeneric))
-                ->pluck('total', 'm');
-
-            foreach ($expensesByMonth as $m => $tot) {
-                $mIdx = (int)$m;
-                if ($mIdx >= 1 && $mIdx <= 12) {
-                    $monthlyExpenses[$mIdx - 1] = round((float)$tot, 2);
-                }
-            }
-
-            // Group monthly operating stock adjustments (only needed for profit when canViewCost)
-            $monthlyAdjNet = array_fill(0, 12, 0.0);
-            if ($canViewCost) {
-                try {
-                    $effAdjTypeSqlM = $this->effectiveAdjustmentTypeSql();
-                    $adjMonthBase = DB::table('stock_adjustment_items')
-                        ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id')
-                        ->where('stock_adjustments.date', '>=', $yearStart)
-                        ->where('stock_adjustments.date', '<=', $yearEnd);
-                    $this->applyWarehouseFilter($adjMonthBase, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
-                    if (!empty($allowedOutlets)) {
-                        $adjMonthBase->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
-                    }
-                    $this->applyOperatingAdjustmentScope($adjMonthBase, true);
-
-                    $adjMonthExpr = $isSqlite
-                        ? "CAST(strftime('%m', stock_adjustments.date) AS integer)"
-                        : 'MONTH(stock_adjustments.date)';
-                    $adjMonthRows = $adjMonthBase
-                        ->selectRaw("
-                            {$adjMonthExpr} as m,
-                            COALESCE(SUM(CASE WHEN {$effAdjTypeSqlM} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_gain,
-                            COALESCE(SUM(CASE WHEN {$effAdjTypeSqlM} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_loss
-                        ")
-                        ->groupBy(DB::raw($adjMonthExpr))
-                        ->get();
-
-                    foreach ($adjMonthRows as $am) {
-                        $mIdx = (int)$am->m;
-                        if ($mIdx >= 1 && $mIdx <= 12) {
-                            $monthlyAdjNet[$mIdx - 1] = round((float)$am->adj_gain - (float)$am->adj_loss, 2);
-                        }
-                    }
-                } catch (\Throwable $e) {}
-
-                for ($i = 0; $i < 12; $i++) {
-                    $monthlyProfit[$i] = round($monthlySales[$i] - $monthlyCogs[$i] + $monthlyShipping[$i] - $monthlyExpenses[$i] + $monthlyPrVariance[$i] + $monthlyAdjNet[$i], 2);
-                }
-            }
-
-            return [
-                'year' => $year,
-                'months' => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
-                'sales' => $monthlySales,
-                'purchases' => $canViewCost ? $monthlyPurchases : array_fill(0, 12, 0.0),
-                'expenses' => $monthlyExpenses,
-                'net_profit' => $canViewCost ? $monthlyProfit : array_fill(0, 12, 0.0),
-            ];
-        };
-
-        $trendCacheKey = "dash_trends_v2_{$year}_{$scopeCacheKey}";
-        $monthlyTrends = $useShortCache
-            ? Cache::remember($trendCacheKey, 20, $computeMonthlyTrends)
-            : $computeMonthlyTrends();
+        // 7. Monthly 12-Month Trends already computed in the single-pass Year aggregations above.
 
         // 8. Payment Methods Tender Mix (aggregates actual split sale_payments + legacy paid sales + unpaid credit)
         $paymentMethods = [];
@@ -2038,79 +2872,130 @@ class ReportController extends Controller
             $dashOrderDiscSql = $dashHasPointsDisc
                 ? '(COALESCE(sales.discount, 0) + COALESCE(sales.points_discount, 0))'
                 : 'COALESCE(sales.discount, 0)';
-            $dashNetRevSql = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$dashOrderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
+            $dashLineTaxSql = $hasEmbeddedSaleLineTax
+                ? $this->embeddedSaleItemTaxSql('sale_items', 'sales')
+                : '0';
+            $dashNetRevSql = "(COALESCE(sale_items.subtotal, 0) - {$dashLineTaxSql} - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$dashOrderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
 
-            $topProductAggQuery = DB::table('sale_items')
-                ->join('sales', 'sale_items.sale_id', '=', 'sales.id');
+            $useTopSalesCover = !$hasEmbeddedSaleLineTax
+                && $salesCoverEligible
+                && $this->cachedHasTableIndex('sales', 'idx_sales_top_cover')
+                && $this->cachedHasTableIndex('sale_items', 'idx_si_top_cover');
+
+            if ($useTopSalesCover) {
+                $topProductAggQuery = DB::table(DB::raw('`sales` FORCE INDEX (`idx_sales_top_cover`)'))
+                    ->join(DB::raw('`sale_items` FORCE INDEX (`idx_si_top_cover`)'), 'sale_items.sale_id', '=', 'sales.id');
+            } else {
+                $topProductAggQuery = DB::table('sale_items')
+                    ->join('sales', 'sale_items.sale_id', '=', 'sales.id');
+            }
             $this->applyActiveDocumentFilter($topProductAggQuery, 'sales.status');
-            $this->applyWarehouseFilter($topProductAggQuery, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
+            $this->applyCoverAwareWarehouseFilter($topProductAggQuery, $warehouse, $warehouseId, $salesNoNullWh, 'sales.warehouse_name', 'sales.warehouse_id');
             if (!empty($allowedOutlets)) {
                 $topProductAggQuery->whereIn('sales.warehouse_id', $allowedOutlets);
             }
             $applyDateScope($topProductAggQuery, 'sales.date');
 
-            $topProductAggs = $topProductAggQuery
+            // Avoid MAX(product_name/code) VARCHAR temp-table overhead across 20k+ rows; hydrate from products table for final top <=10 IDs
+            $topProductAggQuery
                 ->select(
                     'sale_items.product_id',
-                    DB::raw('MAX(sale_items.product_name) as product_name'),
-                    DB::raw('MAX(sale_items.product_code) as product_code'),
                     DB::raw("COALESCE(SUM({$dashBaseQtySql}), 0) as total_qty"),
                     DB::raw("COALESCE(SUM({$dashNetRevSql}), 0) as total_rev")
                 )
-                ->groupBy('sale_items.product_id')
-                ->get();
+                ->groupBy('sale_items.product_id');
+            if (!$isSqlite) {
+                $topProductAggQuery->orderByRaw('NULL');
+            }
+            $topProductAggs = $topProductAggQuery->get();
 
             if ($topProductAggs->isNotEmpty()) {
                 // Deduct active completed sale returns in the same period & branch scope
+                // Fast covering SQL join on sale_return_items for synced rows (has_return_items = 1);
+                // automatic JSON fallback ONLY for legacy/raw-inserted rows where has_return_items = 0.
                 $dashRetByProd = [];
                 if ($purchaseAccounting->schemaHasTable('sale_returns')) {
-                    $dashSrQ = DB::table('sale_returns')
-                        ->whereNotNull('items_payload')
-                        ->where('items_payload', '!=', '')
-                        ->where('items_payload', '!=', '[]');
-                    $this->applyActiveDocumentFilter($dashSrQ, 'status');
-                    $this->applyWarehouseFilter($dashSrQ, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
-                    if (!empty($allowedOutlets)) {
-                        $dashSrQ->whereIn('warehouse_id', $allowedOutlets);
-                    }
-                    $applyDateScope($dashSrQ, 'date');
-                    $dashSrCols = ['subtotal', 'discount', 'items_payload'];
-                    if ($purchaseAccounting->schemaHasColumn('sale_returns', 'points_discount')) {
-                        $dashSrCols[] = 'points_discount';
-                    }
-                    foreach ($dashSrQ->select($dashSrCols)->cursor() as $srRow) {
-                        $srItems = json_decode((string)$srRow->items_payload, true);
-                        if (!is_array($srItems)) {
-                            continue;
+                    if ($hasReturnItemsTable) {
+                        $sriQ = DB::table($this->tableWithCoverIndex('sale_returns', 'sr', 'idx_sr_top_cover', $srCoverEligible))
+                            ->join(
+                                $this->tableWithCoverIndex('sale_return_items', 'sri', 'idx_sri_sr_prod_qty_rev', true),
+                                'sri.sale_return_id',
+                                '=',
+                                'sr.id'
+                            )
+                            ->where('sr.has_return_items', 1);
+                        $this->applyActiveDocumentFilter($sriQ, 'sr.status');
+                        $this->applyCoverAwareWarehouseFilter($sriQ, $warehouse, $warehouseId, $srNoNullWh, 'sr.warehouse_name', 'sr.warehouse_id');
+                        if (!empty($allowedOutlets)) {
+                            $sriQ->whereIn('sr.warehouse_id', $allowedOutlets);
                         }
-                        $rSub = (float)($srRow->subtotal ?? 0);
-                        $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
-                        foreach ($srItems as $ri) {
-                            if (!is_array($ri)) {
-                                continue;
-                            }
-                            $rPid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
+                        $applyDateScope($sriQ, 'sr.date');
+                        $sriQ->select(
+                            'sri.product_id',
+                            DB::raw('COALESCE(SUM(sri.base_quantity), 0) as ret_qty'),
+                            DB::raw('COALESCE(SUM(sri.net_revenue), 0) as ret_rev')
+                        )->groupBy('sri.product_id');
+                        if (!$isSqlite) {
+                            $sriQ->orderByRaw('NULL');
+                        }
+                        foreach ($sriQ->get() as $sriRow) {
+                            $rPid = (int)$sriRow->product_id;
                             if ($rPid <= 0) {
                                 continue;
                             }
-                            $rQty = (float)($ri['quantity'] ?? 0);
-                            $rConv = (float)($ri['conversion_rate'] ?? 1.0);
-                            if ($rConv <= 0) {
-                                $rConv = 1.0;
-                            }
-                            $rBaseQty = (float)($ri['base_quantity'] ?? 0);
-                            if ($rBaseQty <= 0) {
-                                $rBaseQty = $rQty * $rConv;
-                            }
-                            $lSub = (float)($ri['subtotal'] ?? ($rQty * (float)($ri['unit_price'] ?? 0)));
-                            $lTax = (float)($ri['tax'] ?? 0);
-                            $discShare = $rSub > 0.0001 ? ($rDisc * ($lSub / $rSub)) : 0.0;
-                            $netRetRev = max(0.0, $lSub - $lTax - $discShare);
                             if (!isset($dashRetByProd[$rPid])) {
                                 $dashRetByProd[$rPid] = ['qty' => 0.0, 'rev' => 0.0];
                             }
-                            $dashRetByProd[$rPid]['qty'] += $rBaseQty;
-                            $dashRetByProd[$rPid]['rev'] += $netRetRev;
+                            $dashRetByProd[$rPid]['qty'] += (float)$sriRow->ret_qty;
+                            $dashRetByProd[$rPid]['rev'] += (float)$sriRow->ret_rev;
+                        }
+                    }
+
+                    if ($srHasUnsyncedItems) {
+                        $dashSrQ = DB::table('sale_returns')
+                            ->whereNotNull('items_payload')
+                            ->where('items_payload', '!=', '')
+                            ->where('items_payload', '!=', '[]');
+                        if ($hasReturnItemsTable) {
+                            $dashSrQ->where(function ($q) {
+                                $q->whereNull('has_return_items')->orWhere('has_return_items', 0);
+                            });
+                        }
+                        $this->applyActiveDocumentFilter($dashSrQ, 'status');
+                        $this->applyCoverAwareWarehouseFilter($dashSrQ, $warehouse, $warehouseId, $srNoNullWh, 'warehouse_name', 'warehouse_id');
+                        if (!empty($allowedOutlets)) {
+                            $dashSrQ->whereIn('warehouse_id', $allowedOutlets);
+                        }
+                        $applyDateScope($dashSrQ, 'date');
+                        $dashSrCols = ['subtotal', 'discount', 'tax_amount', 'tax_rate', 'items_payload'];
+                        if ($purchaseAccounting->schemaHasColumn('sale_returns', 'points_discount')) {
+                            $dashSrCols[] = 'points_discount';
+                        }
+                        foreach ($dashSrQ->select($dashSrCols)->cursor() as $srRow) {
+                            $srItems = json_decode((string)$srRow->items_payload, true);
+                            if (!is_array($srItems) || empty($srItems)) {
+                                continue;
+                            }
+                            $rSub = (float)($srRow->subtotal ?? 0);
+                            $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
+                            $rTax = (float)($srRow->tax_amount ?? 0);
+                            $rTaxRate = (float)($srRow->tax_rate ?? 0);
+                            $effRSub = \App\Models\SaleReturn::computeEffectiveHeaderSubtotal($srItems, $rSub);
+                            foreach ($srItems as $ri) {
+                                if (!is_array($ri)) {
+                                    continue;
+                                }
+                                $m = \App\Models\SaleReturn::parseReturnItemMetrics($ri, $effRSub, $rDisc, $rTax, $rSub, $rTaxRate);
+                                if ($m === null) {
+                                    continue;
+                                }
+                                $rPid = $m['product_id'];
+                                if (!isset($dashRetByProd[$rPid])) {
+                                    $dashRetByProd[$rPid] = ['qty' => 0.0, 'rev' => 0.0];
+                                }
+                                $dashRetByProd[$rPid]['qty'] += $m['base_quantity'];
+                                $dashRetByProd[$rPid]['rev'] += $m['net_revenue'];
+                            }
                         }
                     }
                 }
@@ -2127,8 +3012,6 @@ class ReportController extends Controller
                     }
                     $netEntries[] = [
                         'product_id' => $pid,
-                        'product_name' => $tp->product_name,
-                        'product_code' => $tp->product_code,
                         'total_qty' => $netQty,
                         'total_rev' => $netRev,
                     ];
@@ -2142,7 +3025,11 @@ class ReportController extends Controller
                     });
                     $topQtySlice = array_slice($byQty, 0, 5);
 
-                    $byRev = $netEntries;
+                    // Top 5 by Revenue excludes zero-revenue promotional/100%-discounted items
+                    $byRev = array_values(array_filter(
+                        $netEntries,
+                        static fn(array $e): bool => $e['total_rev'] > 0.005
+                    ));
                     usort($byRev, static function ($a, $b) {
                         $cmp = $b['total_rev'] <=> $a['total_rev'];
                         return $cmp !== 0 ? $cmp : ($b['total_qty'] <=> $a['total_qty']);
@@ -2156,9 +3043,31 @@ class ReportController extends Controller
 
                     $productDetails = DB::table('products')
                         ->whereIn('id', $neededPids)
-                        ->select('id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name', 'retail_price', 'selling_price', 'stock_quantity', 'image_url')
+                        ->select('id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name', 'unit_name', 'retail_price', 'selling_price', 'stock_quantity', 'image_url')
                         ->get()
                         ->keyBy('id');
+
+                    // Fallback lookup from sale_items only for hard-deleted products missing in products table
+                    $fallbackMeta = [];
+                    $missingMetaPids = [];
+                    foreach ($neededPids as $npid) {
+                        $pRow = $productDetails->get($npid);
+                        if (!$pRow || empty($pRow->name)) {
+                            $missingMetaPids[] = $npid;
+                        }
+                    }
+                    if (!empty($missingMetaPids)) {
+                        foreach (DB::table('sale_items')
+                            ->whereIn('product_id', $missingMetaPids)
+                            ->select('product_id', DB::raw('MAX(product_name) as product_name'), DB::raw('MAX(product_code) as product_code'))
+                            ->groupBy('product_id')
+                            ->get() as $fm) {
+                            $fallbackMeta[(int)$fm->product_id] = [
+                                'name' => (string)($fm->product_name ?? 'Product'),
+                                'code' => (string)($fm->product_code ?? ''),
+                            ];
+                        }
+                    }
 
                     $branchStockMap = [];
                     if ($isBranchScoped && !empty($neededPids) && $purchaseAccounting->schemaHasTable('stock_balances')) {
@@ -2176,7 +3085,7 @@ class ReportController extends Controller
                         }
                     }
 
-                    $hydrateTop = static function (array $entry) use ($productDetails, $isBranchScoped, $branchStockMap): array {
+                    $hydrateTop = static function (array $entry) use ($productDetails, $fallbackMeta, $isBranchScoped, $branchStockMap): array {
                         $pid = (int)$entry['product_id'];
                         $prod = $productDetails->get($pid);
                         $stockQty = $isBranchScoped
@@ -2187,17 +3096,25 @@ class ReportController extends Controller
                         $price = $netQty > 0
                             ? round($netRev / $netQty, 2)
                             : (float)($prod->retail_price ?? ($prod->selling_price ?? 0));
+                        $resolvedName = ($prod && !empty($prod->name)) ? $prod->name : ($fallbackMeta[$pid]['name'] ?? 'Product');
+                        $resolvedCode = ($prod && !empty($prod->code)) ? $prod->code : ($fallbackMeta[$pid]['code'] ?? '');
                         return [
                             'id' => $pid,
-                            'name' => ($prod && !empty($prod->name)) ? $prod->name : ($entry['product_name'] ?? 'Product'),
-                            'code' => ($prod && !empty($prod->code)) ? $prod->code : ($entry['product_code'] ?? ''),
+                            'product_id' => $pid,
+                            'name' => $resolvedName,
+                            'product_name' => $resolvedName,
+                            'code' => $resolvedCode,
+                            'product_code' => $resolvedCode,
                             'alternative_name' => $prod->alternative_name ?? '',
                             'brand' => $prod->brand_name ?? 'Generic',
                             'category' => $prod->category_name ?? 'General',
+                            'unit_name' => ($prod && !empty($prod->unit_name)) ? $prod->unit_name : 'Pcs',
                             'price' => $price,
                             'stock_quantity' => $stockQty,
                             'total_quantity' => $netQty,
+                            'total_sold_quantity' => $netQty,
                             'total_revenue' => $netRev,
+                            'total_sales_revenue' => $netRev,
                             'image_url' => $prod->image_url ?? '',
                         ];
                     };
@@ -5498,6 +6415,25 @@ class ReportController extends Controller
             ? [$warehouseId]
             : (!empty($allowedOutlets) ? array_values(array_map('intval', $allowedOutlets)) : null);
         $alertSqlExpr = 'COALESCE(NULLIF(products.alert_quantity, 0), NULLIF(products.stock_alert, 0), NULLIF(products.low_qty, 0), 10)';
+        $alertAliasExpr = 'COALESCE(NULLIF(p.alert_quantity, 0), NULLIF(p.stock_alert, 0), NULLIF(p.low_qty, 0), 10)';
+        $hasVariantsTable = $this->accounting()->schemaHasTable('product_variants');
+
+        // Helper: apply chunked orWhereIn safely on SQLite (<=400) & MySQL (<=1000)
+        $applyOrWhereInIds = static function ($q, array $ids): void {
+            if (empty($ids)) {
+                return;
+            }
+            $chunkSize = DB::connection()->getDriverName() === 'sqlite' ? 400 : 1000;
+            if (count($ids) <= $chunkSize) {
+                $q->orWhereIn('products.id', $ids);
+                return;
+            }
+            $q->orWhere(function ($chunkQ) use ($ids, $chunkSize) {
+                foreach (array_chunk($ids, $chunkSize) as $chunk) {
+                    $chunkQ->orWhereIn('products.id', $chunk);
+                }
+            });
+        };
 
         if ($stockStatus === 'in_stock') {
             if ($scopeWh !== null) {
@@ -5520,9 +6456,31 @@ class ReportController extends Controller
             return;
         }
 
+        // Single-pass non-correlated variant lookup for All-Warehouses mode (avoids 15k correlated GROUP BY subqueries!)
+        $resolveAllWhVariantProductIds = function (string $conditionSql) use ($hasVariantsTable): array {
+            if (!$hasVariantsTable) {
+                return [];
+            }
+            $sbVarSub = DB::table('stock_balances')
+                ->select(['product_variant_id', DB::raw('SUM(quantity) as var_qty')])
+                ->whereNotNull('product_variant_id')
+                ->groupBy('product_variant_id');
+            return DB::table('product_variants as pv')
+                ->join('products as p', 'p.id', '=', 'pv.product_id')
+                ->leftJoinSub($sbVarSub, 'sb_v', fn($j) => $j->on('sb_v.product_variant_id', '=', 'pv.id'))
+                ->whereNull('p.deleted_at')
+                ->whereNull('pv.deleted_at')
+                ->where('p.has_variants', 1)
+                ->whereRaw($conditionSql)
+                ->distinct()
+                ->pluck('pv.product_id')
+                ->map(fn($id) => (int)$id)
+                ->all();
+        };
+
         if ($stockStatus === 'out_of_stock') {
             if ($scopeWh !== null) {
-                $query->where(function ($oq) use ($scopeWh) {
+                $query->where(function ($oq) use ($scopeWh, $hasVariantsTable) {
                     $oq->whereNotExists(function ($sq) use ($scopeWh) {
                         $sq->select(DB::raw(1))
                            ->from('stock_balances as sb')
@@ -5535,35 +6493,39 @@ class ReportController extends Controller
                                ->groupBy('sb.product_variant_id')
                                ->havingRaw('SUM(sb.quantity) > 0');
                         }
-                    })->orWhereExists(function ($vq) use ($scopeWh) {
-                        $vq->select(DB::raw(1))
-                           ->from('product_variants as pv')
-                           ->leftJoin('stock_balances as sb', function ($j) use ($scopeWh) {
-                               $j->on('sb.product_variant_id', '=', 'pv.id');
-                               if (count($scopeWh) === 1) {
-                                   $j->where('sb.warehouse_id', $scopeWh[0]);
-                               } else {
-                                   $j->whereIn('sb.warehouse_id', $scopeWh);
-                               }
-                           })
-                           ->whereColumn('pv.product_id', 'products.id')
-                           ->where('products.has_variants', 1)
-                           ->groupBy('pv.id')
-                           ->havingRaw('COALESCE(SUM(sb.quantity), 0) <= 0');
                     });
+                    if ($hasVariantsTable) {
+                        $oq->orWhere(function ($vw) use ($scopeWh) {
+                            $vw->where('products.has_variants', 1)
+                               ->whereExists(function ($vq) use ($scopeWh) {
+                                   $vq->select(DB::raw(1))
+                                      ->from('product_variants as pv')
+                                      ->leftJoin('stock_balances as sb', function ($j) use ($scopeWh) {
+                                          $j->on('sb.product_variant_id', '=', 'pv.id');
+                                          if (count($scopeWh) === 1) {
+                                              $j->where('sb.warehouse_id', $scopeWh[0]);
+                                          } else {
+                                              $j->whereIn('sb.warehouse_id', $scopeWh);
+                                          }
+                                      })
+                                      ->whereColumn('pv.product_id', 'products.id')
+                                      ->whereNull('pv.deleted_at');
+                                   if (count($scopeWh) === 1) {
+                                       // (warehouse_id, product_variant_id) is unique -> zero GROUP BY / HAVING needed!
+                                       $vq->whereRaw('COALESCE(sb.quantity, 0) <= 0');
+                                   } else {
+                                       $vq->groupBy('pv.id')
+                                          ->havingRaw('COALESCE(SUM(sb.quantity), 0) <= 0');
+                                   }
+                               });
+                        });
+                    }
                 });
             } else {
-                $query->where(function ($oq) {
-                    $oq->where('products.stock_quantity', '<=', 0)
-                       ->orWhereExists(function ($vq) {
-                           $vq->select(DB::raw(1))
-                              ->from('product_variants as pv')
-                              ->leftJoin('stock_balances as sb', 'sb.product_variant_id', '=', 'pv.id')
-                              ->whereColumn('pv.product_id', 'products.id')
-                              ->where('products.has_variants', 1)
-                              ->groupBy('pv.id')
-                              ->havingRaw('COALESCE(SUM(sb.quantity), 0) <= 0');
-                       });
+                $outVarProductIds = $resolveAllWhVariantProductIds('COALESCE(sb_v.var_qty, 0) <= 0');
+                $query->where(function ($oq) use ($outVarProductIds, $applyOrWhereInIds) {
+                    $oq->where('products.stock_quantity', '<=', 0);
+                    $applyOrWhereInIds($oq, $outVarProductIds);
                 });
             }
             return;
@@ -5571,34 +6533,100 @@ class ReportController extends Controller
 
         if ($stockStatus === 'low_stock_only') {
             if ($scopeWh !== null) {
-                $query->whereExists(function ($sq) use ($scopeWh, $alertSqlExpr) {
-                    $sq->select(DB::raw(1))
-                       ->from('stock_balances as sb')
-                       ->whereColumn('sb.product_id', 'products.id');
-                    if (count($scopeWh) === 1) {
-                        $sq->where('sb.warehouse_id', $scopeWh[0])
-                           ->where('sb.quantity', '>', 0)
-                           ->whereRaw("sb.quantity <= {$alertSqlExpr}");
+                if (count($scopeWh) === 1) {
+                    // Single-warehouse fast path: start from indexed stock_balances (warehouse_id, quantity > 0)
+                    // instead of scanning all 15,000 products with correlated EXISTS (~60x faster!)
+                    $whId = $scopeWh[0];
+                    $simplePids = DB::table('stock_balances as sb')
+                        ->join('products as p', 'p.id', '=', 'sb.product_id')
+                        ->where('sb.warehouse_id', $whId)
+                        ->whereNull('sb.product_variant_id')
+                        ->whereNull('p.deleted_at')
+                        ->where(function ($nv) {
+                            $nv->where('p.has_variants', 0)->orWhereNull('p.has_variants');
+                        })
+                        ->where('sb.quantity', '>', 0)
+                        ->whereRaw("sb.quantity <= {$alertAliasExpr}")
+                        ->pluck('sb.product_id')
+                        ->map(fn($id) => (int)$id)
+                        ->all();
+                    $varPids = $hasVariantsTable
+                        ? DB::table('stock_balances as sb')
+                            ->join('product_variants as pv', 'pv.id', '=', 'sb.product_variant_id')
+                            ->join('products as p', 'p.id', '=', 'pv.product_id')
+                            ->where('sb.warehouse_id', $whId)
+                            ->whereNotNull('sb.product_variant_id')
+                            ->whereNull('pv.deleted_at')
+                            ->whereNull('p.deleted_at')
+                            ->where('p.has_variants', 1)
+                            ->where('sb.quantity', '>', 0)
+                            ->whereRaw("sb.quantity <= {$alertAliasExpr}")
+                            ->distinct()
+                            ->pluck('pv.product_id')
+                            ->map(fn($id) => (int)$id)
+                            ->all()
+                        : [];
+                    $allLowOnlyPids = array_values(array_unique(array_merge($simplePids, $varPids)));
+                    if (empty($allLowOnlyPids)) {
+                        $query->whereRaw('1 = 0');
+                    } elseif (count($allLowOnlyPids) <= 1000) {
+                        $query->whereIn('products.id', $allLowOnlyPids);
                     } else {
-                        $sq->whereIn('sb.warehouse_id', $scopeWh)
-                           ->groupBy('sb.product_variant_id')
-                           ->havingRaw("SUM(sb.quantity) > 0 AND SUM(sb.quantity) <= {$alertSqlExpr}");
+                        $query->where(function ($wq) use ($allLowOnlyPids) {
+                            foreach (array_chunk($allLowOnlyPids, 1000) as $chunk) {
+                                $wq->orWhereIn('products.id', $chunk);
+                            }
+                        });
+                    }
+                    return;
+                }
+                $query->where(function ($lq) use ($scopeWh, $alertSqlExpr, $hasVariantsTable) {
+                    $lq->where(function ($sp) use ($scopeWh, $alertSqlExpr) {
+                        $sp->where(function ($nv) {
+                            $nv->where('products.has_variants', 0)
+                               ->orWhereNull('products.has_variants');
+                        })->whereExists(function ($sq) use ($scopeWh, $alertSqlExpr) {
+                            $sq->select(DB::raw(1))
+                               ->from('stock_balances as sb')
+                               ->whereColumn('sb.product_id', 'products.id')
+                               ->whereNull('sb.product_variant_id')
+                               ->whereIn('sb.warehouse_id', $scopeWh)
+                               ->groupBy('sb.product_id')
+                               ->havingRaw("SUM(sb.quantity) > 0 AND SUM(sb.quantity) <= {$alertSqlExpr}");
+                        });
+                    });
+                    if ($hasVariantsTable) {
+                        $lq->orWhere(function ($vw) use ($scopeWh, $alertSqlExpr) {
+                            $vw->where('products.has_variants', 1)
+                               ->whereExists(function ($vq) use ($scopeWh, $alertSqlExpr) {
+                                   $vq->select(DB::raw(1))
+                                      ->from('product_variants as pv')
+                                      ->join('stock_balances as sb', function ($j) use ($scopeWh) {
+                                          $j->on('sb.product_variant_id', '=', 'pv.id')
+                                            ->whereIn('sb.warehouse_id', $scopeWh);
+                                      })
+                                      ->whereColumn('pv.product_id', 'products.id')
+                                      ->whereNull('pv.deleted_at')
+                                      ->groupBy('pv.id')
+                                      ->havingRaw("SUM(sb.quantity) > 0 AND SUM(sb.quantity) <= {$alertSqlExpr}");
+                               });
+                        });
                     }
                 });
             } else {
-                $query->where(function ($q) use ($alertSqlExpr) {
+                $lowOnlyVarProductIds = $resolveAllWhVariantProductIds(
+                    "COALESCE(sb_v.var_qty, 0) > 0 AND COALESCE(sb_v.var_qty, 0) <= {$alertAliasExpr}"
+                );
+                $query->where(function ($q) use ($alertSqlExpr, $lowOnlyVarProductIds, $applyOrWhereInIds) {
                     $q->where(function ($sp) use ($alertSqlExpr) {
-                        $sp->where('products.stock_quantity', '>', 0)
-                           ->whereRaw("products.stock_quantity <= {$alertSqlExpr}");
-                    })
-                    ->orWhereExists(function ($vq) use ($alertSqlExpr) {
-                        $vq->select(DB::raw(1))
-                           ->from('product_variants as pv')
-                           ->leftJoin('stock_balances as sb', 'sb.product_variant_id', '=', 'pv.id')
-                           ->whereColumn('pv.product_id', 'products.id')
-                           ->groupBy('pv.id')
-                           ->havingRaw("COALESCE(SUM(sb.quantity), 0) > 0 AND COALESCE(SUM(sb.quantity), 0) <= {$alertSqlExpr}");
+                        $sp->where(function ($nv) {
+                            $nv->where('products.has_variants', 0)
+                               ->orWhereNull('products.has_variants');
+                        })
+                        ->where('products.stock_quantity', '>', 0)
+                        ->whereRaw("products.stock_quantity <= {$alertSqlExpr}");
                     });
+                    $applyOrWhereInIds($q, $lowOnlyVarProductIds);
                 });
             }
             return;
@@ -5606,7 +6634,7 @@ class ReportController extends Controller
 
         if ($stockStatus === 'low_stock') {
             if ($scopeWh !== null) {
-                $query->where(function ($sq) use ($scopeWh, $alertSqlExpr) {
+                $query->where(function ($sq) use ($scopeWh, $alertSqlExpr, $hasVariantsTable) {
                     $sq->where(function ($sp) use ($scopeWh, $alertSqlExpr) {
                         $sp->where(function ($nv) {
                             $nv->where('products.has_variants', 0)
@@ -5630,42 +6658,170 @@ class ReportController extends Controller
                                       ->havingRaw("SUM(sb.quantity) > {$alertSqlExpr}");
                             });
                         }
-                    })->orWhereExists(function ($vq) use ($scopeWh, $alertSqlExpr) {
-                        $vq->select(DB::raw(1))
-                           ->from('product_variants as pv')
-                           ->leftJoin('stock_balances as sb', function ($j) use ($scopeWh) {
-                               $j->on('sb.product_variant_id', '=', 'pv.id');
-                               if (count($scopeWh) === 1) {
-                                   $j->where('sb.warehouse_id', $scopeWh[0]);
-                               } else {
-                                   $j->whereIn('sb.warehouse_id', $scopeWh);
-                               }
-                           })
-                           ->whereColumn('pv.product_id', 'products.id')
-                           ->where('products.has_variants', 1)
-                           ->groupBy('pv.id')
-                           ->havingRaw("COALESCE(SUM(sb.quantity), 0) <= {$alertSqlExpr}");
                     });
+                    if ($hasVariantsTable) {
+                        $sq->orWhere(function ($vw) use ($scopeWh, $alertSqlExpr) {
+                            $vw->where('products.has_variants', 1)
+                               ->whereExists(function ($vq) use ($scopeWh, $alertSqlExpr) {
+                                   $vq->select(DB::raw(1))
+                                      ->from('product_variants as pv')
+                                      ->leftJoin('stock_balances as sb', function ($j) use ($scopeWh) {
+                                          $j->on('sb.product_variant_id', '=', 'pv.id');
+                                          if (count($scopeWh) === 1) {
+                                              $j->where('sb.warehouse_id', $scopeWh[0]);
+                                          } else {
+                                              $j->whereIn('sb.warehouse_id', $scopeWh);
+                                          }
+                                      })
+                                      ->whereColumn('pv.product_id', 'products.id')
+                                      ->whereNull('pv.deleted_at');
+                                   if (count($scopeWh) === 1) {
+                                       // Zero GROUP BY / HAVING on unique (warehouse_id, product_variant_id)
+                                       $vq->whereRaw("COALESCE(sb.quantity, 0) <= {$alertSqlExpr}");
+                                   } else {
+                                       $vq->groupBy('pv.id')
+                                          ->havingRaw("COALESCE(SUM(sb.quantity), 0) <= {$alertSqlExpr}");
+                                   }
+                               });
+                        });
+                    }
                 });
             } else {
-                $query->where(function ($q) use ($alertSqlExpr) {
-                    $q->whereRaw("products.stock_quantity <= {$alertSqlExpr}")
-                      ->orWhereExists(function ($vq) use ($alertSqlExpr) {
-                          $vq->select(DB::raw(1))
-                             ->from('product_variants as pv')
-                             ->leftJoin('stock_balances as sb', 'sb.product_variant_id', '=', 'pv.id')
-                             ->whereColumn('pv.product_id', 'products.id')
-                             ->groupBy('pv.id')
-                             ->havingRaw("COALESCE(SUM(sb.quantity), 0) <= {$alertSqlExpr}");
-                      });
+                $lowVarProductIds = $resolveAllWhVariantProductIds(
+                    "COALESCE(sb_v.var_qty, 0) <= {$alertAliasExpr}"
+                );
+                $query->where(function ($q) use ($alertSqlExpr, $lowVarProductIds, $applyOrWhereInIds) {
+                    $q->where(function ($sp) use ($alertSqlExpr) {
+                        $sp->where(function ($nv) {
+                            $nv->where('products.has_variants', 0)
+                               ->orWhereNull('products.has_variants');
+                        })
+                        ->whereRaw("products.stock_quantity <= {$alertSqlExpr}");
+                    });
+                    $applyOrWhereInIds($q, $lowVarProductIds);
                 });
             }
         }
     }
 
+    /**
+     * Multi-token, SQL-wildcard-safe product + variant search for Stock Report & Export.
+     * Supports code, SKU, barcode, name, Myanmar alternative name, brand, category,
+     * and variant name / SKU / barcode / attributes across multi-word queries.
+     */
+    private function applyStockSearchFilter($query, string $search): void
+    {
+        $trimmed = trim($search);
+        if ($trimmed === '') {
+            return;
+        }
+
+        $tokens = preg_split('/\s+/u', $trimmed, -1, PREG_SPLIT_NO_EMPTY);
+        if (empty($tokens)) {
+            return;
+        }
+        $tokens = array_slice(array_values(array_unique($tokens)), 0, 5);
+
+        $hasVariantsTable = $this->accounting()->schemaHasTable('product_variants');
+        $hasVariantValuesTable = $hasVariantsTable && $this->accounting()->schemaHasTable('product_variant_values');
+        $hasVariantBarcode = $hasVariantsTable && $this->accounting()->schemaHasColumn('product_variants', 'barcode');
+        $hasProductBarcode = $this->accounting()->schemaHasColumn('products', 'barcode');
+        $hasProductAltName = $this->accounting()->schemaHasColumn('products', 'alternative_name');
+        $hasProductBrand = $this->accounting()->schemaHasColumn('products', 'brand_name');
+
+        foreach ($tokens as $token) {
+            $hasSpecialLike = strpbrk($token, '%_\\') !== false;
+            $escaped = $hasSpecialLike
+                ? str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $token)
+                : $token;
+            $likeParam = "%{$escaped}%";
+
+            $addLike = static function ($q, string $col, bool $or = false) use ($hasSpecialLike, $likeParam): void {
+                if ($hasSpecialLike) {
+                    $sql = "{$col} LIKE ? ESCAPE '!'";
+                    $or ? $q->orWhereRaw($sql, [$likeParam]) : $q->whereRaw($sql, [$likeParam]);
+                } else {
+                    $or ? $q->orWhere($col, 'like', $likeParam) : $q->where($col, 'like', $likeParam);
+                }
+            };
+
+            $varProductIds = [];
+            if ($hasVariantsTable) {
+                $vIds1 = DB::table('product_variants')
+                    ->whereNull('deleted_at')
+                    ->where(function ($vq) use ($addLike, $hasVariantBarcode) {
+                        $addLike($vq, 'name', false);
+                        $addLike($vq, 'sku', true);
+                        if ($hasVariantBarcode) {
+                            $addLike($vq, 'barcode', true);
+                        }
+                    })
+                    ->pluck('product_id')
+                    ->all();
+
+                $vIds2 = [];
+                if ($hasVariantValuesTable) {
+                    // Index-first scan on product_variant_values avoids joining 39k rows when 0 attributes match
+                    $matchedVarIds = DB::table('product_variant_values')
+                        ->where(function ($av) use ($addLike) {
+                            $addLike($av, 'attribute_value', false);
+                            $addLike($av, 'attribute_name', true);
+                        })
+                        ->pluck('product_variant_id')
+                        ->all();
+                    if (!empty($matchedVarIds)) {
+                        $matchedVarIds = array_values(array_unique(array_map('intval', $matchedVarIds)));
+                        foreach (array_chunk($matchedVarIds, 1000) as $varChunk) {
+                            $chunkPids = DB::table('product_variants')
+                                ->whereNull('deleted_at')
+                                ->whereIn('id', $varChunk)
+                                ->pluck('product_id')
+                                ->all();
+                            foreach ($chunkPids as $pid) {
+                                $vIds2[] = $pid;
+                            }
+                        }
+                    }
+                }
+
+                $varProductIds = array_values(array_unique(array_map('intval', array_merge($vIds1, $vIds2))));
+            }
+
+            $query->where(function ($q) use ($addLike, $varProductIds, $hasProductBarcode, $hasProductAltName, $hasProductBrand) {
+                $addLike($q, 'products.code', false);
+                $addLike($q, 'products.sku', true);
+                if ($hasProductBarcode) {
+                    $addLike($q, 'products.barcode', true);
+                }
+                $addLike($q, 'products.name', true);
+                if ($hasProductAltName) {
+                    $addLike($q, 'products.alternative_name', true);
+                }
+                if ($hasProductBrand) {
+                    $addLike($q, 'products.brand_name', true);
+                }
+                $addLike($q, 'products.category_name', true);
+                if (!empty($varProductIds)) {
+                    if (count($varProductIds) <= 1000) {
+                        $q->orWhereIn('products.id', $varProductIds);
+                    } else {
+                        $q->orWhere(function ($chunkQ) use ($varProductIds) {
+                            foreach (array_chunk($varProductIds, 1000) as $chunk) {
+                                $chunkQ->orWhereIn('products.id', $chunk);
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    }
+
     public function stockReport(Request $request)
     {
-        $warehouseParam = $request->input('warehouse_id') ?? $request->input('outlet_id');
+        $warehouseParam = $request->input('warehouse_id')
+            ?? $request->input('outlet_id')
+            ?? $request->input('warehouse_name')
+            ?? $request->input('warehouse');
         $warehouseId = ($warehouseParam && $warehouseParam !== 'All' && $warehouseParam !== 'all')
             ? $this->resolveWarehouseIdParam((string)$warehouseParam)
             : null;
@@ -5674,14 +6830,27 @@ class ReportController extends Controller
             return $this->noStoreJson(['status' => 'error', 'message' => 'Unauthorized warehouse access.'], 403);
         }
 
-        $category = $request->input('category', 'All');
-        $brand = $request->input('brand', 'All');
-        $stockStatus = $request->input('stock_status', 'All');
+        $category = (string)($request->input('category') ?? $request->input('category_name') ?? 'All');
+        $brand = (string)($request->input('brand') ?? $request->input('brand_name') ?? 'All');
+        $stockStatus = (string)$request->input('stock_status', 'All');
         $search = trim((string)$request->input('search', ''));
         $perPage = $this->resolveReportPerPage($request, 50, 10000);
         $page = max(1, (int)$request->input('page', 1));
         $skipSummary = $request->boolean('skip_summary') || $request->query('skip_summary') === '1';
         $knownTotal = $request->has('known_total') ? max(0, (int)$request->query('known_total')) : null;
+
+        // Enforce strict RBAC scoping: users holding only report_stock_alert.view may only query low/out stock statuses
+        $authUser = $request->user();
+        if ($authUser
+            && !$authUser->hasPermission('report_stock.view')
+            && !$authUser->hasPermission('reports.view')
+            && !in_array($stockStatus, ['low_stock', 'low_stock_only', 'out_of_stock'], true)
+        ) {
+            return $this->noStoreJson([
+                'status' => 'error',
+                'message' => 'Access Denied: report_stock.view permission is required for full stock report.',
+            ], 403);
+        }
 
         $accounting = $this->accounting();
         $canViewCost = $accounting->canViewCost($request);
@@ -5699,38 +6868,7 @@ class ReportController extends Controller
         }
 
         if (!empty($search)) {
-            $varSearchIds1 = DB::table('product_variants')
-                ->whereNull('deleted_at')
-                ->where(function ($vq) use ($search) {
-                    $vq->where('name', 'like', "%{$search}%")
-                       ->orWhere('sku', 'like', "%{$search}%")
-                       ->orWhere('barcode', 'like', "%{$search}%");
-                })
-                ->pluck('product_id')
-                ->all();
-            $varSearchIds2 = DB::table('product_variants as pv')
-                ->join('product_variant_values as pvv', 'pv.id', '=', 'pvv.product_variant_id')
-                ->whereNull('pv.deleted_at')
-                ->where(function ($av) use ($search) {
-                    $av->where('pvv.attribute_value', 'like', "%{$search}%")
-                       ->orWhere('pvv.attribute_name', 'like', "%{$search}%");
-                })
-                ->pluck('pv.product_id')
-                ->all();
-            $varSearchIds = array_values(array_unique(array_map('intval', array_merge($varSearchIds1, $varSearchIds2))));
-
-            $query->where(function ($q) use ($search, $varSearchIds) {
-                $q->where('code', 'like', "%{$search}%")
-                  ->orWhere('sku', 'like', "%{$search}%")
-                  ->orWhere('barcode', 'like', "%{$search}%")
-                  ->orWhere('name', 'like', "%{$search}%")
-                  ->orWhere('alternative_name', 'like', "%{$search}%")
-                  ->orWhere('brand_name', 'like', "%{$search}%")
-                  ->orWhere('category_name', 'like', "%{$search}%");
-                if (!empty($varSearchIds)) {
-                    $q->orWhereIn('id', $varSearchIds);
-                }
-            });
+            $this->applyStockSearchFilter($query, $search);
         }
 
         if ($category !== 'All' && !empty($category)) {
@@ -5744,10 +6882,12 @@ class ReportController extends Controller
         $this->applyStockStatusFilter($query, (string)$stockStatus, $warehouseId, $allowedOutlets);
 
         $baseQuery = clone $query;
-        $hasProductFilters = !empty($search)
+        $hasSelectiveFilters = !empty($search)
             || ($category !== 'All' && !empty($category))
-            || ($brand !== 'All' && !empty($brand))
+            || ($brand !== 'All' && !empty($brand));
+        $hasProductFilters = $hasSelectiveFilters
             || ($stockStatus !== 'All' && !empty($stockStatus));
+        $idCap = DB::connection()->getDriverName() === 'sqlite' ? 400 : 5000;
 
         $totalProducts = 0;
         $totalQuantity = 0.0;
@@ -5767,24 +6907,35 @@ class ReportController extends Controller
 
         $matchingIds = null;
         $matchingSubQuery = null;
-        if (!$skipSummary) {
+
+        // Single-pass ID probe avoids executing the full LIKE search twice (count + pluck)
+        $resolveFilteredIdsOrCount = function () use ($baseQuery, $idCap, &$matchingIds, &$matchingSubQuery): int {
+            $probeQuery = clone $baseQuery;
+            $probeQuery->setEagerLoads([])->reorder();
+            $probeQuery->getQuery()->columns = null;
+            $probedIds = $probeQuery->limit($idCap + 1)->pluck('products.id')->map(fn($id) => (int)$id)->all();
+            if (count($probedIds) <= $idCap) {
+                $matchingIds = $probedIds;
+                return count($probedIds);
+            }
             $countQuery = clone $baseQuery;
             $countQuery->setEagerLoads([])->reorder();
             $countQuery->getQuery()->columns = null;
-            $totalProducts = (int)$countQuery->count();
+            $matchingSubQuery = clone $baseQuery;
+            $matchingSubQuery->setEagerLoads([])->reorder();
+            $matchingSubQuery->getQuery()->columns = null;
+            $matchingSubQuery->select('products.id');
+            return (int)$countQuery->count();
+        };
 
-            if ($totalProducts > 0 && $hasProductFilters) {
-                if ($totalProducts <= 400) {
-                    $matchingQuery = clone $baseQuery;
-                    $matchingQuery->setEagerLoads([])->reorder();
-                    $matchingQuery->getQuery()->columns = null;
-                    $matchingIds = $matchingQuery->pluck('id')->map(fn($id) => (int)$id)->all();
-                } else {
-                    $matchingSubQuery = (clone $baseQuery);
-                    $matchingSubQuery->setEagerLoads([])->reorder();
-                    $matchingSubQuery->getQuery()->columns = null;
-                    $matchingSubQuery->select('products.id');
-                }
+        if (!$skipSummary) {
+            if ($hasProductFilters) {
+                $totalProducts = $resolveFilteredIdsOrCount();
+            } else {
+                $countQuery = clone $baseQuery;
+                $countQuery->setEagerLoads([])->reorder();
+                $countQuery->getQuery()->columns = null;
+                $totalProducts = (int)$countQuery->count();
             }
 
             if ($totalProducts > 0) {
@@ -5792,7 +6943,7 @@ class ReportController extends Controller
                     $warehouseId !== null ? (int)$warehouseId : null,
                     !empty($allowedOutlets) ? $allowedOutlets : null,
                     $matchingIds,
-                    $hasProductFilters ? null : $totalProducts,
+                    $totalProducts,
                     false,
                     $matchingSubQuery
                 );
@@ -5808,8 +6959,7 @@ class ReportController extends Controller
                 $varCostExpr = 'COALESCE(NULLIF(pv.cost_price, 0), NULLIF(p.cost_price, 0), NULLIF(p.purchase_price, 0), 0)';
                 $useWhBalances = ($warehouseId !== null || !empty($allowedOutlets));
 
-                $filterIdsLimit = 400;
-                $canUseMatchingIdsInSql = $matchingIds !== null && count($matchingIds) <= $filterIdsLimit;
+                $canUseMatchingIdsInSql = $matchingIds !== null && count($matchingIds) <= $idCap;
 
                 // 1) Simple products: warehouse-accurate SKU health & deficit (plus edge case has_variants=1 with 0 variant rows)
                 $simpleQ = DB::table('products as p')
@@ -5945,7 +7095,7 @@ class ReportController extends Controller
                 'total_cost_value' => $totalCost,
                 'total_fifo_cost_value' => $fifoBatchTotalCost,
                 'total_master_cost_value' => $masterTotalCost,
-                'valuation_variance' => round($fifoBatchTotalCost - $masterTotalCost, 2),
+                'valuation_variance' => round($totalCost - $masterTotalCost, 2),
                 'total_retail_value' => $totalRetail,
                 'gross_margin_percent' => $grossMarginPercent,
                 'total_deficit_quantity' => $deficitQty,
@@ -5965,6 +7115,8 @@ class ReportController extends Controller
             ]);
         } elseif ($knownTotal !== null) {
             $totalProducts = $knownTotal;
+        } elseif ($hasSelectiveFilters) {
+            $totalProducts = $resolveFilteredIdsOrCount();
         } else {
             $countQuery = clone $baseQuery;
             $countQuery->setEagerLoads([])->reorder();
@@ -5972,13 +7124,16 @@ class ReportController extends Controller
             $totalProducts = (int)$countQuery->count();
         }
 
-        if (!$skipSummary && $totalProducts === 0) {
+        if ($totalProducts === 0 && (!$skipSummary || $knownTotal === null)) {
             $pageItems = collect();
             $hasMore = false;
         } else {
-            $listBase = ($matchingIds !== null && count($matchingIds) <= 400)
+            $listBase = ($matchingIds !== null && count($matchingIds) <= $idCap)
                 ? Product::query()->whereIn('id', $matchingIds)
                 : (clone $baseQuery);
+            $variantSelectCols = $accounting->schemaHasColumn('product_variants', 'barcode')
+                ? 'variants:id,product_id,name,sku,barcode,cost_price,selling_price,is_active,sort_order'
+                : 'variants:id,product_id,name,sku,cost_price,selling_price,is_active,sort_order';
             $listQuery = $listBase
                 ->select([
                     'id', 'uuid', 'code', 'sku', 'barcode', 'name', 'alternative_name',
@@ -5988,7 +7143,7 @@ class ReportController extends Controller
                     'has_variants', 'image_url', 'status', 'is_active',
                 ])
                 ->with([
-                    'variants:id,product_id,name,sku,cost_price,selling_price,is_active,sort_order',
+                    $variantSelectCols,
                     'variants.values:id,product_variant_id,attribute_name,attribute_value',
                     'variants.stockBalances' => function ($q) use ($warehouseId, $allowedOutlets) {
                         $q->select(['id', 'product_variant_id', 'warehouse_id', 'quantity']);
@@ -6007,6 +7162,30 @@ class ReportController extends Controller
                         }
                     },
                 ]);
+
+            // Relevance-first ordering when searching so exact code/SKU/barcode/prefix matches appear at row #1
+            if ($search !== '') {
+                $prefixSearch = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search) . '%';
+                $hasBarcodeCol = $accounting->schemaHasColumn('products', 'barcode');
+                $hasAltCol = $accounting->schemaHasColumn('products', 'alternative_name');
+                $exactCond = $hasBarcodeCol
+                    ? 'products.code = ? OR products.sku = ? OR products.barcode = ?'
+                    : 'products.code = ? OR products.sku = ?';
+                $exactBindings = $hasBarcodeCol ? [$search, $search, $search] : [$search, $search];
+                $namePrefixCond = $hasAltCol
+                    ? "products.name LIKE ? ESCAPE '!' OR products.alternative_name LIKE ? ESCAPE '!'"
+                    : "products.name LIKE ? ESCAPE '!'";
+                $namePrefixBindings = $hasAltCol ? [$prefixSearch, $prefixSearch] : [$prefixSearch];
+                $listQuery->orderByRaw(
+                    "CASE
+                        WHEN {$exactCond} THEN 0
+                        WHEN products.code LIKE ? ESCAPE '!' OR products.sku LIKE ? ESCAPE '!' THEN 1
+                        WHEN {$namePrefixCond} THEN 2
+                        ELSE 3
+                    END ASC",
+                    array_merge($exactBindings, [$prefixSearch, $prefixSearch], $namePrefixBindings)
+                );
+            }
 
             if ($warehouseId !== null) {
                 $listQuery->withSum(['stockBalances as warehouse_stock' => function ($q) use ($warehouseId) {
@@ -6027,12 +7206,14 @@ class ReportController extends Controller
         }
         $lastPage = max(1, (int)ceil($totalProducts / max(1, $perPage)));
         $request->attributes->set('_stock_report_can_view_cost', $canViewCost);
+        $request->attributes->set('_stock_report_allowed_outlets', !empty($allowedOutlets) ? $allowedOutlets : null);
         if ($canViewCost && $pageItems->isNotEmpty()) {
             $pageItemIds = $pageItems->pluck('id')->map(fn($id) => (int)$id)->all();
             $pageVal = app(InventoryReconciliationService::class)->computeValuation(
                 $warehouseId !== null ? (int)$warehouseId : null,
                 $pageItemIds,
-                !empty($allowedOutlets) ? $allowedOutlets : null
+                !empty($allowedOutlets) ? $allowedOutlets : null,
+                false
             );
             $request->attributes->set('_stock_report_fifo_by_product', $pageVal['by_product'] ?? []);
             $request->attributes->set('_stock_report_fifo_by_sku', $pageVal['by_sku'] ?? []);
@@ -6064,45 +7245,62 @@ class ReportController extends Controller
     }
 
     /**
-     * Streamed UTF-8 Comma-Delimited CSV Export for Stock & Low Stock Report
+     * Streamed UTF-8 Comma-Delimited CSV Export for Stock & Low Stock Report.
+     * Uses pure chunked DB queries (constant low memory even for 15,000+ products / 30,000+ SKUs),
+     * 1:1 accounting parity with stockReport(), and zero OOM / 5,000-row truncation.
      */
     public function exportStock(Request $request)
     {
-        $warehouse = $request->input('warehouse_id', 'All');
-        $warehouseId = $this->resolveWarehouseIdParam(is_scalar($warehouse) ? (string)$warehouse : null);
-        $category = $request->input('category', 'All');
-        $brand = $request->input('brand', 'All');
-        $stockStatus = $request->input('stock_status', 'All');
-        $search = trim($request->input('search', ''));
-        $isLowStock = ($stockStatus === 'low_stock' || $stockStatus === 'low_stock_only');
+        $warehouseRaw = $request->input('warehouse_id')
+            ?? $request->input('outlet_id')
+            ?? $request->input('warehouse_name')
+            ?? $request->input('warehouse')
+            ?? 'All';
+        $warehouse = is_scalar($warehouseRaw) ? trim((string)$warehouseRaw) : 'All';
+        if ($warehouse === '' || strtolower($warehouse) === 'all') {
+            $warehouse = 'All';
+        }
+        $warehouseId = ($warehouse !== 'All') ? $this->resolveWarehouseIdParam($warehouse) : null;
+        $category = (string)($request->input('category') ?? $request->input('category_name') ?? 'All');
+        $brand = (string)($request->input('brand') ?? $request->input('brand_name') ?? 'All');
+        $stockStatus = (string)$request->input('stock_status', 'All');
+        $search = trim((string)$request->input('search', ''));
+        $isLowStock = in_array($stockStatus, ['low_stock', 'low_stock_only', 'out_of_stock'], true);
+
+        $authUser = $request->user();
+        if ($authUser
+            && !$authUser->hasPermission('report_stock.export')
+            && !$authUser->hasPermission('reports.export')
+            && !$isLowStock
+        ) {
+            return $this->noStoreJson([
+                'status' => 'error',
+                'message' => 'Access Denied: report_stock.export permission is required for full stock export.',
+            ], 403);
+        }
+
         $allowedOutlets = $this->extractAllowedOutletIds($request);
+        $accounting = $this->accounting();
+        $canViewCost = $accounting->canViewCost($request);
+        $hasVariantsTable = $accounting->schemaHasTable('product_variants');
+        $hasVariantValuesTable = $hasVariantsTable && $accounting->schemaHasTable('product_variant_values');
 
-        $query = Product::query()
-            ->with([
-                'variants.values',
-                'variants.stockBalances' => function ($q) use ($warehouseId, $allowedOutlets) {
-                    if ($warehouseId !== null) {
-                        $q->where('warehouse_id', $warehouseId);
-                    }
-                    if (!empty($allowedOutlets)) {
-                        $q->whereIn('warehouse_id', $allowedOutlets);
-                    }
-                },
-                'stockBalances' => function ($q) use ($warehouseId, $allowedOutlets) {
-                    if ($warehouseId !== null) {
-                        $q->where('warehouse_id', $warehouseId);
-                    }
-                    if (!empty($allowedOutlets)) {
-                        $q->whereIn('warehouse_id', $allowedOutlets);
-                    }
-                },
-            ])
-            ->whereNull('deleted_at');
+        // Resolve human-readable warehouse label for the CSV Warehouse column (never raw numeric ID like '9')
+        $warehouseDisplayName = 'All Warehouses';
+        if ($warehouseId !== null) {
+            $resolvedOutletName = DB::table('outlets')->where('id', $warehouseId)->value('name');
+            $warehouseDisplayName = $resolvedOutletName ? (string)$resolvedOutletName : $warehouse;
+        } elseif ($warehouse !== 'All') {
+            $warehouseDisplayName = $warehouse;
+        }
 
+        $query = Product::query()->whereNull('deleted_at');
+        $unauthorizedBranch = false;
         if (!empty($allowedOutlets)) {
-            if ($warehouseId !== null && !in_array($warehouseId, $allowedOutlets, true)) {
+            if ($warehouse !== 'All' && ($warehouseId === null || !in_array($warehouseId, $allowedOutlets, true))) {
+                $unauthorizedBranch = true;
                 $query->whereRaw('1 = 0');
-            } else {
+            } elseif ($warehouseId === null) {
                 $query->where(function ($wq) use ($allowedOutlets) {
                     $wq->whereHas('stockBalances', function ($q) use ($allowedOutlets) {
                         $q->whereIn('warehouse_id', $allowedOutlets);
@@ -6113,41 +7311,18 @@ class ReportController extends Controller
             }
         }
 
-        if ($warehouse !== 'All' && !empty($warehouse)) {
-            $targetWarehouseId = $warehouseId ?? $this->resolveWarehouseIdParam(is_scalar($warehouse) ? (string)$warehouse : null) ?? $warehouse;
-            $query->where(function ($wq) use ($targetWarehouseId) {
-                $wq->whereHas('stockBalances', function ($q) use ($targetWarehouseId) {
-                    $q->where('warehouse_id', $targetWarehouseId);
-                })->orWhereHas('variants.stockBalances', function ($q) use ($targetWarehouseId) {
-                    $q->where('warehouse_id', $targetWarehouseId);
-                });
-            });
+        if (!$unauthorizedBranch) {
+            if ($category !== 'All' && !empty($category)) {
+                $query->where('category_name', $category);
+            }
+            if ($brand !== 'All' && !empty($brand)) {
+                $query->where('brand_name', $brand);
+            }
+            if ($search !== '') {
+                $this->applyStockSearchFilter($query, $search);
+            }
+            $this->applyStockStatusFilter($query, $stockStatus, $warehouseId, $allowedOutlets);
         }
-
-        if ($category !== 'All' && !empty($category)) {
-            $query->where('category_name', $category);
-        }
-
-        if ($brand !== 'All' && !empty($brand)) {
-            $query->where('brand_name', $brand);
-        }
-
-        if ($search !== '') {
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('code', 'like', "%{$search}%")
-                  ->orWhere('sku', 'like', "%{$search}%")
-                  ->orWhere('alternative_name', 'like', "%{$search}%")
-                  ->orWhere('category_name', 'like', "%{$search}%")
-                  ->orWhere('brand_name', 'like', "%{$search}%")
-                  ->orWhereHas('variants', function ($vq) use ($search) {
-                      $vq->where('name', 'like', "%{$search}%")
-                         ->orWhere('sku', 'like', "%{$search}%");
-                  });
-            });
-        }
-
-        $this->applyStockStatusFilter($query, (string)$stockStatus, $warehouseId, $allowedOutlets);
 
         $idQuery = clone $query;
         $idQuery->setEagerLoads([])->reorder();
@@ -6155,7 +7330,6 @@ class ReportController extends Controller
         $productIdsToExport = $idQuery
             ->orderBy('has_variants', 'desc')
             ->orderBy('id', 'desc')
-            ->limit(5000)
             ->pluck('id')
             ->map(fn($id) => (int)$id)
             ->all();
@@ -6171,43 +7345,151 @@ class ReportController extends Controller
             'Expires' => '0',
         ];
 
-        $columns = [
-            '#', 'Product Code', 'Product Name', 'Alternative Name (Myanmar)',
-            'Category', 'Type', 'Variant SKU', 'Variant Attributes',
-            'Stock Qty', 'Unit', 'Alert Qty', 'Status',
-            'Cost Price', 'Retail Price', 'Value (Cost)', 'Warehouse'
-        ];
+        $columns = $isLowStock
+            ? [
+                '#', 'Product Code', 'Product Name', 'Alternative Name (Myanmar)',
+                'Category', 'Type', 'Variant SKU', 'Variant Attributes',
+                'Stock Qty', 'Unit', 'Alert Qty', 'Deficit Qty', 'Status',
+                'Cost Price', 'Estimated Restock Cost', 'Warehouse',
+            ]
+            : [
+                '#', 'Product Code', 'Product Name', 'Alternative Name (Myanmar)',
+                'Category', 'Type', 'Variant SKU', 'Variant Attributes',
+                'Stock Qty', 'Unit', 'Alert Qty', 'Status',
+                'Cost Price', 'Retail Price', 'Value (Cost)', 'Warehouse',
+            ];
 
-        $formatNum = function ($num) {
+        $formatNum = static function ($num): string {
             $f = (float)$num;
-            return ($f == (int)$f) ? (string)(int)$f : number_format($f, 2, '.', '');
+            return (abs($f - round($f)) < 0.0001) ? (string)(int)round($f) : number_format($f, 2, '.', '');
         };
 
-        $formatBarcode = function ($code) {
+        $formatBarcode = function ($code): string {
             $code = trim((string)$code);
-            if ($code === '') return '';
+            if ($code === '') {
+                return '';
+            }
             if (preg_match('/^\d{10,}$/', $code) || (strlen($code) > 1 && $code[0] === '0' && ctype_digit($code))) {
                 return '="' . $code . '"';
             }
             return $this->escapeCsvCell($code);
         };
 
-        $canViewCost = $this->accounting()->canViewCost($request);
         $useBalanceSum = $warehouseId !== null || !empty($allowedOutlets);
-        $safeWarehouseLabel = $this->escapeCsvCell($warehouse !== 'All' ? $warehouse : 'All Warehouses');
-        $callback = function () use ($columns, $query, $productIdsToExport, $warehouseId, $allowedOutlets, $isLowStock, $formatNum, $formatBarcode, $useBalanceSum, $safeWarehouseLabel, $canViewCost) {
+        $safeWarehouseLabel = $this->escapeCsvCell($warehouseDisplayName);
+
+        $callback = function () use (
+            $columns,
+            $productIdsToExport,
+            $warehouseId,
+            $allowedOutlets,
+            $isLowStock,
+            $stockStatus,
+            $formatNum,
+            $formatBarcode,
+            $useBalanceSum,
+            $safeWarehouseLabel,
+            $canViewCost,
+            $hasVariantsTable,
+            $hasVariantValuesTable
+        ) {
             $file = fopen('php://output', 'w');
-            // Write UTF-8 BOM for Microsoft Excel
+            // Write UTF-8 BOM for Microsoft Excel (Myanmar Unicode safe)
             fwrite($file, "\xEF\xBB\xBF");
             fputcsv($file, $columns);
 
-            $reconciliation = app(InventoryReconciliationService::class);
+            $reconciliation = (!$isLowStock && $canViewCost)
+                ? app(InventoryReconciliationService::class)
+                : null;
             $serial = 1;
-            foreach (array_chunk($productIdsToExport, 200) as $idChunk) {
-                $productsById = (clone $query)->whereIn('id', $idChunk)->get()->keyBy('id');
-                $valuationData = $reconciliation->computeValuation($warehouseId, $idChunk, !empty($allowedOutlets) ? $allowedOutlets : null);
-                $fifoValuation = $valuationData['by_product'] ?? [];
-                $fifoBySku = $valuationData['by_sku'] ?? [];
+
+            foreach (array_chunk($productIdsToExport, 500) as $idChunk) {
+                $productsById = DB::table('products')
+                    ->whereIn('id', $idChunk)
+                    ->select([
+                        'id', 'code', 'sku', 'name', 'alternative_name',
+                        'category_name', 'unit_name', 'has_variants',
+                        'stock_quantity', 'alert_quantity', 'stock_alert', 'low_qty',
+                        'cost_price', 'purchase_price', 'retail_price', 'selling_price',
+                    ])
+                    ->get()
+                    ->keyBy('id');
+
+                // Fetch simple-product stock balances for this chunk when warehouse/RBAC scoped
+                $prodBalanceMap = [];
+                if ($useBalanceSum) {
+                    $sbProdQ = DB::table('stock_balances')
+                        ->whereIn('product_id', $idChunk)
+                        ->whereNull('product_variant_id')
+                        ->select(['product_id', DB::raw('SUM(quantity) as qty')])
+                        ->groupBy('product_id');
+                    if ($warehouseId !== null) {
+                        $sbProdQ->where('warehouse_id', $warehouseId);
+                    } elseif (!empty($allowedOutlets)) {
+                        $sbProdQ->whereIn('warehouse_id', $allowedOutlets);
+                    }
+                    foreach ($sbProdQ->get() as $sb) {
+                        $prodBalanceMap[(int)$sb->product_id] = (float)$sb->qty;
+                    }
+                }
+
+                // Fetch active variants + their stock balances & attributes for variant products in this chunk
+                $variantsByProduct = [];
+                $variantBalanceMap = [];
+                $variantAttrMap = [];
+                $variantProductIds = [];
+                foreach ($idChunk as $pid) {
+                    $pr = $productsById->get($pid);
+                    if ($pr && !empty($pr->has_variants)) {
+                        $variantProductIds[] = $pid;
+                    }
+                }
+                if ($hasVariantsTable && !empty($variantProductIds)) {
+                    $varRows = DB::table('product_variants')
+                        ->whereIn('product_id', $variantProductIds)
+                        ->whereNull('deleted_at')
+                        ->orderBy('sort_order')
+                        ->orderBy('id')
+                        ->select(['id', 'product_id', 'name', 'sku', 'cost_price', 'selling_price'])
+                        ->get();
+                    $varIds = [];
+                    foreach ($varRows as $vr) {
+                        $variantsByProduct[(int)$vr->product_id][] = $vr;
+                        $varIds[] = (int)$vr->id;
+                    }
+                    if (!empty($varIds)) {
+                        foreach (array_chunk($varIds, 1000) as $vChunk) {
+                            $sbVarQ = DB::table('stock_balances')
+                                ->whereIn('product_variant_id', $vChunk)
+                                ->select(['product_variant_id', DB::raw('SUM(quantity) as qty')])
+                                ->groupBy('product_variant_id');
+                            if ($warehouseId !== null) {
+                                $sbVarQ->where('warehouse_id', $warehouseId);
+                            } elseif (!empty($allowedOutlets)) {
+                                $sbVarQ->whereIn('warehouse_id', $allowedOutlets);
+                            }
+                            foreach ($sbVarQ->get() as $sv) {
+                                $variantBalanceMap[(int)$sv->product_variant_id] = (float)$sv->qty;
+                            }
+                            if ($hasVariantValuesTable) {
+                                foreach (DB::table('product_variant_values')
+                                    ->whereIn('product_variant_id', $vChunk)
+                                    ->select(['product_variant_id', 'attribute_name', 'attribute_value'])
+                                    ->get() as $av) {
+                                    $variantAttrMap[(int)$av->product_variant_id][] = "{$av->attribute_name}: {$av->attribute_value}";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                $fifoValuation = [];
+                $fifoBySku = [];
+                if ($reconciliation !== null) {
+                    $valuationData = $reconciliation->computeValuation($warehouseId, $idChunk, !empty($allowedOutlets) ? $allowedOutlets : null, false);
+                    $fifoValuation = $valuationData['by_product'] ?? [];
+                    $fifoBySku = $valuationData['by_sku'] ?? [];
+                }
 
                 foreach ($idChunk as $pid) {
                     $p = $productsById->get($pid);
@@ -6215,84 +7497,136 @@ class ReportController extends Controller
                         continue;
                     }
                     $unit = $this->escapeCsvCell($p->unit_name ?: 'pcs');
-                    $category = $this->escapeCsvCell($p->category_name ?: '—');
-                    $alertQty = (float)($p->alert_quantity ?: ($p->stock_alert ?: 10));
+                    $catCell = $this->escapeCsvCell($p->category_name ?: '—');
+                    $alertQty = (float)($p->alert_quantity ?: ($p->stock_alert ?: ($p->low_qty ?: 10)));
+                    $pVariants = $variantsByProduct[$pid] ?? [];
 
-                    if ($p->has_variants && $p->variants->isNotEmpty()) {
-                        $variants = $p->variants;
+                    if (!empty($p->has_variants) && !empty($pVariants)) {
+                        $filteredVariants = [];
                         if ($isLowStock) {
-                            $variants = $variants->filter(function ($v) use ($alertQty) {
-                                $stock = (float)$v->stockBalances->sum('quantity');
-                                return $stock <= $alertQty || $stock <= 0;
-                            });
-                            if ($variants->isEmpty()) {
-                                $variants = $p->variants;
+                            foreach ($pVariants as $v) {
+                                $vStock = $variantBalanceMap[(int)$v->id] ?? 0.0;
+                                if ($stockStatus === 'out_of_stock' && $vStock <= 0) {
+                                    $filteredVariants[] = $v;
+                                } elseif ($stockStatus === 'low_stock_only' && $vStock > 0 && $vStock <= $alertQty) {
+                                    $filteredVariants[] = $v;
+                                } elseif ($stockStatus === 'low_stock' && ($vStock <= $alertQty || $vStock <= 0)) {
+                                    $filteredVariants[] = $v;
+                                }
                             }
+                            if (empty($filteredVariants)) {
+                                $filteredVariants = $pVariants;
+                            }
+                        } else {
+                            $filteredVariants = $pVariants;
                         }
 
-                        foreach ($variants as $v) {
-                            $vStock = (float)$v->stockBalances->sum('quantity');
-                            $vCost = (float)($v->cost_price ?: $p->cost_price ?: $p->purchase_price ?: 0);
-                            $vRetail = (float)($v->selling_price ?: $p->retail_price ?: $p->selling_price ?: 0);
-                            $skuKey = "{$p->id}|{$v->id}";
-                            $vValuation = isset($fifoBySku[$skuKey])
-                                ? (float)$fifoBySku[$skuKey]['effective_valuation']
-                                : ($vStock * $vCost);
-
+                        foreach ($filteredVariants as $v) {
+                            $vid = (int)$v->id;
+                            $vStock = $variantBalanceMap[$vid] ?? 0.0;
+                            $vCost = (float)($v->cost_price ?: ($p->cost_price ?: ($p->purchase_price ?: 0)));
+                            $vRetail = (float)($v->selling_price ?: ($p->retail_price ?: ($p->selling_price ?: 0)));
                             $status = $vStock <= 0 ? 'Out of Stock' : ($vStock <= $alertQty ? 'Low Stock' : 'Normal');
+                            $attrStr = !empty($variantAttrMap[$vid]) ? implode(' | ', $variantAttrMap[$vid]) : (string)($v->name ?? '');
 
-                            $attrStr = $v->values->map(function ($val) {
-                                return "{$val->attribute_name}: {$val->attribute_value}";
-                            })->implode(' | ');
+                            if ($isLowStock) {
+                                $deficit = max(0.0, $alertQty - $vStock);
+                                $restockCost = round($deficit * $vCost, 2);
+                                fputcsv($file, [
+                                    $serial++,
+                                    $formatBarcode($p->code ?: $p->sku),
+                                    $this->escapeCsvCell($p->name),
+                                    $this->escapeCsvCell($p->alternative_name ?: ''),
+                                    $catCell,
+                                    'Variant',
+                                    $formatBarcode($v->sku),
+                                    $this->escapeCsvCell($attrStr),
+                                    $formatNum($vStock),
+                                    $unit,
+                                    $formatNum($alertQty),
+                                    $formatNum($deficit),
+                                    $status,
+                                    $canViewCost ? $formatNum($vCost) : 'Protected',
+                                    $canViewCost ? $formatNum($restockCost) : 'Protected',
+                                    $safeWarehouseLabel,
+                                ]);
+                            } else {
+                                $skuKey = "{$pid}|{$vid}";
+                                $vValuation = isset($fifoBySku[$skuKey])
+                                    ? (float)$fifoBySku[$skuKey]['effective_valuation']
+                                    : ($vStock * $vCost);
+                                fputcsv($file, [
+                                    $serial++,
+                                    $formatBarcode($p->code ?: $p->sku),
+                                    $this->escapeCsvCell($p->name),
+                                    $this->escapeCsvCell($p->alternative_name ?: ''),
+                                    $catCell,
+                                    'Variant',
+                                    $formatBarcode($v->sku),
+                                    $this->escapeCsvCell($attrStr),
+                                    $formatNum($vStock),
+                                    $unit,
+                                    $formatNum($alertQty),
+                                    $status,
+                                    $canViewCost ? $formatNum($vCost) : 'Protected',
+                                    $formatNum($vRetail),
+                                    $canViewCost ? $formatNum($vValuation) : 'Protected',
+                                    $safeWarehouseLabel,
+                                ]);
+                            }
+                        }
+                    } else {
+                        $pStock = $useBalanceSum
+                            ? ($prodBalanceMap[$pid] ?? 0.0)
+                            : (float)$p->stock_quantity;
+                        $pCost = (float)($p->cost_price ?: ($p->purchase_price ?: 0));
+                        $pRetail = (float)($p->retail_price ?: ($p->selling_price ?: 0));
+                        $status = $pStock <= 0 ? 'Out of Stock' : ($pStock <= $alertQty ? 'Low Stock' : 'Normal');
 
+                        if ($isLowStock) {
+                            $deficit = max(0.0, $alertQty - $pStock);
+                            $restockCost = round($deficit * $pCost, 2);
                             fputcsv($file, [
                                 $serial++,
                                 $formatBarcode($p->code ?: $p->sku),
                                 $this->escapeCsvCell($p->name),
                                 $this->escapeCsvCell($p->alternative_name ?: ''),
-                                $category,
-                                'Variant',
-                                $formatBarcode($v->sku),
-                                $this->escapeCsvCell($attrStr ?: $v->name),
-                                $formatNum($vStock),
+                                $catCell,
+                                'Single',
+                                '—',
+                                '—',
+                                $formatNum($pStock),
+                                $unit,
+                                $formatNum($alertQty),
+                                $formatNum($deficit),
+                                $status,
+                                $canViewCost ? $formatNum($pCost) : 'Protected',
+                                $canViewCost ? $formatNum($restockCost) : 'Protected',
+                                $safeWarehouseLabel,
+                            ]);
+                        } else {
+                            $pValuation = isset($fifoValuation[$pid])
+                                ? (float)$fifoValuation[$pid]['effective_valuation']
+                                : ($pStock * $pCost);
+                            fputcsv($file, [
+                                $serial++,
+                                $formatBarcode($p->code ?: $p->sku),
+                                $this->escapeCsvCell($p->name),
+                                $this->escapeCsvCell($p->alternative_name ?: ''),
+                                $catCell,
+                                'Single',
+                                '—',
+                                '—',
+                                $formatNum($pStock),
                                 $unit,
                                 $formatNum($alertQty),
                                 $status,
-                                $canViewCost ? $formatNum($vCost) : 'Protected',
-                                $formatNum($vRetail),
-                                $canViewCost ? $formatNum($vValuation) : 'Protected',
+                                $canViewCost ? $formatNum($pCost) : 'Protected',
+                                $formatNum($pRetail),
+                                $canViewCost ? $formatNum($pValuation) : 'Protected',
                                 $safeWarehouseLabel,
                             ]);
                         }
-                    } else {
-                        $pStock = $useBalanceSum
-                            ? (float)$p->stockBalances->sum('quantity')
-                            : (float)$p->stock_quantity;
-                        $pCost = (float)($p->cost_price ?: $p->purchase_price ?: 0);
-                        $pRetail = (float)($p->retail_price ?: $p->selling_price ?: 0);
-                        $pValuation = isset($fifoValuation[$p->id])
-                            ? (float)$fifoValuation[$p->id]['effective_valuation']
-                            : ($pStock * $pCost);
-                        $status = $pStock <= 0 ? 'Out of Stock' : ($pStock <= $alertQty ? 'Low Stock' : 'Normal');
-
-                        fputcsv($file, [
-                            $serial++,
-                            $formatBarcode($p->code ?: $p->sku),
-                            $this->escapeCsvCell($p->name),
-                            $this->escapeCsvCell($p->alternative_name ?: ''),
-                            $category,
-                            'Single',
-                            '—',
-                            '—',
-                            $formatNum($pStock),
-                            $unit,
-                            $formatNum($alertQty),
-                            $status,
-                            $canViewCost ? $formatNum($pCost) : 'Protected',
-                            $formatNum($pRetail),
-                            $canViewCost ? $formatNum($pValuation) : 'Protected',
-                            $safeWarehouseLabel,
-                        ]);
                     }
                 }
             }
@@ -6301,6 +7635,167 @@ class ReportController extends Controller
         };
 
         return response()->stream($callback, 200, $headers);
+    }
+
+    /**
+     * Multi-token, SQL-wildcard-safe product ID pre-resolver for Top Selling Report.
+     * Matches products (name, code, sku, barcode, alternative_name, brand_name, category_name),
+     * active product_variants (name, sku, barcode, attributes), and historical sale_items snapshots
+     * (so hard-deleted products remain searchable when category is All).
+     *
+     * Returns:
+     *  - array<int> when <= $idCap matching product IDs exist (including [] for instant 0-row short-circuit)
+     *  - null when > $idCap products match (caller falls back to SQL join predicate)
+     */
+    private function resolveTopSellingMatchingProductIds(string $search, string $category, int $idCap): ?array
+    {
+        $hasCategory = ($category !== 'All' && $category !== '');
+        $trimmed = trim($search);
+        $hasSearch = ($trimmed !== '');
+        if (!$hasCategory && !$hasSearch) {
+            return null;
+        }
+
+        $accounting = $this->accounting();
+        $tokens = $hasSearch
+            ? array_slice(array_values(array_unique(preg_split('/\s+/u', $trimmed, -1, PREG_SPLIT_NO_EMPTY) ?: [])), 0, 5)
+            : [];
+
+        $hasProductBarcode = $accounting->schemaHasColumn('products', 'barcode');
+        $hasProductSku = $accounting->schemaHasColumn('products', 'sku');
+        $hasProductAltName = $accounting->schemaHasColumn('products', 'alternative_name');
+        $hasProductBrand = $accounting->schemaHasColumn('products', 'brand_name');
+        $hasVariantsTable = $accounting->schemaHasTable('product_variants');
+        $hasVariantValuesTable = $hasVariantsTable && $accounting->schemaHasTable('product_variant_values');
+        $hasVariantBarcode = $hasVariantsTable && $accounting->schemaHasColumn('product_variants', 'barcode');
+
+        $prodQ = DB::table('products');
+        if ($hasCategory) {
+            $prodQ->where('category_name', $category);
+        }
+
+        foreach ($tokens as $token) {
+            $hasSpecialLike = strpbrk($token, '%_\\') !== false;
+            $escaped = $hasSpecialLike
+                ? str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $token)
+                : $token;
+            $likeParam = "%{$escaped}%";
+
+            $addLike = static function ($q, string $col, bool $or = false) use ($hasSpecialLike, $likeParam): void {
+                if ($hasSpecialLike) {
+                    $sql = "{$col} LIKE ? ESCAPE '!'";
+                    $or ? $q->orWhereRaw($sql, [$likeParam]) : $q->whereRaw($sql, [$likeParam]);
+                } else {
+                    $or ? $q->orWhere($col, 'like', $likeParam) : $q->where($col, 'like', $likeParam);
+                }
+            };
+
+            $varProductIds = [];
+            if ($hasVariantsTable) {
+                $vIds1 = DB::table('product_variants')
+                    ->whereNull('deleted_at')
+                    ->where(function ($vq) use ($addLike, $hasVariantBarcode) {
+                        $addLike($vq, 'name', false);
+                        $addLike($vq, 'sku', true);
+                        if ($hasVariantBarcode) {
+                            $addLike($vq, 'barcode', true);
+                        }
+                    })
+                    ->pluck('product_id')
+                    ->all();
+
+                $vIds2 = [];
+                if ($hasVariantValuesTable) {
+                    $matchedVarIds = DB::table('product_variant_values')
+                        ->where(function ($av) use ($addLike) {
+                            $addLike($av, 'attribute_value', false);
+                            $addLike($av, 'attribute_name', true);
+                        })
+                        ->pluck('product_variant_id')
+                        ->all();
+                    if (!empty($matchedVarIds)) {
+                        $matchedVarIds = array_values(array_unique(array_map('intval', $matchedVarIds)));
+                        foreach (array_chunk($matchedVarIds, 1000) as $varChunk) {
+                            foreach (DB::table('product_variants')
+                                ->whereNull('deleted_at')
+                                ->whereIn('id', $varChunk)
+                                ->pluck('product_id')
+                                ->all() as $pid) {
+                                $vIds2[] = $pid;
+                            }
+                        }
+                    }
+                }
+                if (!empty($vIds1) || !empty($vIds2)) {
+                    $varProductIds = array_values(array_unique(array_map('intval', array_merge($vIds1, $vIds2))));
+                }
+            }
+
+            $prodQ->where(function ($sq) use (
+                $addLike,
+                $hasProductSku,
+                $hasProductBarcode,
+                $hasProductAltName,
+                $hasProductBrand,
+                $varProductIds
+            ) {
+                $addLike($sq, 'name', false);
+                $addLike($sq, 'code', true);
+                if ($hasProductSku) {
+                    $addLike($sq, 'sku', true);
+                }
+                if ($hasProductBarcode) {
+                    $addLike($sq, 'barcode', true);
+                }
+                if ($hasProductAltName) {
+                    $addLike($sq, 'alternative_name', true);
+                }
+                if ($hasProductBrand) {
+                    $addLike($sq, 'brand_name', true);
+                }
+                $addLike($sq, 'category_name', true);
+                if (!empty($varProductIds)) {
+                    foreach (array_chunk($varProductIds, 1000) as $pidChunk) {
+                        $sq->orWhereIn('id', $pidChunk);
+                    }
+                }
+            });
+        }
+
+        $matchedIds = $prodQ->limit($idCap + 1)->pluck('id')->map(fn($v) => (int)$v)->all();
+        if (count($matchedIds) > $idCap) {
+            return null;
+        }
+
+        // Also include historical sale_items matches (for hard-deleted or renamed products) when no category filter
+        if ($hasSearch && !$hasCategory && !empty($tokens)) {
+            $siMatchQ = DB::table('sale_items');
+            foreach ($tokens as $token) {
+                $hasSpecialLike = strpbrk($token, '%_\\') !== false;
+                $escaped = $hasSpecialLike
+                    ? str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $token)
+                    : $token;
+                $likeParam = "%{$escaped}%";
+                $siMatchQ->where(function ($sq) use ($hasSpecialLike, $likeParam) {
+                    if ($hasSpecialLike) {
+                        $sq->whereRaw("product_name LIKE ? ESCAPE '!'", [$likeParam])
+                           ->orWhereRaw("product_code LIKE ? ESCAPE '!'", [$likeParam]);
+                    } else {
+                        $sq->where('product_name', 'like', $likeParam)
+                           ->orWhere('product_code', 'like', $likeParam);
+                    }
+                });
+            }
+            $siIds = $siMatchQ->distinct()->limit($idCap + 1)->pluck('product_id')->map(fn($v) => (int)$v)->all();
+            if (!empty($siIds)) {
+                $matchedIds = array_values(array_unique(array_merge($matchedIds, $siIds)));
+                if (count($matchedIds) > $idCap) {
+                    return null;
+                }
+            }
+        }
+
+        return array_values(array_filter($matchedIds, fn($id) => $id > 0));
     }
 
     public function topSellingReport(Request $request)
@@ -6314,7 +7809,7 @@ class ReportController extends Controller
             $warehouse = 'All';
         }
         $warehouseIdResolved = ($warehouse !== 'All' && !empty($warehouse)) ? $this->resolveWarehouseIdParam((string)$warehouse) : null;
-        $category = $request->input('category_name', 'All');
+        $category = (string)($request->input('category_name') ?? $request->input('category') ?? 'All');
         $startDate = $request->input('start_date');
         $endDate = $request->input('end_date');
         $search = trim((string)$request->input('search', ''));
@@ -6328,12 +7823,58 @@ class ReportController extends Controller
             return $this->noStoreJson(['status' => 'error', 'message' => 'Unauthorized warehouse access.'], 403);
         }
 
+        $isSqlite = DB::connection()->getDriverName() === 'sqlite';
+        $idCap = $isSqlite ? 400 : 5000;
+        $hasProductBarcode = $accounting->schemaHasColumn('products', 'barcode');
+        $hasCategoryFilter = ($category !== 'All' && !empty($category));
+        $hasSearchFilter = !empty($search);
+
+        // Pre-resolve matching product_ids when search/category is active so sale_items & sale_return_items use product_id indexes directly
+        $matchedProductIds = ($hasCategoryFilter || $hasSearchFilter)
+            ? $this->resolveTopSellingMatchingProductIds($search, $category, $idCap)
+            : null;
+
+        if ($matchedProductIds !== null && empty($matchedProductIds)) {
+            return $this->noStoreJson([
+                'status' => 'success',
+                'data' => [],
+                'summary' => [
+                    'total_products' => 0,
+                    'total_revenue' => 0.0,
+                    'total_quantity' => 0.0,
+                    'average_revenue' => 0.0,
+                    'cross_period_return_adjustment_qty' => 0.0,
+                    'cross_period_return_adjustment_revenue' => 0.0,
+                    'reconciled_net_quantity' => 0.0,
+                    'reconciled_net_revenue' => 0.0,
+                ],
+                'pagination' => [
+                    'current_page' => $page,
+                    'per_page' => $perPage,
+                    'total' => 0,
+                    'last_page' => 1,
+                    'has_more' => false,
+                ],
+            ]);
+        }
+
+        $matchedProductSet = $matchedProductIds !== null ? array_fill_keys($matchedProductIds, true) : null;
+        $needsSqlProductFilter = ($matchedProductIds === null) && ($hasCategoryFilter || $hasSearchFilter);
+
+        $salesNoNullWh = ($warehouse !== 'All' && !empty($warehouse) && $warehouseIdResolved !== null)
+            ? !$this->tableHasNullWarehouseId('sales')
+            : false;
+        $srNoNullWh = ($warehouse !== 'All' && !empty($warehouse) && $warehouseIdResolved !== null)
+            ? !$this->tableHasNullWarehouseId('sale_returns')
+            : false;
+
         $saleBaseQtySql = 'COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1))';
         $hasPointsDiscountCol = $accounting->schemaHasColumn('sales', 'points_discount');
         $orderDiscSql = $hasPointsDiscountCol
             ? '(COALESCE(sales.discount, 0) + COALESCE(sales.points_discount, 0))'
             : 'COALESCE(sales.discount, 0)';
-        $netSaleRevSql = "(COALESCE(sale_items.subtotal, 0) - COALESCE(sale_items.tax, 0) - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
+        $topEmbeddedLineTaxSql = $this->embeddedSaleItemTaxSql('sale_items', 'sales');
+        $netSaleRevSql = "(COALESCE(sale_items.subtotal, 0) - {$topEmbeddedLineTaxSql} - (CASE WHEN COALESCE(sales.subtotal, 0) > 0 THEN {$orderDiscSql} * ((COALESCE(sale_items.subtotal, 0) * 1.0) / sales.subtotal) ELSE 0 END))";
 
         $salesAgg = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id');
@@ -6341,15 +7882,19 @@ class ReportController extends Controller
         if (!empty($allowedOutlets)) {
             $salesAgg->whereIn('sales.warehouse_id', $allowedOutlets);
         }
-        if ($warehouse !== 'All' && !empty($warehouse)) {
-            $salesAgg->where(function ($q) use ($warehouse, $warehouseIdResolved) {
-                $q->where('sales.warehouse_name', $warehouse);
-                if ($warehouseIdResolved !== null) {
-                    $q->orWhere('sales.warehouse_id', $warehouseIdResolved);
-                }
-            });
-        }
+        $this->applyCoverAwareWarehouseFilter($salesAgg, (string)$warehouse, $warehouseIdResolved, $salesNoNullWh, 'sales.warehouse_name', 'sales.warehouse_id');
         $this->applyReportDateRange($salesAgg, $startDate, $endDate, 'sales.date');
+        if ($matchedProductIds !== null) {
+            if (count($matchedProductIds) <= 1000) {
+                $salesAgg->whereIn('sale_items.product_id', $matchedProductIds);
+            } else {
+                $salesAgg->where(function ($mq) use ($matchedProductIds) {
+                    foreach (array_chunk($matchedProductIds, 1000) as $chunk) {
+                        $mq->orWhereIn('sale_items.product_id', $chunk);
+                    }
+                });
+            }
+        }
         $uncostedQtySql = "CASE WHEN COALESCE(sale_items.total_cogs, 0) = 0 AND COALESCE(sale_items.base_unit_cost, 0) = 0 THEN {$saleBaseQtySql} ELSE 0 END";
         $salesAggSelect = [
             'sale_items.product_id',
@@ -6358,227 +7903,345 @@ class ReportController extends Controller
             DB::raw("COALESCE(SUM(COALESCE(NULLIF(sale_items.total_cogs, 0), NULLIF(sale_items.base_unit_cost, 0) * ({$saleBaseQtySql}), 0)), 0) as total_sales_cogs"),
             DB::raw("COALESCE(SUM({$uncostedQtySql}), 0) as uncosted_qty"),
         ];
-        if (!empty($search)) {
+        if ($needsSqlProductFilter && $hasSearchFilter) {
             $salesAggSelect[] = DB::raw('MIN(sale_items.product_name) as si_product_name');
             $salesAggSelect[] = DB::raw('MIN(sale_items.product_code) as si_product_code');
         }
         $salesAgg->select($salesAggSelect)->groupBy('sale_items.product_id');
 
-        $query = DB::query()
-            ->fromSub($salesAgg, 'sa')
-            ->leftJoin('products', 'sa.product_id', '=', 'products.id');
-
-        // Scope displayed stock_quantity to selected warehouse / RBAC outlets when active
         $useWhStock = ($warehouseIdResolved !== null || !empty($allowedOutlets));
-        if ($useWhStock) {
-            $sbSub = DB::table('stock_balances')
-                ->select(['product_id', DB::raw('SUM(quantity) as wh_stock')])
-                ->groupBy('product_id');
-            if ($warehouseIdResolved !== null) {
-                $sbSub->where('warehouse_id', $warehouseIdResolved);
-            } elseif (!empty($allowedOutlets)) {
-                $sbSub->whereIn('warehouse_id', $allowedOutlets);
-            }
-            $query->leftJoinSub($sbSub, 'wh_sb', fn($j) => $j->on('wh_sb.product_id', '=', 'sa.product_id'));
-        }
 
-        $query->when($category !== 'All' && !empty($category), function ($q) use ($category) {
-                $q->where('products.category_name', $category);
-            })
-            ->when(!empty($search), function ($q) use ($search) {
-                $q->where(function ($sq) use ($search) {
-                    $sq->where('products.name', 'like', "%{$search}%")
-                       ->orWhere('products.code', 'like', "%{$search}%")
-                       ->orWhere('products.alternative_name', 'like', "%{$search}%")
-                       ->orWhere('products.brand_name', 'like', "%{$search}%")
-                       ->orWhere('products.category_name', 'like', "%{$search}%")
-                       ->orWhere('sa.si_product_name', 'like', "%{$search}%")
-                       ->orWhere('sa.si_product_code', 'like', "%{$search}%");
-                });
-            });
-
-        $stockSelect = $useWhStock
-            ? DB::raw('COALESCE(wh_sb.wh_stock, 0) as resolved_stock_quantity')
-            : DB::raw('COALESCE(products.stock_quantity, 0) as resolved_stock_quantity');
-
-        // Deduct active completed Sale Returns (tax-exclusive, discount-prorated, FIFO/catalog COGS) before sorting & pagination
+        // Deduct active completed Sale Returns using covering SQL index on sale_return_items (with JSON fallback only for unsynced rows)
         $retByProd = [];
-        $retCogsByProd = [];
-        $srclByRetAndProd = [];
-        $hasSrclTop = $accounting->schemaHasTable('sale_return_cost_layers') && DB::table('sale_return_cost_layers')->exists();
-        if ($hasSrclTop) {
-            $srclTopQ = DB::table('sale_return_cost_layers')
-                ->join('sale_returns', 'sale_return_cost_layers.sale_return_id', '=', 'sale_returns.id');
-            $this->applyActiveDocumentFilter($srclTopQ, 'sale_returns.status');
-            if (!empty($allowedOutlets)) {
-                $srclTopQ->whereIn('sale_returns.warehouse_id', $allowedOutlets);
-            }
-            if ($warehouse !== 'All' && !empty($warehouse)) {
-                $srclTopQ->where(function ($q) use ($warehouse, $warehouseIdResolved) {
-                    $q->where('sale_returns.warehouse_name', $warehouse);
-                    if ($warehouseIdResolved !== null) {
-                        $q->orWhere('sale_returns.warehouse_id', $warehouseIdResolved);
+        $hasReturnItemsTable = $accounting->schemaHasTable('sale_return_items')
+            && $accounting->schemaHasColumn('sale_returns', 'has_return_items');
+        $srHasUnsyncedItems = !$hasReturnItemsTable
+            || DB::table('sale_returns')
+                ->where(function ($q) {
+                    $q->whereNull('has_return_items')->orWhere('has_return_items', 0);
+                })
+                ->limit(1)
+                ->exists();
+
+        if ($accounting->schemaHasTable('sale_returns')) {
+            if ($hasReturnItemsTable) {
+                $usePidFirstSri = ($matchedProductIds !== null && count($matchedProductIds) <= 500);
+                $srCoverEligible = !$usePidFirstSri && ($warehouse === 'All' || empty($warehouse) || ($srNoNullWh && $warehouseIdResolved !== null));
+                $sriQ = DB::table($this->tableWithCoverIndex('sale_returns', 'sr', 'idx_sr_top_cover', $srCoverEligible))
+                    ->join(
+                        $this->tableWithCoverIndex('sale_return_items', 'sri', 'idx_sri_sr_prod_qty_rev', !$usePidFirstSri),
+                        'sri.sale_return_id',
+                        '=',
+                        'sr.id'
+                    )
+                    ->where('sr.has_return_items', 1);
+                $this->applyActiveDocumentFilter($sriQ, 'sr.status');
+                if (!empty($allowedOutlets)) {
+                    $sriQ->whereIn('sr.warehouse_id', $allowedOutlets);
+                }
+                $this->applyCoverAwareWarehouseFilter($sriQ, (string)$warehouse, $warehouseIdResolved, $srNoNullWh, 'sr.warehouse_name', 'sr.warehouse_id');
+                $this->applyReportDateRange($sriQ, $startDate, $endDate, 'sr.date');
+                if ($matchedProductIds !== null) {
+                    if (count($matchedProductIds) <= 1000) {
+                        $sriQ->whereIn('sri.product_id', $matchedProductIds);
+                    } else {
+                        $sriQ->where(function ($mq) use ($matchedProductIds) {
+                            foreach (array_chunk($matchedProductIds, 1000) as $chunk) {
+                                $mq->orWhereIn('sri.product_id', $chunk);
+                            }
+                        });
                     }
-                });
+                }
+                $sriQ->select(
+                    'sri.product_id',
+                    DB::raw('COALESCE(SUM(sri.base_quantity), 0) as ret_qty'),
+                    DB::raw('COALESCE(SUM(sri.net_revenue), 0) as ret_rev')
+                )->groupBy('sri.product_id');
+                if (!$isSqlite) {
+                    $sriQ->orderByRaw('NULL');
+                }
+                foreach ($sriQ->get() as $sriRow) {
+                    $rPid = (int)$sriRow->product_id;
+                    if ($rPid <= 0) {
+                        continue;
+                    }
+                    $retByProd[$rPid] = [
+                        'qty' => (float)$sriRow->ret_qty,
+                        'rev' => (float)$sriRow->ret_rev,
+                    ];
+                }
             }
-            $this->applyReportDateRange($srclTopQ, $startDate, $endDate, 'sale_returns.date');
-            foreach ($srclTopQ->select(
-                'sale_return_cost_layers.sale_return_id',
-                'sale_return_cost_layers.product_id',
-                DB::raw('SUM(sale_return_cost_layers.total_cost) as ret_cogs')
-            )->groupBy('sale_return_cost_layers.sale_return_id', 'sale_return_cost_layers.product_id')->get() as $clRow) {
-                $rid = (int)$clRow->sale_return_id;
-                $pid = (int)$clRow->product_id;
-                $rc = (float)$clRow->ret_cogs;
-                $srclByRetAndProd[$rid][$pid] = ($srclByRetAndProd[$rid][$pid] ?? 0.0) + $rc;
-                $retCogsByProd[$pid] = ($retCogsByProd[$pid] ?? 0.0) + $rc;
+
+            if ($srHasUnsyncedItems) {
+                $srQ = DB::table('sale_returns')
+                    ->whereNotNull('items_payload')
+                    ->where('items_payload', '!=', '')
+                    ->where('items_payload', '!=', '[]');
+                if ($hasReturnItemsTable) {
+                    $srQ->where(function ($q) {
+                        $q->whereNull('has_return_items')->orWhere('has_return_items', 0);
+                    });
+                }
+                $this->applyActiveDocumentFilter($srQ, 'status');
+                if (!empty($allowedOutlets)) {
+                    $srQ->whereIn('warehouse_id', $allowedOutlets);
+                }
+                $this->applyCoverAwareWarehouseFilter($srQ, (string)$warehouse, $warehouseIdResolved, $srNoNullWh, 'warehouse_name', 'warehouse_id');
+                $this->applyReportDateRange($srQ, $startDate, $endDate, 'date');
+                $srTopCols = ['id', 'subtotal', 'discount', 'tax_amount', 'tax_rate', 'items_payload'];
+                if ($accounting->schemaHasColumn('sale_returns', 'points_discount')) {
+                    $srTopCols[] = 'points_discount';
+                }
+                foreach ($srQ->select($srTopCols)->cursor() as $srRow) {
+                    $srItems = json_decode((string)$srRow->items_payload, true);
+                    if (!is_array($srItems) || empty($srItems)) {
+                        continue;
+                    }
+                    $rSub = (float)($srRow->subtotal ?? 0);
+                    $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
+                    $rTax = (float)($srRow->tax_amount ?? 0);
+                    $rTaxRate = (float)($srRow->tax_rate ?? 0);
+                    $effRSub = \App\Models\SaleReturn::computeEffectiveHeaderSubtotal($srItems, $rSub);
+                    foreach ($srItems as $ri) {
+                        if (!is_array($ri)) {
+                            continue;
+                        }
+                        $m = \App\Models\SaleReturn::parseReturnItemMetrics($ri, $effRSub, $rDisc, $rTax, $rSub, $rTaxRate);
+                        if ($m === null) {
+                            continue;
+                        }
+                        $pid = $m['product_id'];
+                        if ($matchedProductSet !== null && !isset($matchedProductSet[$pid])) {
+                            continue;
+                        }
+                        if (!isset($retByProd[$pid])) {
+                            $retByProd[$pid] = ['qty' => 0.0, 'rev' => 0.0];
+                        }
+                        $retByProd[$pid]['qty'] += $m['base_quantity'];
+                        $retByProd[$pid]['rev'] += $m['net_revenue'];
+                    }
+                }
             }
         }
 
-        $srQ = DB::table('sale_returns')
-            ->whereNotNull('items_payload')
-            ->where('items_payload', '!=', '')
-            ->where('items_payload', '!=', '[]');
-        $this->applyActiveDocumentFilter($srQ, 'status');
-        if (!empty($allowedOutlets)) {
-            $srQ->whereIn('warehouse_id', $allowedOutlets);
-        }
-        if ($warehouse !== 'All' && !empty($warehouse)) {
-            $srQ->where(function ($q) use ($warehouse, $warehouseIdResolved) {
-                $q->where('warehouse_name', $warehouse);
-                if ($warehouseIdResolved !== null) {
-                    $q->orWhere('warehouse_id', $warehouseIdResolved);
-                }
-            });
-        }
-        $this->applyReportDateRange($srQ, $startDate, $endDate, 'date');
-        $srTopCols = ['id', 'subtotal', 'discount', 'items_payload'];
-        if ($accounting->schemaHasColumn('sale_returns', 'return_cost_total')) {
-            $srTopCols[] = 'return_cost_total';
-        }
-        if ($accounting->schemaHasColumn('sale_returns', 'points_discount')) {
-            $srTopCols[] = 'points_discount';
-        }
-        $unlayeredRetQtyTop = [];
-        $unlayeredRetVarQtyTop = [];
-        foreach ($srQ->select($srTopCols)->cursor() as $srRow) {
-            $srItems = json_decode((string)$srRow->items_payload, true);
-            if (!is_array($srItems)) {
-                continue;
+        // Hydration-only return COGS resolver (runs ONLY for <= 50 page products that actually have returns and only when caller can view cost)
+        $resolveReturnCogsForPids = function (array $returnedPids) use (
+            $accounting,
+            $allowedOutlets,
+            $warehouse,
+            $warehouseIdResolved,
+            $srNoNullWh,
+            $startDate,
+            $endDate,
+            $hasReturnItemsTable,
+            $srHasUnsyncedItems
+        ): array {
+            if (empty($returnedPids)) {
+                return [];
             }
-            $rId = (int)$srRow->id;
-            $rSub = (float)($srRow->subtotal ?? 0);
-            $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
-            $rCostTotal = (float)($srRow->return_cost_total ?? 0);
-            foreach ($srItems as $ri) {
-                $pid = isset($ri['product_id']) ? (int)$ri['product_id'] : 0;
-                if ($pid <= 0) {
-                    continue;
-                }
-                $vid = !empty($ri['product_variant_id']) ? (int)$ri['product_variant_id'] : 0;
-                $qty = (float)($ri['quantity'] ?? 0);
-                $convRate = (float)($ri['conversion_rate'] ?? 1.0);
-                if ($convRate <= 0) {
-                    $convRate = 1.0;
-                }
-                $baseQty = (float)($ri['base_quantity'] ?? 0);
-                if ($baseQty <= 0) {
-                    $baseQty = $qty * $convRate;
-                }
-                $sub = (float)($ri['subtotal'] ?? ($qty * (float)($ri['unit_price'] ?? 0)));
-                $lTax = (float)($ri['tax'] ?? 0);
-                $discShare = $rSub > 0.0001 ? ($rDisc * ($sub / $rSub)) : 0.0;
-                $netRev = max(0.0, $sub - $lTax - $discShare);
-                if (!isset($retByProd[$pid])) {
-                    $retByProd[$pid] = ['qty' => 0.0, 'rev' => 0.0];
-                }
-                $retByProd[$pid]['qty'] += $baseQty;
-                $retByProd[$pid]['rev'] += $netRev;
+            $returnedPids = array_values(array_unique(array_map('intval', $returnedPids)));
+            $returnedPidSet = array_fill_keys($returnedPids, true);
+            $retCogsByPid = [];
+            $srclByRetAndProd = [];
 
-                if (!isset($srclByRetAndProd[$rId][$pid])) {
-                    $itemTotalCost = (float)($ri['total_cost'] ?? 0);
-                    $itemBaseUnitCost = (float)($ri['base_unit_cost'] ?? 0);
-                    $itemUnitCost = (float)($ri['unit_cost'] ?? $ri['cost_price'] ?? 0);
-                    if ($itemTotalCost > 0) {
-                        $retCogsByProd[$pid] = ($retCogsByProd[$pid] ?? 0.0) + $itemTotalCost;
-                    } elseif ($itemBaseUnitCost > 0) {
-                        $retCogsByProd[$pid] = ($retCogsByProd[$pid] ?? 0.0) + ($baseQty * $itemBaseUnitCost);
-                    } elseif ($itemUnitCost > 0) {
-                        $retCogsByProd[$pid] = ($retCogsByProd[$pid] ?? 0.0) + ($qty * $itemUnitCost);
-                    } elseif ($rCostTotal > 0 && $rSub > 0.0001) {
-                        $retCogsByProd[$pid] = ($retCogsByProd[$pid] ?? 0.0) + ($rCostTotal * ($sub / $rSub));
-                    } elseif ($baseQty > 0) {
-                        if ($vid > 0) {
-                            $unlayeredRetVarQtyTop[$vid] = [
-                                'pid' => $pid,
-                                'qty' => ($unlayeredRetVarQtyTop[$vid]['qty'] ?? 0.0) + $baseQty,
-                            ];
+            if ($accounting->schemaHasTable('sale_return_cost_layers')) {
+                $srclQ = DB::table('sale_return_cost_layers')
+                    ->join('sale_returns', 'sale_return_cost_layers.sale_return_id', '=', 'sale_returns.id')
+                    ->whereIn('sale_return_cost_layers.product_id', $returnedPids);
+                $this->applyActiveDocumentFilter($srclQ, 'sale_returns.status');
+                if (!empty($allowedOutlets)) {
+                    $srclQ->whereIn('sale_returns.warehouse_id', $allowedOutlets);
+                }
+                $this->applyCoverAwareWarehouseFilter($srclQ, (string)$warehouse, $warehouseIdResolved, $srNoNullWh, 'sale_returns.warehouse_name', 'sale_returns.warehouse_id');
+                $this->applyReportDateRange($srclQ, $startDate, $endDate, 'sale_returns.date');
+                foreach ($srclQ->select(
+                    'sale_return_cost_layers.sale_return_id',
+                    'sale_return_cost_layers.product_id',
+                    DB::raw('SUM(sale_return_cost_layers.total_cost) as ret_cogs')
+                )->groupBy('sale_return_cost_layers.sale_return_id', 'sale_return_cost_layers.product_id')->get() as $clRow) {
+                    $rid = (int)$clRow->sale_return_id;
+                    $pid = (int)$clRow->product_id;
+                    $rc = (float)$clRow->ret_cogs;
+                    $srclByRetAndProd[$rid][$pid] = ($srclByRetAndProd[$rid][$pid] ?? 0.0) + $rc;
+                    $retCogsByPid[$pid] = ($retCogsByPid[$pid] ?? 0.0) + $rc;
+                }
+            }
+
+            // Identify ONLY sale returns for these page products that lack a cost layer (0 rows on properly cost-layered DBs!)
+            $unlayeredSrIds = [];
+            if ($hasReturnItemsTable) {
+                $sriRefQ = DB::table('sale_return_items as sri')
+                    ->join('sale_returns as sr', 'sr.id', '=', 'sri.sale_return_id')
+                    ->where('sr.has_return_items', 1)
+                    ->whereIn('sri.product_id', $returnedPids);
+                $this->applyActiveDocumentFilter($sriRefQ, 'sr.status');
+                if (!empty($allowedOutlets)) {
+                    $sriRefQ->whereIn('sr.warehouse_id', $allowedOutlets);
+                }
+                $this->applyCoverAwareWarehouseFilter($sriRefQ, (string)$warehouse, $warehouseIdResolved, $srNoNullWh, 'sr.warehouse_name', 'sr.warehouse_id');
+                $this->applyReportDateRange($sriRefQ, $startDate, $endDate, 'sr.date');
+                foreach ($sriRefQ->select('sri.sale_return_id', 'sri.product_id')->distinct()->get() as $ref) {
+                    $rid = (int)$ref->sale_return_id;
+                    $pid = (int)$ref->product_id;
+                    if (!isset($srclByRetAndProd[$rid][$pid])) {
+                        $unlayeredSrIds[$rid] = true;
+                    }
+                }
+            }
+
+            if (!empty($unlayeredSrIds) || $srHasUnsyncedItems) {
+                $srFallbackQ = DB::table('sale_returns')
+                    ->whereNotNull('items_payload')
+                    ->where('items_payload', '!=', '')
+                    ->where('items_payload', '!=', '[]');
+                $this->applyActiveDocumentFilter($srFallbackQ, 'status');
+                if (!empty($allowedOutlets)) {
+                    $srFallbackQ->whereIn('warehouse_id', $allowedOutlets);
+                }
+                $this->applyCoverAwareWarehouseFilter($srFallbackQ, (string)$warehouse, $warehouseIdResolved, $srNoNullWh, 'warehouse_name', 'warehouse_id');
+                $this->applyReportDateRange($srFallbackQ, $startDate, $endDate, 'date');
+                if ($hasReturnItemsTable) {
+                    $idsList = array_keys($unlayeredSrIds);
+                    $srFallbackQ->where(function ($q) use ($idsList, $srHasUnsyncedItems) {
+                        if (!empty($idsList)) {
+                            $q->whereIn('id', $idsList);
+                        }
+                        if ($srHasUnsyncedItems) {
+                            $method = !empty($idsList) ? 'orWhere' : 'where';
+                            $q->$method(function ($uq) {
+                                $uq->whereNull('has_return_items')->orWhere('has_return_items', 0);
+                            });
+                        }
+                    });
+                }
+
+                $srCols = ['id', 'subtotal', 'discount', 'tax_amount', 'tax_rate', 'items_payload'];
+                if ($accounting->schemaHasColumn('sale_returns', 'return_cost_total')) {
+                    $srCols[] = 'return_cost_total';
+                }
+                if ($accounting->schemaHasColumn('sale_returns', 'points_discount')) {
+                    $srCols[] = 'points_discount';
+                }
+                $unlayeredVarQty = [];
+                $unlayeredProdQty = [];
+                foreach ($srFallbackQ->select($srCols)->cursor() as $srRow) {
+                    $srItems = json_decode((string)$srRow->items_payload, true);
+                    if (!is_array($srItems) || empty($srItems)) {
+                        continue;
+                    }
+                    $rId = (int)$srRow->id;
+                    $rSub = (float)($srRow->subtotal ?? 0);
+                    $rDisc = (float)($srRow->discount ?? 0) + (float)($srRow->points_discount ?? 0);
+                    $rTax = (float)($srRow->tax_amount ?? 0);
+                    $rTaxRate = (float)($srRow->tax_rate ?? 0);
+                    $rCostTotal = (float)($srRow->return_cost_total ?? 0);
+                    $effRSub = \App\Models\SaleReturn::computeEffectiveHeaderSubtotal($srItems, $rSub);
+                    foreach ($srItems as $ri) {
+                        if (!is_array($ri)) {
+                            continue;
+                        }
+                        $m = \App\Models\SaleReturn::parseReturnItemMetrics($ri, $effRSub, $rDisc, $rTax, $rSub, $rTaxRate);
+                        if ($m === null) {
+                            continue;
+                        }
+                        $pid = $m['product_id'];
+                        if (!isset($returnedPidSet[$pid]) || isset($srclByRetAndProd[$rId][$pid])) {
+                            continue;
+                        }
+                        $vid = (int)($m['product_variant_id'] ?? 0);
+                        $qty = (float)($ri['quantity'] ?? 0);
+                        $baseQty = $m['base_quantity'];
+                        $sub = $m['line_subtotal'];
+                        $itemTotalCost = (float)($ri['total_cost'] ?? 0);
+                        $itemBaseUnitCost = (float)($ri['base_unit_cost'] ?? 0);
+                        $itemUnitCost = (float)($ri['unit_cost'] ?? $ri['cost_price'] ?? 0);
+                        if ($itemTotalCost > 0) {
+                            $retCogsByPid[$pid] = ($retCogsByPid[$pid] ?? 0.0) + $itemTotalCost;
+                        } elseif ($itemBaseUnitCost > 0) {
+                            $retCogsByPid[$pid] = ($retCogsByPid[$pid] ?? 0.0) + ($baseQty * $itemBaseUnitCost);
+                        } elseif ($itemUnitCost > 0) {
+                            $retCogsByPid[$pid] = ($retCogsByPid[$pid] ?? 0.0) + ($qty * $itemUnitCost);
+                        } elseif ($rCostTotal > 0 && $effRSub > 0.0001) {
+                            $retCogsByPid[$pid] = ($retCogsByPid[$pid] ?? 0.0) + ($rCostTotal * ($sub / $effRSub));
+                        } elseif ($baseQty > 0) {
+                            if ($vid > 0) {
+                                $unlayeredVarQty[$vid] = [
+                                    'pid' => $pid,
+                                    'qty' => ($unlayeredVarQty[$vid]['qty'] ?? 0.0) + $baseQty,
+                                ];
+                            } else {
+                                $unlayeredProdQty[$pid] = ($unlayeredProdQty[$pid] ?? 0.0) + $baseQty;
+                            }
+                        }
+                    }
+                }
+                if (!empty($unlayeredVarQty)) {
+                    $varCostMap = [];
+                    if ($accounting->schemaHasTable('product_variants')) {
+                        foreach (array_chunk(array_keys($unlayeredVarQty), 400) as $vChunk) {
+                            foreach (DB::table('product_variants')->whereIn('id', $vChunk)->pluck('cost_price', 'id') as $kVid => $vCost) {
+                                if ((float)$vCost > 0) {
+                                    $varCostMap[(int)$kVid] = (float)$vCost;
+                                }
+                            }
+                        }
+                    }
+                    foreach ($unlayeredVarQty as $kVid => $vInfo) {
+                        $vPid = (int)$vInfo['pid'];
+                        $vQty = (float)$vInfo['qty'];
+                        if (isset($varCostMap[$kVid])) {
+                            $retCogsByPid[$vPid] = ($retCogsByPid[$vPid] ?? 0.0) + ($vQty * $varCostMap[$kVid]);
                         } else {
-                            $unlayeredRetQtyTop[$pid] = ($unlayeredRetQtyTop[$pid] ?? 0.0) + $baseQty;
+                            $unlayeredProdQty[$vPid] = ($unlayeredProdQty[$vPid] ?? 0.0) + $vQty;
+                        }
+                    }
+                }
+                if (!empty($unlayeredProdQty)) {
+                    foreach (array_chunk(array_keys($unlayeredProdQty), 400) as $idChunk) {
+                        foreach (DB::table('products')
+                            ->whereIn('id', $idChunk)
+                            ->selectRaw('id, COALESCE(NULLIF(cost_price, 0), NULLIF(purchase_price, 0), 0) as u_cost')
+                            ->pluck('u_cost', 'id') as $uPid => $uCost) {
+                            $retCogsByPid[(int)$uPid] = ($retCogsByPid[(int)$uPid] ?? 0.0)
+                                + ($unlayeredProdQty[(int)$uPid] * (float)$uCost);
                         }
                     }
                 }
             }
-        }
-        if (!empty($unlayeredRetVarQtyTop)) {
-            $varCostMapTop = [];
-            if ($accounting->schemaHasTable('product_variants')) {
-                foreach (array_chunk(array_keys($unlayeredRetVarQtyTop), 400) as $vChunk) {
-                    foreach (DB::table('product_variants')->whereIn('id', $vChunk)->pluck('cost_price', 'id') as $kVid => $vCost) {
-                        if ((float)$vCost > 0) {
-                            $varCostMapTop[(int)$kVid] = (float)$vCost;
-                        }
-                    }
-                }
-            }
-            foreach ($unlayeredRetVarQtyTop as $kVid => $vInfo) {
-                $vPid = (int)$vInfo['pid'];
-                $vQty = (float)$vInfo['qty'];
-                if (isset($varCostMapTop[$kVid])) {
-                    $retCogsByProd[$vPid] = ($retCogsByProd[$vPid] ?? 0.0) + ($vQty * $varCostMapTop[$kVid]);
-                } else {
-                    $unlayeredRetQtyTop[$vPid] = ($unlayeredRetQtyTop[$vPid] ?? 0.0) + $vQty;
-                }
-            }
-        }
-        if (!empty($unlayeredRetQtyTop)) {
-            foreach (array_chunk(array_keys($unlayeredRetQtyTop), 400) as $idChunk) {
-                foreach (DB::table('products')
-                    ->whereIn('id', $idChunk)
-                    ->selectRaw('id, COALESCE(NULLIF(cost_price, 0), NULLIF(purchase_price, 0), 0) as u_cost')
-                    ->pluck('u_cost', 'id') as $uPid => $uCost) {
-                    $retCogsByProd[(int)$uPid] = ($retCogsByProd[(int)$uPid] ?? 0.0)
-                        + ($unlayeredRetQtyTop[(int)$uPid] * (float)$uCost);
-                }
-            }
-        }
 
-        $selectColumns = [
-            'sa.product_id',
-            !empty($search)
-                ? DB::raw("COALESCE(NULLIF(products.name, ''), NULLIF(sa.si_product_name, ''), 'Product') as product_name")
-                : DB::raw("COALESCE(NULLIF(products.name, ''), '') as product_name"),
-            !empty($search)
-                ? DB::raw("COALESCE(NULLIF(products.code, ''), NULLIF(sa.si_product_code, ''), '') as product_code")
-                : DB::raw("COALESCE(NULLIF(products.code, ''), '') as product_code"),
-            'products.code as master_code',
-            'products.alternative_name',
-            'products.brand_name',
-            'products.category_name',
-            DB::raw('COALESCE(NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0) as master_cost_price'),
-            DB::raw('COALESCE(NULLIF(products.retail_price, 0), NULLIF(products.selling_price, 0), 0) as master_retail_price'),
-            $stockSelect,
-            'products.alert_quantity',
-            'products.has_variants',
-            'products.image_url',
-            'sa.total_sold_quantity',
-            'sa.total_sales_revenue',
-            'sa.total_sales_cogs',
-            'sa.uncosted_qty',
-        ];
+            return $retCogsByPid;
+        };
+
+        // Helper to apply SQL-level product filter ONLY when pre-resolution exceeded $idCap
+        $applyBroadProductFilter = function ($q) use ($hasCategoryFilter, $category, $hasSearchFilter, $search, $hasProductBarcode) {
+            if ($hasCategoryFilter) {
+                $q->where('products.category_name', $category);
+            }
+            if ($hasSearchFilter) {
+                $tokens = array_slice(array_values(array_unique(preg_split('/\s+/u', trim($search), -1, PREG_SPLIT_NO_EMPTY) ?: [])), 0, 5);
+                foreach ($tokens as $token) {
+                    $hasSpecialLike = strpbrk($token, '%_\\') !== false;
+                    $escaped = $hasSpecialLike ? str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $token) : $token;
+                    $likeParam = "%{$escaped}%";
+                    $q->where(function ($sq) use ($hasSpecialLike, $likeParam, $hasProductBarcode) {
+                        $cols = ['products.name', 'products.code', 'products.alternative_name', 'products.brand_name', 'products.category_name', 'sa.si_product_name', 'sa.si_product_code'];
+                        if ($hasProductBarcode) {
+                            $cols[] = 'products.barcode';
+                        }
+                        foreach ($cols as $idx => $col) {
+                            if ($hasSpecialLike) {
+                                $idx === 0 ? $sq->whereRaw("{$col} LIKE ? ESCAPE '!'", [$likeParam]) : $sq->orWhereRaw("{$col} LIKE ? ESCAPE '!'", [$likeParam]);
+                            } else {
+                                $idx === 0 ? $sq->where($col, 'like', $likeParam) : $sq->orWhere($col, 'like', $likeParam);
+                            }
+                        }
+                    });
+                }
+            }
+        };
 
         // Resolve exact uncosted variant/catalog COGS fallback ONLY for product_ids that actually have mixed uncosted lines
-        $resolveUncostedFallbackMap = function (array $productIds) use ($accounting, $allowedOutlets, $warehouse, $warehouseIdResolved, $startDate, $endDate, $saleBaseQtySql): array {
+        $resolveUncostedFallbackMap = function (array $productIds) use ($allowedOutlets, $warehouse, $warehouseIdResolved, $salesNoNullWh, $startDate, $endDate, $saleBaseQtySql): array {
             if (empty($productIds)) {
                 return [[], []];
             }
@@ -6594,14 +8257,7 @@ class ReportController extends Controller
                 if (!empty($allowedOutlets)) {
                     $uq->whereIn('sales.warehouse_id', $allowedOutlets);
                 }
-                if ($warehouse !== 'All' && !empty($warehouse)) {
-                    $uq->where(function ($q) use ($warehouse, $warehouseIdResolved) {
-                        $q->where('sales.warehouse_name', $warehouse);
-                        if ($warehouseIdResolved !== null) {
-                            $q->orWhere('sales.warehouse_id', $warehouseIdResolved);
-                        }
-                    });
-                }
+                $this->applyCoverAwareWarehouseFilter($uq, (string)$warehouse, $warehouseIdResolved, $salesNoNullWh, 'sales.warehouse_name', 'sales.warehouse_id');
                 $this->applyReportDateRange($uq, $startDate, $endDate, 'sales.date');
                 foreach ($uq->selectRaw("
                     sale_items.product_id,
@@ -6638,6 +8294,7 @@ class ReportController extends Controller
                 'name' => $p->product_name ?: 'Product',
                 'code' => $code,
                 'product_code' => $code,
+                'barcode' => (string)($p->barcode ?? ''),
                 'alternative_name' => $p->alternative_name ?? '',
                 'brand_name' => $p->brand_name ?? 'Generic',
                 'brand' => $p->brand_name ?? 'Generic',
@@ -6673,10 +8330,58 @@ class ReportController extends Controller
 
         if (empty($retByProd)) {
             // Fast SQL-level summary + LIMIT/OFFSET pagination when no matching sale returns exist
-            $countSqlQ = clone $query;
-            $countSqlQ->whereRaw('sa.total_sold_quantity > 0.0001');
+            $countSqlQ = DB::query()->fromSub($salesAgg, 'sa')->whereRaw('sa.total_sold_quantity > 0.0001');
+            if ($needsSqlProductFilter) {
+                $countSqlQ->leftJoin('products', 'sa.product_id', '=', 'products.id');
+                $applyBroadProductFilter($countSqlQ);
+            }
 
             $listSqlQ = clone $countSqlQ;
+            if (!$needsSqlProductFilter) {
+                $listSqlQ->leftJoin('products', 'sa.product_id', '=', 'products.id');
+            }
+            if ($useWhStock) {
+                $sbSub = DB::table('stock_balances')
+                    ->select(['product_id', DB::raw('SUM(quantity) as wh_stock')])
+                    ->groupBy('product_id');
+                if ($warehouseIdResolved !== null) {
+                    $sbSub->where('warehouse_id', $warehouseIdResolved);
+                } elseif (!empty($allowedOutlets)) {
+                    $sbSub->whereIn('warehouse_id', $allowedOutlets);
+                }
+                if ($matchedProductIds !== null && count($matchedProductIds) <= 1000) {
+                    $sbSub->whereIn('product_id', $matchedProductIds);
+                }
+                $listSqlQ->leftJoinSub($sbSub, 'wh_sb', fn($j) => $j->on('wh_sb.product_id', '=', 'sa.product_id'));
+                $stockSelect = DB::raw('COALESCE(wh_sb.wh_stock, 0) as resolved_stock_quantity');
+            } else {
+                $stockSelect = DB::raw('COALESCE(products.stock_quantity, 0) as resolved_stock_quantity');
+            }
+
+            $selectColumns = [
+                'sa.product_id',
+                ($needsSqlProductFilter && $hasSearchFilter)
+                    ? DB::raw("COALESCE(NULLIF(products.name, ''), NULLIF(sa.si_product_name, ''), 'Product') as product_name")
+                    : DB::raw("COALESCE(NULLIF(products.name, ''), '') as product_name"),
+                ($needsSqlProductFilter && $hasSearchFilter)
+                    ? DB::raw("COALESCE(NULLIF(products.code, ''), NULLIF(sa.si_product_code, ''), '') as product_code")
+                    : DB::raw("COALESCE(NULLIF(products.code, ''), '') as product_code"),
+                'products.code as master_code',
+                $hasProductBarcode ? 'products.barcode' : DB::raw("'' as barcode"),
+                'products.alternative_name',
+                'products.brand_name',
+                'products.category_name',
+                DB::raw('COALESCE(NULLIF(products.cost_price, 0), NULLIF(products.purchase_price, 0), 0) as master_cost_price'),
+                DB::raw('COALESCE(NULLIF(products.retail_price, 0), NULLIF(products.selling_price, 0), 0) as master_retail_price'),
+                $stockSelect,
+                'products.alert_quantity',
+                'products.has_variants',
+                'products.image_url',
+                'sa.total_sold_quantity',
+                'sa.total_sales_revenue',
+                'sa.total_sales_cogs',
+                'sa.uncosted_qty',
+            ];
             $listSqlQ->select($selectColumns);
             if ($sortBy === 'quantity') {
                 $listSqlQ->orderByDesc('sa.total_sold_quantity')->orderByDesc('sa.total_sales_revenue');
@@ -6686,8 +8391,12 @@ class ReportController extends Controller
 
             if ($topCap > 0) {
                 if (!$skipSummary) {
-                    $cappedSub = (clone $listSqlQ)
+                    $cappedSub = (clone $countSqlQ)
                         ->select(['sa.product_id', 'sa.total_sales_revenue', 'sa.total_sold_quantity'])
+                        ->when($sortBy === 'quantity',
+                            fn($q) => $q->orderByDesc('sa.total_sold_quantity')->orderByDesc('sa.total_sales_revenue'),
+                            fn($q) => $q->orderByDesc('sa.total_sales_revenue')->orderByDesc('sa.total_sold_quantity')
+                        )
                         ->limit($topCap);
                     $agg = DB::query()->fromSub($cappedSub, 'ts_cap')->selectRaw('
                         COUNT(*) as total_products,
@@ -6725,7 +8434,6 @@ class ReportController extends Controller
                 $rows = $listSqlQ->offset($offset)->limit($fetchLimit + 1)->get();
                 $hasMoreFromRows = $rows->count() > $fetchLimit;
                 $slice = $hasMoreFromRows ? $rows->slice(0, $fetchLimit) : $rows;
-                // Fallback name/code lookup only for deleted products without products row
                 $missingPids = $slice->filter(fn($r) => empty($r->product_name))->pluck('product_id')->all();
                 $fallbackByPid = [];
                 if (!empty($missingPids)) {
@@ -6741,7 +8449,9 @@ class ReportController extends Controller
                     ->pluck('product_id')
                     ->map(fn($v) => (int)$v)
                     ->all();
-                [$sliceVarCogsMap, $sliceCatalogQtyMap] = $resolveUncostedFallbackMap($uncostedSlicePids);
+                [$sliceVarCogsMap, $sliceCatalogQtyMap] = $canViewCost
+                    ? $resolveUncostedFallbackMap($uncostedSlicePids)
+                    : [[], []];
                 foreach ($slice as $p) {
                     if (empty($p->product_name) && isset($fallbackByPid[$p->product_id])) {
                         $p->product_name = $fallbackByPid[$p->product_id]->pn ?: 'Product';
@@ -6771,22 +8481,35 @@ class ReportController extends Controller
                     : (($offset + count($pagedTopProducts)) < $totalCount);
             }
         } else {
-            // Lightweight numeric-only scan to compute net qty/revenue after returns before hydrating ONLY the <= 50 page products
-            $aggRaw = (clone $query)->select([
-                'sa.product_id',
-                'sa.total_sold_quantity',
-                'sa.total_sales_revenue',
-                'sa.total_sales_cogs',
-                'sa.uncosted_qty',
-            ])->get();
+            // Pure numeric ranking scan (ZERO joins to products or stock_balances unless broad fallback needed!)
+            if ($needsSqlProductFilter) {
+                $aggQ = DB::query()
+                    ->fromSub($salesAgg, 'sa')
+                    ->leftJoin('products', 'sa.product_id', '=', 'products.id');
+                $applyBroadProductFilter($aggQ);
+                $aggRaw = $aggQ->select([
+                    'sa.product_id',
+                    'sa.total_sold_quantity',
+                    'sa.total_sales_revenue',
+                    'sa.total_sales_cogs',
+                    'sa.uncosted_qty',
+                ])->get();
+            } else {
+                $aggRaw = $salesAgg->get();
+            }
+
             $rankedTuples = [];
             $seenSalesPids = [];
+            $hadReturnPid = [];
 
             foreach ($aggRaw as $p) {
                 $pid = (int)$p->product_id;
                 $seenSalesPids[$pid] = true;
                 $retQty = $retByProd[$pid]['qty'] ?? 0.0;
                 $retRev = $retByProd[$pid]['rev'] ?? 0.0;
+                if ($retQty > 0.0001 || $retRev > 0.0001) {
+                    $hadReturnPid[$pid] = true;
+                }
                 $rawSoldQty = (float)$p->total_sold_quantity;
                 $rawSalesRev = (float)$p->total_sales_revenue;
                 $rawSalesCogs = (float)($p->total_sales_cogs ?? 0);
@@ -6814,45 +8537,8 @@ class ReportController extends Controller
                     }
                     continue;
                 }
-                $retCogs = (float)($retCogsByProd[$pid] ?? 0.0);
-                // Store raw explicit cogs, retCogs, and uncostedQty so mixed fallback is resolved accurately on hydrated page rows
-                // [0]=pid, [1]=soldQty, [2]=salesRev, [3]=rawSalesCogs, [4]=retCogs, [5]=rawSoldQty, [6]=rawUncostedQty
-                $rankedTuples[] = [$pid, $soldQty, $salesRev, $rawSalesCogs, $retCogs, $rawSoldQty, $rawUncostedQty];
-            }
-
-            // Include return-only products (returned in this period with zero gross sales in period) in cross-period reconciliation
-            if (!$skipSummary) {
-                $retOnlyPids = array_values(array_diff(array_keys($retByProd), array_keys($seenSalesPids)));
-                if (!empty($retOnlyPids)) {
-                    $retOnlyMeta = [];
-                    if (($category !== 'All' && !empty($category)) || !empty($search)) {
-                        foreach (array_chunk($retOnlyPids, 400) as $rc) {
-                            foreach (DB::table('products')->whereIn('id', $rc)->get(['id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name']) as $pm) {
-                                $retOnlyMeta[(int)$pm->id] = $pm;
-                            }
-                        }
-                    }
-                    foreach ($retOnlyPids as $rPid) {
-                        if ($category !== 'All' && !empty($category)) {
-                            $pm = $retOnlyMeta[$rPid] ?? null;
-                            if (!$pm || (string)$pm->category_name !== (string)$category) continue;
-                        }
-                        if (!empty($search)) {
-                            $pm = $retOnlyMeta[$rPid] ?? null;
-                            if (!$pm) continue;
-                            $sq = strtolower($search);
-                            if (!str_contains(strtolower((string)$pm->name), $sq)
-                                && !str_contains(strtolower((string)$pm->code), $sq)
-                                && !str_contains(strtolower((string)($pm->alternative_name ?? '')), $sq)
-                                && !str_contains(strtolower((string)($pm->brand_name ?? '')), $sq)
-                                && !str_contains(strtolower((string)($pm->category_name ?? '')), $sq)) {
-                                continue;
-                            }
-                        }
-                        $crossPeriodExcessRetQty += (float)($retByProd[$rPid]['qty'] ?? 0.0);
-                        $crossPeriodExcessRetRev += (float)($retByProd[$rPid]['rev'] ?? 0.0);
-                    }
-                }
+                // [0]=pid, [1]=soldQty, [2]=salesRev, [3]=rawSalesCogs, [4]=rawSoldQty, [5]=rawUncostedQty
+                $rankedTuples[] = [$pid, $soldQty, $salesRev, $rawSalesCogs, $rawSoldQty, $rawUncostedQty];
             }
 
             usort($rankedTuples, function ($a, $b) use ($sortBy) {
@@ -6864,9 +8550,69 @@ class ReportController extends Controller
                 return $cmp !== 0 ? $cmp : ($b[1] <=> $a[1]);
             });
 
-            if ($topCap > 0 && count($rankedTuples) > $topCap) {
+            $wasCapped = ($topCap > 0 && count($rankedTuples) > $topCap);
+            if ($wasCapped) {
                 $rankedTuples = array_slice($rankedTuples, 0, $topCap);
+                // When truncated to Top N out of a larger catalog, exclude excess returns from products ranked outside Top N
+                $crossPeriodExcessRetQty = 0.0;
+                $crossPeriodExcessRetRev = 0.0;
+            } elseif (!$skipSummary) {
+                // Include return-only products (returned in this period with zero gross sales in period) in cross-period reconciliation
+                $retOnlyPids = array_values(array_diff(array_keys($retByProd), array_keys($seenSalesPids)));
+                if (!empty($retOnlyPids)) {
+                    if ($matchedProductSet !== null || (!$hasCategoryFilter && !$hasSearchFilter)) {
+                        // Already filtered to matching product IDs (or unfiltered) -> ZERO extra DB queries!
+                        foreach ($retOnlyPids as $rPid) {
+                            $crossPeriodExcessRetQty += (float)($retByProd[$rPid]['qty'] ?? 0.0);
+                            $crossPeriodExcessRetRev += (float)($retByProd[$rPid]['rev'] ?? 0.0);
+                        }
+                    } else {
+                        // Broad fallback when > $idCap matched
+                        $retOnlyMeta = [];
+                        $cols = ['id', 'name', 'code', 'alternative_name', 'brand_name', 'category_name'];
+                        if ($hasProductBarcode) {
+                            $cols[] = 'barcode';
+                        }
+                        foreach (array_chunk($retOnlyPids, 400) as $rc) {
+                            foreach (DB::table('products')->whereIn('id', $rc)->get($cols) as $pm) {
+                                $retOnlyMeta[(int)$pm->id] = $pm;
+                            }
+                        }
+                        $searchTokensLower = $hasSearchFilter
+                            ? array_map('strtolower', array_slice(array_values(array_unique(preg_split('/\s+/u', trim($search), -1, PREG_SPLIT_NO_EMPTY) ?: [])), 0, 5))
+                            : [];
+                        foreach ($retOnlyPids as $rPid) {
+                            $pm = $retOnlyMeta[$rPid] ?? null;
+                            if ($hasCategoryFilter && (!$pm || (string)$pm->category_name !== $category)) {
+                                continue;
+                            }
+                            if (!empty($searchTokensLower)) {
+                                if (!$pm) {
+                                    continue;
+                                }
+                                $haystack = strtolower(
+                                    (string)$pm->name . ' ' . (string)$pm->code . ' ' .
+                                    (string)($pm->barcode ?? '') . ' ' . (string)($pm->alternative_name ?? '') . ' ' .
+                                    (string)($pm->brand_name ?? '') . ' ' . (string)($pm->category_name ?? '')
+                                );
+                                $allMatched = true;
+                                foreach ($searchTokensLower as $tk) {
+                                    if (!str_contains($haystack, $tk)) {
+                                        $allMatched = false;
+                                        break;
+                                    }
+                                }
+                                if (!$allMatched) {
+                                    continue;
+                                }
+                            }
+                            $crossPeriodExcessRetQty += (float)($retByProd[$rPid]['qty'] ?? 0.0);
+                            $crossPeriodExcessRetRev += (float)($retByProd[$rPid]['rev'] ?? 0.0);
+                        }
+                    }
+                }
             }
+
             if (!$skipSummary) {
                 foreach ($rankedTuples as $tp) {
                     $totalQuantity += $tp[1];
@@ -6881,7 +8627,7 @@ class ReportController extends Controller
             $pagePids = array_values(array_unique(array_column($pageTuples, 0)));
 
             if (!empty($pagePids)) {
-                // Direct PK-indexed product hydration (~2ms instead of re-running the full sales JOIN subquery!)
+                // Direct PK-indexed product hydration (~2ms)
                 $prodQ = DB::table('products')->whereIn('id', $pagePids);
                 if ($useWhStock) {
                     $sbHydrateSub = DB::table('stock_balances')
@@ -6905,6 +8651,7 @@ class ReportController extends Controller
                     'products.name as product_name',
                     'products.code as product_code',
                     'products.code as master_code',
+                    $hasProductBarcode ? 'products.barcode' : DB::raw("'' as barcode"),
                     'products.alternative_name',
                     'products.brand_name',
                     'products.category_name',
@@ -6933,6 +8680,7 @@ class ReportController extends Controller
                             'product_name' => $sf->pn ?: 'Product',
                             'product_code' => $sf->pc ?: '',
                             'master_code' => $sf->pc ?: '',
+                            'barcode' => '',
                             'alternative_name' => '',
                             'brand_name' => 'Generic',
                             'category_name' => 'General',
@@ -6947,12 +8695,22 @@ class ReportController extends Controller
                 }
 
                 $uncostedPagePids = [];
+                $returnedPagePids = [];
                 foreach ($pageTuples as $tp) {
-                    if ((float)$tp[6] > 0.0001) {
-                        $uncostedPagePids[] = (int)$tp[0];
+                    $pId = (int)$tp[0];
+                    if ((float)$tp[5] > 0.0001) {
+                        $uncostedPagePids[] = $pId;
+                    }
+                    if (isset($hadReturnPid[$pId])) {
+                        $returnedPagePids[] = $pId;
                     }
                 }
-                [$pageVarCogsMap, $pageCatalogQtyMap] = $resolveUncostedFallbackMap($uncostedPagePids);
+                [$pageVarCogsMap, $pageCatalogQtyMap] = $canViewCost
+                    ? $resolveUncostedFallbackMap($uncostedPagePids)
+                    : [[], []];
+                $pageRetCogsMap = $canViewCost
+                    ? $resolveReturnCogsForPids($returnedPagePids)
+                    : [];
 
                 foreach ($pageTuples as $tp) {
                     $pidInt = (int)$tp[0];
@@ -6961,9 +8719,9 @@ class ReportController extends Controller
                         $soldQty = (float)$tp[1];
                         $salesRev = (float)$tp[2];
                         $rawSalesCogs = (float)$tp[3];
-                        $retCogs = (float)$tp[4];
-                        $rawSoldQty = (float)$tp[5];
-                        $rawUncostedQty = (float)$tp[6];
+                        $retCogs = (float)($pageRetCogsMap[$pidInt] ?? 0.0);
+                        $rawSoldQty = (float)$tp[4];
+                        $rawUncostedQty = (float)$tp[5];
                         $masterCost = (float)($row->master_cost_price ?? 0.0);
                         $grossCogs = $rawSalesCogs;
                         if ($rawUncostedQty > 0.0001) {
@@ -7018,11 +8776,197 @@ class ReportController extends Controller
     }
 
     /**
+     * Streamed UTF-8 BOM CSV Export for Top Selling Products Report.
+     * Reuses topSellingReport() accounting engine 1:1 (exact P&L reconciliation, active filters,
+     * ranking limit, sort order, multi-token search, and RBAC outlet isolation).
+     */
+    public function exportTopSelling(Request $request)
+    {
+        $warehouseRaw = $request->input('warehouse_name')
+            ?? $request->input('warehouse')
+            ?? $request->input('warehouse_id')
+            ?? 'All';
+        $warehouse = is_scalar($warehouseRaw) && trim((string)$warehouseRaw) !== '' ? trim((string)$warehouseRaw) : 'All';
+        $warehouseIdResolved = ($warehouse !== 'All') ? $this->resolveWarehouseIdParam($warehouse) : null;
+        $allowedOutlets = $this->extractAllowedOutletIds($request);
+        if (!empty($allowedOutlets) && $warehouseIdResolved !== null && !in_array($warehouseIdResolved, $allowedOutlets, true)) {
+            return $this->noStoreJson(['status' => 'error', 'message' => 'Unauthorized warehouse access.'], 403);
+        }
+
+        $warehouseLabel = 'All Warehouses & Outlets';
+        if ($warehouseIdResolved !== null) {
+            $resolvedName = DB::table('outlets')->where('id', $warehouseIdResolved)->value('name');
+            $warehouseLabel = $resolvedName ? (string)$resolvedName : $warehouse;
+        } elseif ($warehouse !== 'All') {
+            $warehouseLabel = $warehouse;
+        }
+
+        $category = (string)($request->input('category_name') ?? $request->input('category') ?? 'All');
+        $startDate = trim((string)($request->input('start_date') ?? ''));
+        $endDate = trim((string)($request->input('end_date') ?? ''));
+        $search = trim((string)($request->input('search') ?? ''));
+        $period = trim((string)($request->input('period') ?? ''));
+
+        $baseParams = $request->query();
+        $baseParams['per_page'] = 5000;
+        $baseParams['page'] = 1;
+        $baseParams['skip_summary'] = '0';
+
+        $firstReq = Request::create('/api/reports/top-selling', 'GET', $baseParams);
+        $firstReq->setUserResolver(fn() => $request->user());
+        $firstResp = $this->topSellingReport($firstReq);
+        if ($firstResp->getStatusCode() !== 200) {
+            return $firstResp;
+        }
+
+        $firstPayload = $firstResp->getData(true);
+        $summary = $firstPayload['summary'] ?? [];
+        $allRows = is_array($firstPayload['data'] ?? null) ? $firstPayload['data'] : [];
+        $pagination = $firstPayload['pagination'] ?? [];
+        $hasMore = (bool)($pagination['has_more'] ?? false);
+        $nextPage = 2;
+        $knownTotal = (int)($pagination['total'] ?? count($allRows));
+
+        while ($hasMore && $nextPage <= 20) {
+            $nextParams = $baseParams;
+            $nextParams['page'] = $nextPage;
+            $nextParams['skip_summary'] = '1';
+            $nextParams['known_total'] = $knownTotal;
+            $nextReq = Request::create('/api/reports/top-selling', 'GET', $nextParams);
+            $nextReq->setUserResolver(fn() => $request->user());
+            $nextPayload = $this->topSellingReport($nextReq)->getData(true);
+            $pageRows = is_array($nextPayload['data'] ?? null) ? $nextPayload['data'] : [];
+            if (empty($pageRows)) {
+                break;
+            }
+            foreach ($pageRows as $pr) {
+                $allRows[] = $pr;
+            }
+            $hasMore = (bool)($nextPayload['pagination']['has_more'] ?? false);
+            $nextPage++;
+        }
+
+        $filename = 'top_selling_report_' . date('Ymd_His') . '.csv';
+        $headers = [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+            'Pragma' => 'no-cache',
+            'Cache-Control' => 'no-store, no-cache, must-revalidate, private',
+            'Expires' => '0',
+        ];
+
+        $formatMoney = static fn($n): string => number_format((float)$n, 2, '.', '');
+        $formatQty = static function ($n): string {
+            $f = (float)$n;
+            return (abs($f - round($f)) < 0.0001) ? (string)(int)round($f) : number_format($f, 2, '.', '');
+        };
+
+        $callback = function () use (
+            $allRows,
+            $summary,
+            $warehouseLabel,
+            $category,
+            $period,
+            $startDate,
+            $endDate,
+            $search,
+            $formatMoney,
+            $formatQty
+        ) {
+            $file = fopen('php://output', 'w');
+            fwrite($file, "\xEF\xBB\xBF");
+
+            // 1. Executive Metadata Header Block
+            fputcsv($file, ['Report Title', 'Top Selling Products Performance Report']);
+            fputcsv($file, ['Generated At', date('d-m-Y H:i')]);
+            fputcsv($file, ['Warehouse / Outlet', $this->escapeCsvCell($warehouseLabel)]);
+            fputcsv($file, ['Category', $this->escapeCsvCell($category !== 'All' && $category !== '' ? $category : 'All Categories')]);
+            if ($period !== '' && $period !== 'All') {
+                fputcsv($file, ['Filter Period', $this->escapeCsvCell($period)]);
+            }
+            if ($startDate !== '' || $endDate !== '') {
+                fputcsv($file, ['Date Range', ($startDate ?: 'Beginning') . ' to ' . ($endDate ?: 'Present')]);
+            }
+            if ($search !== '') {
+                fputcsv($file, ['Search Query', $this->escapeCsvCell($search)]);
+            }
+            fputcsv($file, []);
+
+            // 2. Column Headers (1:1 parity with CsvHelper.generateTopSellingReportCsv)
+            fputcsv($file, [
+                'Rank',
+                'Product Code',
+                'Product Name',
+                'Alternative Name',
+                'Category',
+                'Brand',
+                'Retail Price',
+                'Current Stock',
+                'Units Sold',
+                'Sales Revenue',
+                'Revenue Share %',
+            ]);
+
+            $totalRevenue = (float)($summary['total_revenue'] ?? 0.0);
+            if ($totalRevenue <= 0 && !empty($allRows)) {
+                foreach ($allRows as $r) {
+                    $totalRevenue += (float)($r['total_sales_revenue'] ?? 0.0);
+                }
+            }
+            $totalUnits = 0.0;
+            $rank = 1;
+
+            foreach ($allRows as $r) {
+                $soldQty = (float)($r['total_sold_quantity'] ?? 0.0);
+                $rev = (float)($r['total_sales_revenue'] ?? 0.0);
+                $totalUnits += $soldQty;
+                $sharePct = $totalRevenue > 0 ? ($rev / $totalRevenue * 100.0) : 0.0;
+
+                fputcsv($file, [
+                    (string)($rank++),
+                    $this->escapeCsvCell((string)($r['code'] ?? '')),
+                    $this->escapeCsvCell((string)($r['product_name'] ?? 'Product')),
+                    $this->escapeCsvCell((string)($r['alternative_name'] ?? '')),
+                    $this->escapeCsvCell((string)($r['category_name'] ?? 'General')),
+                    $this->escapeCsvCell((string)($r['brand_name'] ?? 'Generic')),
+                    $formatMoney($r['price'] ?? 0.0),
+                    $formatQty($r['stock_quantity'] ?? 0.0),
+                    $formatQty($soldQty),
+                    $formatMoney($rev),
+                    number_format($sharePct, 1, '.', '') . '%',
+                ]);
+            }
+
+            // 3. Totals Summary Row
+            fputcsv($file, [
+                'TOTAL',
+                count($allRows) . ' Products',
+                '—',
+                '—',
+                '—',
+                '—',
+                '—',
+                '—',
+                $formatQty($totalUnits),
+                $formatMoney($totalRevenue),
+                !empty($allRows) ? '100.0%' : '0.0%',
+            ]);
+
+            fclose($file);
+        };
+
+        return response()->stream($callback, 200, $headers);
+    }
+
+    /**
      * Profit & Loss Income Statement and Financial Ledger Analytics
      */
     public function profitLoss(Request $request)
     {
-        $warehouse = $request->query('warehouse_name', $request->query('warehouse', 'All'));
+        $warehouse = $request->query(
+            'warehouse_name',
+            $request->query('warehouse', $request->query('warehouse_id', 'All'))
+        );
         $dateFilter = $request->query('date_filter');
         $startDate = $request->query('start_date', $request->query('from_date', ''));
         $endDate = $request->query('end_date', $request->query('to_date', ''));
@@ -7031,9 +8975,8 @@ class ReportController extends Controller
             $statusFilter = 'Loss';
         }
         $search = trim($request->query('search', ''));
-        $forceRefresh = $request->boolean('force_refresh') || $request->query('force_refresh') === 'true' || $request->query('force_refresh') === '1';
 
-        // 1. Unified Period Presets Parsing (Aligned with Admin Dashboard)
+        // 1. Unified Period Presets Parsing (Aligned with Admin Dashboard, including '7_days' alias)
         if (!empty($dateFilter)) {
             switch ($dateFilter) {
                 case 'today':
@@ -7044,6 +8987,7 @@ class ReportController extends Controller
                     $startDate = Carbon::yesterday()->toDateString();
                     $endDate = Carbon::yesterday()->toDateString();
                     break;
+                case '7_days':
                 case 'last_7_days':
                     $startDate = Carbon::today()->subDays(6)->toDateString();
                     $endDate = Carbon::today()->toDateString();
@@ -7085,9 +9029,50 @@ class ReportController extends Controller
         $canViewCost = $this->accounting()->canViewCost($request);
         $allowedOutlets = $this->extractAllowedOutletIds($request);
         $warehouseId = $this->resolveWarehouseIdParam($warehouse);
+        $outletNameById = DB::table('outlets')->pluck('name', 'id')->all();
+        $whIdFilterEligible = empty($warehouse) || $warehouse === 'All' || $warehouseId !== null;
+
+        // Single roundtrip indexed metadata probe (<1 ms) checking whether any P&L table has legacy
+        // NULL warehouse_id rows (or NULL affects_pnl on stock_adjustments).
+        $nullFlags = null;
+        if ($whIdFilterEligible && !empty($outletNameById)) {
+            $nullFlags = DB::selectOne("
+                SELECT
+                    EXISTS(SELECT 1 FROM sales WHERE warehouse_id IS NULL LIMIT 1) as sales_null_wh,
+                    EXISTS(SELECT 1 FROM sale_returns WHERE warehouse_id IS NULL LIMIT 1) as sr_null_wh,
+                    EXISTS(SELECT 1 FROM purchases WHERE warehouse_id IS NULL LIMIT 1) as pur_null_wh,
+                    EXISTS(SELECT 1 FROM purchase_returns WHERE warehouse_id IS NULL LIMIT 1) as pr_null_wh,
+                    EXISTS(SELECT 1 FROM stock_adjustments WHERE warehouse_id IS NULL LIMIT 1) as sa_null_wh,
+                    EXISTS(SELECT 1 FROM stock_adjustments WHERE affects_pnl IS NULL LIMIT 1) as sa_null_pnl,
+                    EXISTS(SELECT 1 FROM expenses WHERE warehouse_id IS NULL LIMIT 1) as exp_null_wh
+            ");
+        }
+
+        // Helper: resolve whether a table can safely group by warehouse_id using its covering index
+        // (requires MySQL/MariaDB covering index, resolved outlet map, and zero NULL warehouse_id rows).
+        $resolveCoverWhMode = function (string $table, string $indexName, string $nullFlagCol) use ($whIdFilterEligible, $outletNameById, $nullFlags): bool {
+            if (!$whIdFilterEligible || empty($outletNameById) || $nullFlags === null) {
+                return false;
+            }
+            if (!$this->cachedHasTableIndex($table, $indexName)) {
+                return false;
+            }
+            return !(bool)($nullFlags->{$nullFlagCol} ?? true);
+        };
+
+        $resolveWarehouseLabel = function ($rawName, $rawId, bool $fromId) use ($outletNameById): string {
+            if ($fromId) {
+                $wid = (int)($rawId ?? 0);
+                return isset($outletNameById[$wid]) && $outletNameById[$wid] !== ''
+                    ? (string)$outletNameById[$wid]
+                    : 'Main Branch Outlet';
+            }
+            $name = trim((string)($rawName ?? ''));
+            return $name !== '' ? $name : 'Main Branch Outlet';
+        };
 
         // B-tree Index-friendly Date Scoping helper (preserves index range seek)
-        $applyDateScope = function ($query, $column = 'date') use ($startDate, $endDate) {
+        $applyDateScope = function ($query, $column = 'date') use ($startDate, $endDate): void {
             if (!empty($startDate) && !empty($endDate)) {
                 $query->where($column, '>=', $startDate)
                       ->where($column, '<=', $endDate . ' 23:59:59');
@@ -7098,35 +9083,60 @@ class ReportController extends Controller
             }
         };
 
-        // 1. Sales Query Scope (Single-Pass Monthly Breakdown + Global Totals + Header COGS)
-        $salesQuery = DB::table('sales');
-        $this->applyActiveDocumentFilter($salesQuery, 'status');
-        $this->applyWarehouseFilter($salesQuery, $warehouse, $warehouseId, 'sales.warehouse_name', 'sales.warehouse_id');
-        if (!empty($allowedOutlets)) {
-            $salesQuery->whereIn('warehouse_id', $allowedOutlets);
-        }
-        $applyDateScope($salesQuery, 'date');
+        // 1. Sales Query Scope (Single-Pass Covering-Index Monthly Breakdown + Header COGS)
+        $plEndBound = !empty($endDate) ? ($endDate . ' 23:59:59') : null;
+        $hasEmbeddedPlSaleTax = $this->hasAnyEmbeddedSaleItemTax($startDate ?: null, $plEndBound, $warehouse, $warehouseId, $allowedOutlets);
+        $useSalesIdCover = !$hasEmbeddedPlSaleTax && $resolveCoverWhMode('sales', 'idx_sales_dash_cover', 'sales_null_wh');
 
-        $siTaxSub = DB::table('sale_items')
-            ->select('sale_id', DB::raw('COALESCE(SUM(tax), 0) as item_tax_sum'))
-            ->groupBy('sale_id');
-        $plSalesTaxSql = "COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0) + COALESCE(sales.shipping, 0)";
+        $salesQuery = DB::table($this->tableWithCoverIndex('sales', null, 'idx_sales_dash_cover', $useSalesIdCover));
+        $this->applyActiveDocumentFilter($salesQuery, 'sales.status');
+        $this->applyCoverAwareWarehouseFilter($salesQuery, $warehouse, $warehouseId, $useSalesIdCover, 'sales.warehouse_name', 'sales.warehouse_id');
+        if (!empty($allowedOutlets)) {
+            $salesQuery->whereIn('sales.warehouse_id', $allowedOutlets);
+        }
+        $applyDateScope($salesQuery, 'sales.date');
+
+        $plSalesTaxOnlySql = $hasEmbeddedPlSaleTax
+            ? 'COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0)'
+            : 'COALESCE(sales.tax_amount, 0)';
+        $plSalesTaxSql = $hasEmbeddedPlSaleTax
+            ? 'COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0) + COALESCE(sales.shipping, 0)'
+            : 'COALESCE(sales.tax_amount, 0) + COALESCE(sales.shipping, 0)';
         $plNetSaleSql = "CASE WHEN (sales.grand_total - ({$plSalesTaxSql})) < 0 THEN 0 ELSE (sales.grand_total - ({$plSalesTaxSql})) END";
 
-        $salesMonthly = (clone $salesQuery)
-            ->leftJoinSub($siTaxSub, 'sit', 'sit.sale_id', '=', 'sales.id')
+        $salesMonthlyQ = (clone $salesQuery);
+        if ($hasEmbeddedPlSaleTax) {
+            $embeddedSaleTaxExpr = $this->embeddedSaleItemTaxSql('si', 's');
+            $siTaxSub = DB::table('sale_items as si')
+                ->join('sales as s', 's.id', '=', 'si.sale_id')
+                ->where('si.tax', '>', 0)
+                ->whereRaw("{$embeddedSaleTaxExpr} > 0");
+            $this->applyWarehouseFilter($siTaxSub, $warehouse, $warehouseId, 's.warehouse_name', 's.warehouse_id');
+            if (!empty($allowedOutlets)) {
+                $siTaxSub->whereIn('s.warehouse_id', $allowedOutlets);
+            }
+            $applyDateScope($siTaxSub, 's.date');
+            $siTaxSub->select('si.sale_id', DB::raw("COALESCE(SUM({$embeddedSaleTaxExpr}), 0) as item_tax_sum"))
+                ->groupBy('si.sale_id');
+            $salesMonthlyQ->leftJoinSub($siTaxSub, 'sit', 'sit.sale_id', '=', 'sales.id');
+        }
+
+        $salesGroupWhSelect = $useSalesIdCover
+            ? 'sales.warehouse_id as w_id'
+            : 'sales.warehouse_name as w_name';
+        $salesGroupWhCol = $useSalesIdCover ? 'sales.warehouse_id' : 'sales.warehouse_name';
+
+        $salesMonthlyRows = $salesMonthlyQ
             ->selectRaw("
                 SUBSTR(sales.date, 1, 7) as month_period,
-                COALESCE(sales.warehouse_name, 'Main Branch Outlet') as w_name,
-                COUNT(sales.id) as orders_count,
+                {$salesGroupWhSelect},
+                COUNT(*) as orders_count,
                 COALESCE(SUM({$plNetSaleSql}), 0) as gross_sales,
-                COALESCE(SUM(COALESCE(sales.tax_amount, 0) + COALESCE(sit.item_tax_sum, 0)), 0) as tax_collected,
+                COALESCE(SUM({$plSalesTaxOnlySql}), 0) as tax_collected,
                 COALESCE(SUM(COALESCE(sales.shipping, 0)), 0) as sales_shipping,
-                COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs,
-                COALESCE(SUM(CASE WHEN sales.total_cogs IS NULL OR sales.total_cogs <= 0 THEN 1 ELSE 0 END), 0) as missing_cogs_count
+                COALESCE(SUM(CASE WHEN sales.total_cogs > 0 THEN sales.total_cogs ELSE 0 END), 0) as total_cogs
             ")
-            ->groupBy(DB::raw("SUBSTR(sales.date, 1, 7)"), 'sales.warehouse_name')
-            ->orderByDesc(DB::raw("SUBSTR(sales.date, 1, 7)"))
+            ->groupBy(DB::raw("SUBSTR(sales.date, 1, 7)"), $salesGroupWhCol)
             ->get();
 
         $ordersCount = 0;
@@ -7134,26 +9144,46 @@ class ReportController extends Controller
         $taxCollected = 0.0;
         $salesShipping = 0.0;
         $cogs = 0.0;
+        $salesMonthlyByKey = [];
         $cogsMonthlyMap = [];
         $taxMonthlyMap = [];
         $shippingMonthlyMap = [];
 
-        foreach ($salesMonthly as $sm) {
-            $ordersCount += (int)$sm->orders_count;
-            $grossSales += (float)$sm->gross_sales;
+        foreach ($salesMonthlyRows as $sm) {
+            $mPeriod = (string)($sm->month_period ?? '');
+            if ($mPeriod === '') {
+                continue;
+            }
+            $wName = $resolveWarehouseLabel($sm->w_name ?? null, $sm->w_id ?? null, $useSalesIdCover);
+            $mKey = $mPeriod . '_' . $wName;
+            $smOrders = (int)$sm->orders_count;
+            $smGross = (float)$sm->gross_sales;
             $smTax = (float)($sm->tax_collected ?? 0);
-            $taxCollected += $smTax;
             $smShipping = (float)($sm->sales_shipping ?? 0);
-            $salesShipping += $smShipping;
             $smCogs = (float)$sm->total_cogs;
+
+            $ordersCount += $smOrders;
+            $grossSales += $smGross;
+            $taxCollected += $smTax;
+            $salesShipping += $smShipping;
             $cogs += $smCogs;
-            $mKey = $sm->month_period . '_' . $sm->w_name;
+
+            if (!isset($salesMonthlyByKey[$mKey])) {
+                $salesMonthlyByKey[$mKey] = [
+                    'month_period' => $mPeriod,
+                    'w_name' => $wName,
+                    'orders_count' => 0,
+                    'gross_sales' => 0.0,
+                ];
+            }
+            $salesMonthlyByKey[$mKey]['orders_count'] += $smOrders;
+            $salesMonthlyByKey[$mKey]['gross_sales'] += $smGross;
             $cogsMonthlyMap[$mKey] = ($cogsMonthlyMap[$mKey] ?? 0.0) + $smCogs;
             $taxMonthlyMap[$mKey] = ($taxMonthlyMap[$mKey] ?? 0.0) + $smTax;
             $shippingMonthlyMap[$mKey] = ($shippingMonthlyMap[$mKey] ?? 0.0) + $smShipping;
         }
 
-        // 2. Sales Returns Monthly & Global Total (Tax-Exclusive & ex-Shipping matching P&L Revenue, with unlayered COGS + line-tax support)
+        // 2. Sales Returns Monthly & Global Total (Tax-Exclusive & ex-Shipping matching P&L Revenue, covering-index fast path)
         $srAdj = $this->computeSaleReturnAdjustments(
             $startDate,
             $endDate,
@@ -7161,7 +9191,10 @@ class ReportController extends Controller
             $warehouseId,
             $allowedOutlets,
             true,
-            false
+            false,
+            [],
+            $outletNameById,
+            $nullFlags !== null ? !(bool)($nullFlags->sr_null_wh ?? true) : null
         );
         $returnsMonthly = collect($srAdj['by_month_warehouse'])->map(fn($r) => (object)[
             'month_period' => $r['month_period'],
@@ -7193,153 +9226,366 @@ class ReportController extends Controller
         $cogs = round($cogs - $returnedCogs, 2);
         $netSales = round($grossSales - $saleReturns, 2);
 
-        // 3. Purchases & Purchase Returns Query Scope (IAS 2: Received/Completed only & net of recoverable tax)
-        $piTaxSub = DB::table('purchase_items')
-            ->select('purchase_id', DB::raw('COALESCE(SUM(tax), 0) as item_tax_sum'))
-            ->groupBy('purchase_id');
-        $netPurchSql = "CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pit.item_tax_sum, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pit.item_tax_sum, 0)) END ELSE purchases.grand_total END";
-
-        $purchQuery = DB::table('purchases')
-            ->leftJoinSub($piTaxSub, 'pit', 'pit.purchase_id', '=', 'purchases.id')
-            ->whereIn('purchases.status', ['Received', 'Completed']);
-        $this->excludeOpeningStockPurchases($purchQuery, 'purchases.payment_type');
-        $this->applyWarehouseFilter($purchQuery, $warehouse, $warehouseId, 'purchases.warehouse_name', 'purchases.warehouse_id');
-        if (!empty($allowedOutlets)) {
-            $purchQuery->whereIn('purchases.warehouse_id', $allowedOutlets);
-        }
-        $applyDateScope($purchQuery, 'purchases.date');
-
-        $grossPurchasesMonthly = (clone $purchQuery)
-            ->selectRaw("SUBSTR(purchases.date, 1, 7) as month_period, COALESCE(purchases.warehouse_name, 'Main Branch Outlet') as w_name, COALESCE(SUM({$netPurchSql}), 0) as gross_purchases")
-            ->groupBy(DB::raw("SUBSTR(purchases.date, 1, 7)"), 'purchases.warehouse_name')
-            ->get()
-            ->keyBy(fn($r) => $r->month_period . '_' . $r->w_name);
-        $grossPurchases = (float)$grossPurchasesMonthly->sum('gross_purchases');
-
-        $prQuery = DB::table('purchase_returns')->whereIn('status', ['Completed', 'Received']);
-        $this->applyWarehouseFilter($prQuery, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
-        if (!empty($allowedOutlets)) {
-            $prQuery->whereIn('warehouse_id', $allowedOutlets);
-        }
-        $applyDateScope($prQuery, 'date');
-        $purchaseAccounting = $this->accounting();
-        $prMonthlyAgg = (clone $prQuery)
-            ->selectRaw("
-                SUBSTR(date, 1, 7) as month_period,
-                COALESCE(warehouse_name, 'Main Branch Outlet') as w_name,
-                COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 0 THEN grand_total ELSE 0 END), 0) as non_rec_total,
-                COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as pr_variance
-            ")
-            ->groupBy(DB::raw("SUBSTR(date, 1, 7)"), 'warehouse_name')
-            ->get()
-            ->keyBy(fn($r) => $r->month_period . '_' . $r->w_name);
-
+        // 3. Cost-Only Modules (Purchases, Purchase Returns, Missing COGS & Stock Adjustments)
+        //    Skipped completely when !$canViewCost (all cost/profit fields are masked to 0.0).
+        $grossPurchasesMonthlyMap = [];
+        $grossPurchases = 0.0;
         $prReturnsMonthlyMap = [];
+        $prVarianceMonthlyMap = [];
         $purchaseReturns = 0.0;
         $purchaseReturnVariance = 0.0;
-        foreach ($prMonthlyAgg as $mKey => $row) {
-            $nonRec = (float)($row->non_rec_total ?? 0.0);
-            $prReturnsMonthlyMap[$mKey] = ($prReturnsMonthlyMap[$mKey] ?? 0.0) + $nonRec;
-            $purchaseReturns += $nonRec;
-            $purchaseReturnVariance += (float)($row->pr_variance ?? 0.0);
-        }
-        $purchaseReturnVariance = round($purchaseReturnVariance, 2);
-        foreach ((clone $prQuery)->where('is_tax_recoverable', 1)->select(['date', 'warehouse_name', 'grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])->cursor() as $prRow) {
-            $netPr = $purchaseAccounting->netPurchaseReturnAmount($prRow);
-            $purchaseReturns += $netPr;
-            $mKey = substr((string)($prRow->date ?? ''), 0, 7) . '_' . (!empty($prRow->warehouse_name) ? $prRow->warehouse_name : 'Main Branch Outlet');
-            $prReturnsMonthlyMap[$mKey] = ($prReturnsMonthlyMap[$mKey] ?? 0.0) + $netPr;
-        }
-        $purchaseReturns = round($purchaseReturns, 2);
-        $prVarianceMonthly = $prMonthlyAgg;
-        $netPurchases = round($grossPurchases - $purchaseReturns, 2);
+        $netPurchases = 0.0;
+        $adjMonthlyMap = [];
+        $nonPnlMonthlyMap = [];
+        $inventoryLoss = 0.0;
+        $inventoryGain = 0.0;
+        $nonPnlAdditions = 0.0;
+        $nonPnlSubtractions = 0.0;
 
-        // 4. Fallback Cost of Goods Sold (COGS) via FIFO Cost Snapshot / Base Quantities (handles both uncosted & mixed invoices)
-        $missingCogsRes = $this->computeMixedInvoiceMissingCogs(
-            $startDate,
-            $endDate,
-            $warehouse,
-            $warehouseId,
-            $allowedOutlets,
-            true,
-            false
-        );
-        foreach ($missingCogsRes['by_month_warehouse'] ?? [] as $mKey => $mcCogs) {
-            $mcVal = (float)$mcCogs;
-            $cogs += $mcVal;
-            $cogsMonthlyMap[$mKey] = ($cogsMonthlyMap[$mKey] ?? 0.0) + $mcVal;
+        if ($canViewCost) {
+            // 3a. Purchases (IAS 2: Received/Completed only & net of recoverable tax, covering-index fast path)
+            $hasEmbeddedPlPurchTax = $this->hasAnyEmbeddedPurchaseItemTax($startDate ?: null, $plEndBound, $warehouse, $warehouseId, $allowedOutlets);
+            $usePurIdCover = !$hasEmbeddedPlPurchTax && $resolveCoverWhMode('purchases', 'idx_pur_dash_cover', 'pur_null_wh');
+            $netPurchSql = $hasEmbeddedPlPurchTax
+                ? 'CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pit.item_tax_sum, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0) - COALESCE(pit.item_tax_sum, 0)) END ELSE purchases.grand_total END'
+                : 'CASE WHEN COALESCE(purchases.is_tax_recoverable, 0) = 1 THEN CASE WHEN (purchases.grand_total - COALESCE(purchases.tax_amount, 0)) < 0 THEN 0 ELSE (purchases.grand_total - COALESCE(purchases.tax_amount, 0)) END ELSE purchases.grand_total END';
+
+            $purchQuery = DB::table($this->tableWithCoverIndex('purchases', null, 'idx_pur_dash_cover', $usePurIdCover))
+                ->whereIn('purchases.status', ['Received', 'Completed']);
+            if ($hasEmbeddedPlPurchTax) {
+                $embeddedPurchTaxExpr = $this->embeddedPurchaseItemTaxSql('pi', 'p');
+                $piTaxSub = DB::table('purchase_items as pi')
+                    ->join('purchases as p', 'p.id', '=', 'pi.purchase_id')
+                    ->where('p.is_tax_recoverable', 1)
+                    ->where('pi.tax', '>', 0)
+                    ->whereRaw("{$embeddedPurchTaxExpr} > 0");
+                $this->applyWarehouseFilter($piTaxSub, $warehouse, $warehouseId, 'p.warehouse_name', 'p.warehouse_id');
+                if (!empty($allowedOutlets)) {
+                    $piTaxSub->whereIn('p.warehouse_id', $allowedOutlets);
+                }
+                $applyDateScope($piTaxSub, 'p.date');
+                $piTaxSub->select('pi.purchase_id', DB::raw("COALESCE(SUM({$embeddedPurchTaxExpr}), 0) as item_tax_sum"))
+                    ->groupBy('pi.purchase_id');
+                $purchQuery->leftJoinSub($piTaxSub, 'pit', 'pit.purchase_id', '=', 'purchases.id');
+            }
+            $this->excludeOpeningStockPurchases($purchQuery, 'purchases.payment_type');
+            $this->applyCoverAwareWarehouseFilter($purchQuery, $warehouse, $warehouseId, $usePurIdCover, 'purchases.warehouse_name', 'purchases.warehouse_id');
+            if (!empty($allowedOutlets)) {
+                $purchQuery->whereIn('purchases.warehouse_id', $allowedOutlets);
+            }
+            $applyDateScope($purchQuery, 'purchases.date');
+
+            $purWhSelect = $usePurIdCover ? 'purchases.warehouse_id as w_id' : 'purchases.warehouse_name as w_name';
+            $purWhCol = $usePurIdCover ? 'purchases.warehouse_id' : 'purchases.warehouse_name';
+            $grossPurchasesRows = $purchQuery
+                ->selectRaw("SUBSTR(purchases.date, 1, 7) as month_period, {$purWhSelect}, COALESCE(SUM({$netPurchSql}), 0) as gross_purchases")
+                ->groupBy(DB::raw("SUBSTR(purchases.date, 1, 7)"), $purWhCol)
+                ->get();
+
+            foreach ($grossPurchasesRows as $gpRow) {
+                $mPeriod = (string)($gpRow->month_period ?? '');
+                if ($mPeriod === '') {
+                    continue;
+                }
+                $wName = $resolveWarehouseLabel($gpRow->w_name ?? null, $gpRow->w_id ?? null, $usePurIdCover);
+                $mKey = $mPeriod . '_' . $wName;
+                $gpVal = (float)($gpRow->gross_purchases ?? 0.0);
+                $grossPurchasesMonthlyMap[$mKey] = ($grossPurchasesMonthlyMap[$mKey] ?? 0.0) + $gpVal;
+                $grossPurchases += $gpVal;
+            }
+
+            // 3b. Purchase Returns (Covering-index fast path + skip recoverable cursor when recov_cnt == 0)
+            $usePrIdCover = $resolveCoverWhMode('purchase_returns', 'idx_pr_dash_cover', 'pr_null_wh');
+            $prBaseFilter = function ($q) use ($warehouse, $warehouseId, $usePrIdCover, $allowedOutlets, $applyDateScope): void {
+                $q->whereIn('status', ['Completed', 'Received']);
+                $this->applyCoverAwareWarehouseFilter($q, $warehouse, $warehouseId, $usePrIdCover, 'warehouse_name', 'warehouse_id');
+                if (!empty($allowedOutlets)) {
+                    $q->whereIn('warehouse_id', $allowedOutlets);
+                }
+                $applyDateScope($q, 'date');
+            };
+
+            $prQuery = DB::table($this->tableWithCoverIndex('purchase_returns', null, 'idx_pr_dash_cover', $usePrIdCover));
+            $prBaseFilter($prQuery);
+
+            $prWhSelect = $usePrIdCover ? 'warehouse_id as w_id' : 'warehouse_name as w_name';
+            $prWhCol = $usePrIdCover ? 'warehouse_id' : 'warehouse_name';
+            $prMonthlyRows = $prQuery
+                ->selectRaw("
+                    SUBSTR(date, 1, 7) as month_period,
+                    {$prWhSelect},
+                    COALESCE(SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 0 THEN grand_total ELSE 0 END), 0) as non_rec_total,
+                    COALESCE(SUM(COALESCE(cost_variance, 0)), 0) as pr_variance,
+                    SUM(CASE WHEN COALESCE(is_tax_recoverable, 0) = 1 THEN 1 ELSE 0 END) as recov_cnt
+                ")
+                ->groupBy(DB::raw("SUBSTR(date, 1, 7)"), $prWhCol)
+                ->get();
+
+            $totalRecovPrCnt = 0;
+            foreach ($prMonthlyRows as $row) {
+                $mPeriod = (string)($row->month_period ?? '');
+                if ($mPeriod === '') {
+                    continue;
+                }
+                $wName = $resolveWarehouseLabel($row->w_name ?? null, $row->w_id ?? null, $usePrIdCover);
+                $mKey = $mPeriod . '_' . $wName;
+                $nonRec = (float)($row->non_rec_total ?? 0.0);
+                $prVar = (float)($row->pr_variance ?? 0.0);
+                $totalRecovPrCnt += (int)($row->recov_cnt ?? 0);
+
+                $prReturnsMonthlyMap[$mKey] = ($prReturnsMonthlyMap[$mKey] ?? 0.0) + $nonRec;
+                $purchaseReturns += $nonRec;
+                $purchaseReturnVariance += $prVar;
+                if (!isset($prVarianceMonthlyMap[$mKey])) {
+                    $prVarianceMonthlyMap[$mKey] = [
+                        'month_period' => $mPeriod,
+                        'w_name' => $wName,
+                        'pr_variance' => 0.0,
+                    ];
+                }
+                $prVarianceMonthlyMap[$mKey]['pr_variance'] += $prVar;
+            }
+            $purchaseReturnVariance = round($purchaseReturnVariance, 2);
+
+            if ($totalRecovPrCnt > 0) {
+                $purchaseAccounting = $this->accounting();
+                $prRecovQ = DB::table('purchase_returns')->where('is_tax_recoverable', 1);
+                $prBaseFilter($prRecovQ);
+                foreach ($prRecovQ->select(['date', 'warehouse_id', 'warehouse_name', 'grand_total', 'tax_amount', 'is_tax_recoverable', 'items_payload'])->cursor() as $prRow) {
+                    $netPr = $purchaseAccounting->netPurchaseReturnAmount($prRow);
+                    $purchaseReturns += $netPr;
+                    $mPeriod = substr((string)($prRow->date ?? ''), 0, 7);
+                    $wName = $resolveWarehouseLabel($prRow->warehouse_name ?? null, $prRow->warehouse_id ?? null, $usePrIdCover);
+                    $mKey = $mPeriod . '_' . $wName;
+                    $prReturnsMonthlyMap[$mKey] = ($prReturnsMonthlyMap[$mKey] ?? 0.0) + $netPr;
+                }
+            }
+            $purchaseReturns = round($purchaseReturns, 2);
+            $netPurchases = round($grossPurchases - $purchaseReturns, 2);
+
+            // 4. Fallback Cost of Goods Sold (COGS) via FIFO Cost Snapshot / Base Quantities (handles both uncosted & mixed invoices)
+            $missingCogsRes = $this->computeMixedInvoiceMissingCogs(
+                $startDate,
+                $endDate,
+                $warehouse,
+                $warehouseId,
+                $allowedOutlets,
+                true,
+                false
+            );
+            foreach ($missingCogsRes['by_month_warehouse'] ?? [] as $mKey => $mcCogs) {
+                $mcVal = (float)$mcCogs;
+                $cogs += $mcVal;
+                $cogsMonthlyMap[$mKey] = ($cogsMonthlyMap[$mKey] ?? 0.0) + $mcVal;
+            }
+            $cogs = round($cogs, 2);
+
+            // 5b. Single-Pass Operating & Non-P&L Stock Adjustments
+            //     Uses covering header index (idx_sa_dash_pnl_cover) for clean Addition/Subtraction headers
+            //     and falls back to stock_adjustment_items ONLY for Mixed / NULL affects_pnl / zero-value headers.
+            $useSaIdCover = $resolveCoverWhMode('stock_adjustments', 'idx_sa_dash_pnl_cover', 'sa_null_wh');
+            $hasNullPnlFlag = $nullFlags !== null
+                ? (bool)($nullFlags->sa_null_pnl ?? true)
+                : DB::table('stock_adjustments')->whereNull('affects_pnl')->limit(1)->exists();
+            $normAdjTypeSql = "LOWER(TRIM(COALESCE(stock_adjustments.type, '')))";
+            $isSimpleAdjHdrSql = "({$normAdjTypeSql} IN ('addition', 'subtraction') AND stock_adjustments.total_value IS NOT NULL AND ABS(stock_adjustments.total_value) > 0.0001)";
+            $isFastSaRowSql = "(stock_adjustments.affects_pnl IS NOT NULL AND {$isSimpleAdjHdrSql})";
+
+            $saHdrQ = DB::table($this->tableWithCoverIndex('stock_adjustments', null, 'idx_sa_dash_pnl_cover', $useSaIdCover));
+            if (!$hasNullPnlFlag) {
+                // Enables tight B-tree range seeks on leading (affects_pnl, date) columns of idx_sa_dash_pnl_cover
+                $saHdrQ->whereIn('stock_adjustments.affects_pnl', [0, 1]);
+            }
+            $this->applyCoverAwareWarehouseFilter($saHdrQ, $warehouse, $warehouseId, $useSaIdCover, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+            if (!empty($allowedOutlets)) {
+                $saHdrQ->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+            }
+            $applyDateScope($saHdrQ, 'stock_adjustments.date');
+
+            $saWhSelect = $useSaIdCover ? 'stock_adjustments.warehouse_id as w_id' : 'stock_adjustments.warehouse_name as w_name';
+            $saWhCol = $useSaIdCover ? 'stock_adjustments.warehouse_id' : 'stock_adjustments.warehouse_name';
+
+            $saHdrRows = $saHdrQ
+                ->selectRaw("
+                    SUBSTR(stock_adjustments.date, 1, 7) as month_period,
+                    {$saWhSelect},
+                    COALESCE(SUM(CASE WHEN stock_adjustments.affects_pnl = 1 AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'subtraction' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as op_loss,
+                    COALESCE(SUM(CASE WHEN stock_adjustments.affects_pnl = 1 AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'addition' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as op_gain,
+                    COALESCE(SUM(CASE WHEN stock_adjustments.affects_pnl = 0 AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'addition' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as non_pnl_add,
+                    COALESCE(SUM(CASE WHEN stock_adjustments.affects_pnl = 0 AND {$isSimpleAdjHdrSql} AND {$normAdjTypeSql} = 'subtraction' THEN ABS(stock_adjustments.total_value) ELSE 0 END), 0) as non_pnl_sub,
+                    SUM(CASE WHEN NOT {$isFastSaRowSql} THEN 1 ELSE 0 END) as fb_cnt
+                ")
+                ->groupBy(DB::raw("SUBSTR(stock_adjustments.date, 1, 7)"), $saWhCol)
+                ->get();
+
+            $saFallbackCount = 0;
+            $mergeAdjBucket = function (string $mPeriod, string $wName, float $opLoss, float $opGain, float $npAdd, float $npSub) use (
+                &$adjMonthlyMap, &$nonPnlMonthlyMap, &$inventoryLoss, &$inventoryGain, &$nonPnlAdditions, &$nonPnlSubtractions
+            ): void {
+                if ($mPeriod === '') {
+                    return;
+                }
+                $mKey = $mPeriod . '_' . $wName;
+                if ($opLoss != 0.0 || $opGain != 0.0) {
+                    if (!isset($adjMonthlyMap[$mKey])) {
+                        $adjMonthlyMap[$mKey] = [
+                            'month_period' => $mPeriod,
+                            'w_name' => $wName,
+                            'adj_loss' => 0.0,
+                            'adj_gain' => 0.0,
+                        ];
+                    }
+                    $adjMonthlyMap[$mKey]['adj_loss'] += $opLoss;
+                    $adjMonthlyMap[$mKey]['adj_gain'] += $opGain;
+                    $inventoryLoss += $opLoss;
+                    $inventoryGain += $opGain;
+                }
+                if ($npAdd != 0.0 || $npSub != 0.0) {
+                    if (!isset($nonPnlMonthlyMap[$mKey])) {
+                        $nonPnlMonthlyMap[$mKey] = [
+                            'add' => 0.0,
+                            'sub' => 0.0,
+                        ];
+                    }
+                    $nonPnlMonthlyMap[$mKey]['add'] += $npAdd;
+                    $nonPnlMonthlyMap[$mKey]['sub'] += $npSub;
+                    $nonPnlAdditions += $npAdd;
+                    $nonPnlSubtractions += $npSub;
+                }
+            };
+
+            foreach ($saHdrRows as $saRow) {
+                $saFallbackCount += (int)($saRow->fb_cnt ?? 0);
+                $wName = $resolveWarehouseLabel($saRow->w_name ?? null, $saRow->w_id ?? null, $useSaIdCover);
+                $mergeAdjBucket(
+                    (string)($saRow->month_period ?? ''),
+                    $wName,
+                    (float)($saRow->op_loss ?? 0),
+                    (float)($saRow->op_gain ?? 0),
+                    (float)($saRow->non_pnl_add ?? 0),
+                    (float)($saRow->non_pnl_sub ?? 0)
+                );
+            }
+
+            // Exact items fallback ONLY for Mixed / NULL affects_pnl / zero-header rows
+            if ($saFallbackCount > 0) {
+                $effAdjTypeSql = $this->effectiveAdjustmentTypeSql();
+                $adjFbBase = DB::table('stock_adjustment_items')
+                    ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id')
+                    ->whereRaw("NOT {$isFastSaRowSql}");
+                $this->applyCoverAwareWarehouseFilter($adjFbBase, $warehouse, $warehouseId, $useSaIdCover, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
+                if (!empty($allowedOutlets)) {
+                    $adjFbBase->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+                }
+                $applyDateScope($adjFbBase, 'stock_adjustments.date');
+
+                $adjOpFbQ = clone $adjFbBase;
+                $this->applyOperatingAdjustmentScope($adjOpFbQ, true);
+                $adjOpFbRows = $adjOpFbQ
+                    ->selectRaw("
+                        SUBSTR(stock_adjustments.date, 1, 7) as month_period,
+                        {$saWhSelect},
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_loss,
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_gain
+                    ")
+                    ->groupBy(DB::raw("SUBSTR(stock_adjustments.date, 1, 7)"), $saWhCol)
+                    ->get();
+                foreach ($adjOpFbRows as $fbRow) {
+                    $wName = $resolveWarehouseLabel($fbRow->w_name ?? null, $fbRow->w_id ?? null, $useSaIdCover);
+                    $mergeAdjBucket((string)($fbRow->month_period ?? ''), $wName, (float)($fbRow->adj_loss ?? 0), (float)($fbRow->adj_gain ?? 0), 0.0, 0.0);
+                }
+
+                $adjNonPnlFbQ = clone $adjFbBase;
+                $this->applyOperatingAdjustmentScope($adjNonPnlFbQ, false);
+                $adjNonPnlFbRows = $adjNonPnlFbQ
+                    ->selectRaw("
+                        SUBSTR(stock_adjustments.date, 1, 7) as month_period,
+                        {$saWhSelect},
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as np_add,
+                        COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as np_sub
+                    ")
+                    ->groupBy(DB::raw("SUBSTR(stock_adjustments.date, 1, 7)"), $saWhCol)
+                    ->get();
+                foreach ($adjNonPnlFbRows as $fbRow) {
+                    $wName = $resolveWarehouseLabel($fbRow->w_name ?? null, $fbRow->w_id ?? null, $useSaIdCover);
+                    $mergeAdjBucket((string)($fbRow->month_period ?? ''), $wName, 0.0, 0.0, (float)($fbRow->np_add ?? 0), (float)($fbRow->np_sub ?? 0));
+                }
+            }
+        } else {
+            $cogs = 0.0;
         }
-        $cogs = round($cogs, 2);
 
         $grossProfit = round($netSales - $cogs, 2);
         $grossMarginPct = $netSales > 0 ? round(($grossProfit / $netSales) * 100, 2) : 0.0;
 
-        // 5. Operating Expenses & Category Breakdown (Single Pass for Global + Category Totals)
+        // 5. Operating Expenses & Category Breakdown (ONE single-pass query for Monthly + Global + Filtered Category Breakdown)
+        $useExpIdGroup = $whIdFilterEligible
+            && !empty($outletNameById)
+            && $nullFlags !== null
+            && !(bool)($nullFlags->exp_null_wh ?? true);
         $expQuery = DB::table('expenses');
         $this->applyActiveExpenseFilter($expQuery, 'payment_status', 'status');
-        $this->applyWarehouseFilter($expQuery, $warehouse, $warehouseId, 'warehouse_name', 'warehouse_id');
+        $this->applyCoverAwareWarehouseFilter($expQuery, $warehouse, $warehouseId, $useExpIdGroup, 'warehouse_name', 'warehouse_id');
         if (!empty($allowedOutlets)) {
             $expQuery->whereIn('warehouse_id', $allowedOutlets);
         }
         $applyDateScope($expQuery, 'date');
 
-        $expenseCategoryRows = (clone $expQuery)
-            ->selectRaw("COALESCE(expense_category_name, 'General Expenses') as category, COALESCE(SUM(amount), 0) as total_amount, COUNT(id) as count")
-            ->groupBy(DB::raw("COALESCE(expense_category_name, 'General Expenses')"))
-            ->orderByDesc('total_amount')
+        $expWhSelect = $useExpIdGroup ? 'warehouse_id as w_id' : 'warehouse_name as w_name';
+        $expWhCol = $useExpIdGroup ? 'warehouse_id' : 'warehouse_name';
+        $expAllRows = $expQuery
+            ->selectRaw("
+                SUBSTR(date, 1, 7) as month_period,
+                {$expWhSelect},
+                expense_category_name,
+                COALESCE(SUM(amount), 0) as total_amount,
+                COUNT(*) as cnt
+            ")
+            ->groupBy(DB::raw("SUBSTR(date, 1, 7)"), $expWhCol, 'expense_category_name')
             ->get();
 
-        $totalExpenses = (float)$expenseCategoryRows->sum('total_amount');
-        $expenseCategories = $expenseCategoryRows->map(function ($ec) {
-            return [
-                'category' => $ec->category,
-                'amount' => round((float)$ec->total_amount, 2),
-                'count' => (int)$ec->count,
-            ];
-        })->all();
+        $totalExpenses = 0.0;
+        $expensesMonthlyMap = [];
+        $expCatGlobalMap = [];
+        $expRowsByKey = [];
 
-        $expensesMonthly = (clone $expQuery)
-            ->selectRaw("SUBSTR(date, 1, 7) as month_period, COALESCE(warehouse_name, 'Main Branch Outlet') as w_name, COALESCE(SUM(amount), 0) as expenses_total")
-            ->groupBy(DB::raw("SUBSTR(date, 1, 7)"), 'warehouse_name')
-            ->get()
-            ->keyBy(function($e) { return $e->month_period . '_' . $e->w_name; });
+        foreach ($expAllRows as $er) {
+            $mPeriod = (string)($er->month_period ?? '');
+            $wName = $resolveWarehouseLabel($er->w_name ?? null, $er->w_id ?? null, $useExpIdGroup);
+            $catRaw = trim((string)($er->expense_category_name ?? ''));
+            $cat = $catRaw !== '' ? $catRaw : 'General Expenses';
+            $amt = (float)($er->total_amount ?? 0.0);
+            $cnt = (int)($er->cnt ?? 0);
 
-        // 5b. Operating Inventory Shrinkage / Wastage Loss & Overage / Surplus Gain (Excludes Opening Stock / Equity)
-        $effAdjTypeSql = $this->effectiveAdjustmentTypeSql();
-        $adjBaseQuery = DB::table('stock_adjustment_items')
-            ->join('stock_adjustments', 'stock_adjustment_items.stock_adjustment_id', '=', 'stock_adjustments.id');
-        $this->applyWarehouseFilter($adjBaseQuery, $warehouse, $warehouseId, 'stock_adjustments.warehouse_name', 'stock_adjustments.warehouse_id');
-        if (!empty($allowedOutlets)) {
-            $adjBaseQuery->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
+            $totalExpenses += $amt;
+            if (!isset($expCatGlobalMap[$cat])) {
+                $expCatGlobalMap[$cat] = ['category' => $cat, 'amount' => 0.0, 'count' => 0];
+            }
+            $expCatGlobalMap[$cat]['amount'] += $amt;
+            $expCatGlobalMap[$cat]['count'] += $cnt;
+
+            if ($mPeriod !== '') {
+                $mKey = $mPeriod . '_' . $wName;
+                if (!isset($expensesMonthlyMap[$mKey])) {
+                    $expensesMonthlyMap[$mKey] = [
+                        'month_period' => $mPeriod,
+                        'w_name' => $wName,
+                        'expenses_total' => 0.0,
+                    ];
+                }
+                $expensesMonthlyMap[$mKey]['expenses_total'] += $amt;
+                $expRowsByKey[$mKey][] = ['category' => $cat, 'amount' => $amt, 'count' => $cnt];
+            }
         }
-        $applyDateScope($adjBaseQuery, 'stock_adjustments.date');
 
-        $adjOpQuery = clone $adjBaseQuery;
-        $this->applyOperatingAdjustmentScope($adjOpQuery, true);
+        usort($expCatGlobalMap, fn($a, $b) => $b['amount'] <=> $a['amount']);
+        $expenseCategories = array_map(fn($c) => [
+            'category' => $c['category'],
+            'amount' => round((float)$c['amount'], 2),
+            'count' => (int)$c['count'],
+        ], array_values($expCatGlobalMap));
 
-        $adjSummary = (clone $adjOpQuery)->selectRaw("
-            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as inventory_loss,
-            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as inventory_gain
-        ")->first();
-        $adjMonthly = (clone $adjOpQuery)
-            ->selectRaw("SUBSTR(stock_adjustments.date, 1, 7) as month_period, COALESCE(stock_adjustments.warehouse_name, 'Main Branch Outlet') as w_name, COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_loss, COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as adj_gain")
-            ->groupBy(DB::raw("SUBSTR(stock_adjustments.date, 1, 7)"), 'stock_adjustments.warehouse_name')
-            ->get()
-            ->keyBy(fn($a) => $a->month_period . '_' . $a->w_name);
-
-        $nonPnlAdjQuery = clone $adjBaseQuery;
-        $this->applyOperatingAdjustmentScope($nonPnlAdjQuery, false);
-        $nonPnlSummary = $nonPnlAdjQuery->selectRaw("
-            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'addition' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as non_pnl_additions,
-            COALESCE(SUM(CASE WHEN {$effAdjTypeSql} = 'subtraction' THEN stock_adjustment_items.subtotal ELSE 0 END), 0) as non_pnl_subtractions
-        ")->first();
-
-        $inventoryLoss = (float)($adjSummary->inventory_loss ?? 0);
-        $inventoryGain = (float)($adjSummary->inventory_gain ?? 0);
-        $nonPnlAdditions = (float)($nonPnlSummary->non_pnl_additions ?? 0);
-        $nonPnlSubtractions = (float)($nonPnlSummary->non_pnl_subtractions ?? 0);
         $nonPnlAdjustments = round($nonPnlAdditions - $nonPnlSubtractions, 2);
-
         $netInventoryLoss = max(0.0, round($inventoryLoss - $inventoryGain, 2));
 
         // Standard GAAP / Retail Accounting (Option A / BUG-008):
@@ -7350,7 +9596,7 @@ class ReportController extends Controller
 
         // 7. Monthly Period Ledger Breakdown (Union across Sales, Returns, Expenses, and Operating Adjustments)
         $periodKeysMap = [];
-        $registerKey = function (string $mPeriod, string $wName) use (&$periodKeysMap) {
+        $registerKey = function (string $mPeriod, string $wName) use (&$periodKeysMap): void {
             if ($mPeriod === '') return;
             $k = $mPeriod . '_' . $wName;
             if (!isset($periodKeysMap[$k])) {
@@ -7362,24 +9608,21 @@ class ReportController extends Controller
             }
         };
 
-        $salesMonthlyByKey = [];
-        foreach ($salesMonthly as $sm) {
-            $k = $sm->month_period . '_' . $sm->w_name;
-            $salesMonthlyByKey[$k] = $sm;
-            $registerKey((string)$sm->month_period, (string)$sm->w_name);
+        foreach ($salesMonthlyByKey as $sm) {
+            $registerKey((string)$sm['month_period'], (string)$sm['w_name']);
         }
         foreach ($returnsMonthly as $r) {
             $registerKey((string)$r->month_period, (string)$r->w_name);
         }
-        foreach ($expensesMonthly as $e) {
-            $registerKey((string)$e->month_period, (string)$e->w_name);
+        foreach ($expensesMonthlyMap as $e) {
+            $registerKey((string)$e['month_period'], (string)$e['w_name']);
         }
-        foreach ($adjMonthly as $a) {
-            $registerKey((string)$a->month_period, (string)$a->w_name);
+        foreach ($adjMonthlyMap as $a) {
+            $registerKey((string)$a['month_period'], (string)$a['w_name']);
         }
-        foreach ($prVarianceMonthly as $pv) {
-            if (abs((float)$pv->pr_variance) > 0.001) {
-                $registerKey((string)$pv->month_period, (string)$pv->w_name);
+        foreach ($prVarianceMonthlyMap as $pv) {
+            if (abs((float)$pv['pr_variance']) > 0.001) {
+                $registerKey((string)$pv['month_period'], (string)$pv['w_name']);
             }
         }
 
@@ -7389,6 +9632,7 @@ class ReportController extends Controller
             return $cmp !== 0 ? $cmp : strcmp($a['w_name'], $b['w_name']);
         });
 
+        $effectiveStatusFilter = $canViewCost ? $statusFilter : 'All';
         $periods = [];
         $idSeq = 1;
         foreach ($periodKeysMap as $pk) {
@@ -7397,30 +9641,30 @@ class ReportController extends Controller
             $mKey = $pk['key'];
 
             $sm = $salesMonthlyByKey[$mKey] ?? null;
-            $mGross = $sm ? (float)$sm->gross_sales : 0.0;
-            $mOrdersCount = $sm ? (int)$sm->orders_count : 0;
+            $mGross = $sm ? (float)$sm['gross_sales'] : 0.0;
+            $mOrdersCount = $sm ? (int)$sm['orders_count'] : 0;
             $retObj = $returnsMonthly->get($mKey);
             $mReturns = $retObj ? (float)$retObj->returns_total : 0.0;
             $mNetSales = round($mGross - $mReturns, 2);
 
-            $mCogs = (float)($cogsMonthlyMap[$mKey] ?? 0.0);
+            $mCogs = $canViewCost ? (float)($cogsMonthlyMap[$mKey] ?? 0.0) : 0.0;
 
             $mGrossProfit = round($mNetSales - $mCogs, 2);
             $mGrossMarginPct = $mNetSales > 0 ? round(($mGrossProfit / $mNetSales) * 100, 2) : 0.0;
 
             $mShippingIncome = round((float)($shippingMonthlyMap[$mKey] ?? 0.0), 2);
-            $expObj = $expensesMonthly->get($mKey);
-            $mExpenses = $expObj ? (float)$expObj->expenses_total : 0.0;
-            $adjMObj = $adjMonthly->get($mKey);
-            $mAdjLoss = $adjMObj ? (float)$adjMObj->adj_loss : 0.0;
-            $mAdjGain = $adjMObj ? (float)$adjMObj->adj_gain : 0.0;
-            $prVObj = $prVarianceMonthly->get($mKey);
-            $mPrVariance = $prVObj ? (float)$prVObj->pr_variance : 0.0;
+            $expObj = $expensesMonthlyMap[$mKey] ?? null;
+            $mExpenses = $expObj ? (float)$expObj['expenses_total'] : 0.0;
+            $adjMObj = $adjMonthlyMap[$mKey] ?? null;
+            $mAdjLoss = $adjMObj ? (float)$adjMObj['adj_loss'] : 0.0;
+            $mAdjGain = $adjMObj ? (float)$adjMObj['adj_gain'] : 0.0;
+            $prVObj = $prVarianceMonthlyMap[$mKey] ?? null;
+            $mPrVariance = $prVObj ? (float)$prVObj['pr_variance'] : 0.0;
             $mNetProfit = round($mGrossProfit + $mShippingIncome - $mExpenses - $mAdjLoss + $mAdjGain + $mPrVariance, 2);
             $mNetMarginPct = $mNetSales > 0 ? round(($mNetProfit / $mNetSales) * 100, 2) : 0.0;
 
-            $status = $mNetProfit >= 0 ? 'Profitable' : 'Loss';
-            if ($statusFilter !== 'All' && !empty($statusFilter) && strcasecmp($status, $statusFilter) !== 0) {
+            $status = $canViewCost ? ($mNetProfit >= 0 ? 'Profitable' : 'Loss') : 'Protected';
+            if ($effectiveStatusFilter !== 'All' && !empty($effectiveStatusFilter) && strcasecmp($status, $effectiveStatusFilter) !== 0) {
                 continue;
             }
 
@@ -7432,7 +9676,7 @@ class ReportController extends Controller
                 $matches = str_contains(strtolower($refNo), $q) ||
                            str_contains(strtolower($mPeriod), $q) ||
                            str_contains(strtolower($wName), $q) ||
-                           str_contains(strtolower($status), $q);
+                           ($canViewCost && str_contains(strtolower($status), $q));
                 if (!$matches) continue;
             }
 
@@ -7461,7 +9705,7 @@ class ReportController extends Controller
         }
 
         // Reconcile top KPI cards & secondary aggregates whenever statusFilter or search narrows the monthly ledger
-        if (!empty($search) || ($statusFilter !== 'All' && !empty($statusFilter))) {
+        if (!empty($search) || ($effectiveStatusFilter !== 'All' && !empty($effectiveStatusFilter))) {
             $grossSales = round((float)array_sum(array_column($periods, 'gross_sales')), 2);
             $saleReturns = round((float)array_sum(array_column($periods, 'sales_return')), 2);
             $netSales = round($grossSales - $saleReturns, 2);
@@ -7486,44 +9730,40 @@ class ReportController extends Controller
             $taxCollected = 0.0;
             $grossPurchases = 0.0;
             $purchaseReturns = 0.0;
+            $nonPnlAdditions = 0.0;
+            $nonPnlSubtractions = 0.0;
+            $catMap = [];
             foreach ($matchedKeys as $mk => $_) {
                 $taxCollected += (float)($taxMonthlyMap[$mk] ?? 0.0);
-                $gpObj = $grossPurchasesMonthly->get($mk);
-                $grossPurchases += $gpObj ? (float)$gpObj->gross_purchases : 0.0;
+                $grossPurchases += (float)($grossPurchasesMonthlyMap[$mk] ?? 0.0);
                 $purchaseReturns += (float)($prReturnsMonthlyMap[$mk] ?? 0.0);
+                if (isset($nonPnlMonthlyMap[$mk])) {
+                    $nonPnlAdditions += (float)$nonPnlMonthlyMap[$mk]['add'];
+                    $nonPnlSubtractions += (float)$nonPnlMonthlyMap[$mk]['sub'];
+                }
+                foreach ($expRowsByKey[$mk] ?? [] as $fec) {
+                    $cat = $fec['category'];
+                    if (!isset($catMap[$cat])) {
+                        $catMap[$cat] = ['category' => $cat, 'amount' => 0.0, 'count' => 0];
+                    }
+                    $catMap[$cat]['amount'] += (float)$fec['amount'];
+                    $catMap[$cat]['count'] += (int)$fec['count'];
+                }
             }
             $taxCollected = round(max(0.0, $taxCollected), 2);
             $grossPurchases = round($grossPurchases, 2);
             $purchaseReturns = round($purchaseReturns, 2);
             $netPurchases = round($grossPurchases - $purchaseReturns, 2);
+            $nonPnlAdditions = round($nonPnlAdditions, 2);
+            $nonPnlSubtractions = round($nonPnlSubtractions, 2);
+            $nonPnlAdjustments = round($nonPnlAdditions - $nonPnlSubtractions, 2);
 
-            if (empty($matchedKeys)) {
-                $expenseCategories = [];
-            } else {
-                $filteredExpCatRows = (clone $expQuery)
-                    ->selectRaw("SUBSTR(date, 1, 7) as month_period, COALESCE(warehouse_name, 'Main Branch Outlet') as w_name, COALESCE(expense_category_name, 'General Expenses') as category, COALESCE(SUM(amount), 0) as total_amount, COUNT(id) as count")
-                    ->groupBy(DB::raw("SUBSTR(date, 1, 7)"), 'warehouse_name', DB::raw("COALESCE(expense_category_name, 'General Expenses')"))
-                    ->get();
-                $catMap = [];
-                foreach ($filteredExpCatRows as $fec) {
-                    $mk = $fec->month_period . '_' . $fec->w_name;
-                    if (!isset($matchedKeys[$mk])) {
-                        continue;
-                    }
-                    $cat = $fec->category;
-                    if (!isset($catMap[$cat])) {
-                        $catMap[$cat] = ['category' => $cat, 'amount' => 0.0, 'count' => 0];
-                    }
-                    $catMap[$cat]['amount'] += (float)$fec->total_amount;
-                    $catMap[$cat]['count'] += (int)$fec->count;
-                }
-                usort($catMap, fn($a, $b) => $b['amount'] <=> $a['amount']);
-                $expenseCategories = array_map(fn($c) => [
-                    'category' => $c['category'],
-                    'amount' => round((float)$c['amount'], 2),
-                    'count' => (int)$c['count'],
-                ], array_values($catMap));
-            }
+            usort($catMap, fn($a, $b) => $b['amount'] <=> $a['amount']);
+            $expenseCategories = array_map(fn($c) => [
+                'category' => $c['category'],
+                'amount' => round((float)$c['amount'], 2),
+                'count' => (int)$c['count'],
+            ], array_values($catMap));
         }
 
         $summary = [
@@ -7768,6 +10008,16 @@ class ReportController extends Controller
             $resolvedName = ($rawName === '' || str_starts_with($rawName, 'Retail Product #'))
                 ? $fallbackItemName
                 : $rawName;
+            $mask = $isCostMovement && !$canViewCost;
+            $rawUser = trim((string)($item->user_name ?? ''));
+            if ($rawUser === '') {
+                $rawUser = trim((string)($item->created_by ?? ''));
+            }
+            $rawNotes = trim((string)($item->notes ?? ''));
+            $rawRecvNotes = trim((string)($item->receiving_notes ?? ''));
+            if ($rawRecvNotes !== '' && $rawRecvNotes !== $rawNotes) {
+                $rawNotes = $rawNotes !== '' ? ($rawNotes . ' • Recv: ' . $rawRecvNotes) : $rawRecvNotes;
+            }
             return [
                 'id' => (int)($item->transaction_id ?? $item->id ?? 0),
                 'created_on' => $createdOn,
@@ -7776,7 +10026,22 @@ class ReportController extends Controller
                 'party_name' => (string)($item->party_name ?? '—'),
                 'warehouse_name' => (string)($item->warehouse_name ?? '—'),
                 'quantity' => (float)($item->quantity ?? 0),
-                'subtotal' => ($isCostMovement && !$canViewCost) ? 0.0 : (float)($item->subtotal ?? 0),
+                'subtotal' => $mask ? 0.0 : (float)($item->subtotal ?? 0),
+                'status' => (string)($item->status ?? ''),
+                'payment_status' => (string)($item->payment_status ?? ''),
+                'grand_total' => $mask ? 0.0 : (float)($item->grand_total ?? 0),
+                'paid_amount' => $mask ? 0.0 : (float)($item->paid_amount ?? 0),
+                'due_amount' => $mask ? 0.0 : (float)($item->due_amount ?? 0),
+                'credit_amount' => $mask ? 0.0 : (float)($item->credit_amount ?? 0),
+                'user_name' => $rawUser,
+                'notes' => $rawNotes,
+                'return_reason' => trim((string)($item->return_reason ?? '')),
+                'linked_reference' => trim((string)($item->linked_reference ?? '')),
+                'from_warehouse' => trim((string)($item->from_warehouse ?? '')),
+                'to_warehouse' => trim((string)($item->to_warehouse ?? '')),
+                'shipping_charge' => (float)($item->shipping_charge ?? 0),
+                'other_charge' => (float)($item->other_charge ?? 0),
+                'payment_method' => trim((string)($item->payment_method ?? '')),
             ];
         };
         $mapCostRow = fn ($item) => $mapRow($item, true);
@@ -7805,7 +10070,7 @@ class ReportController extends Controller
             });
         }
 
-        $salesQuery->select(
+        $saleSelects = [
             'sales.id as transaction_id',
             'sales.date',
             'sales.created_at',
@@ -7814,8 +10079,24 @@ class ReportController extends Controller
             'sales.customer_name as party_name',
             'sales.warehouse_name',
             DB::raw('COALESCE(NULLIF(sale_items.base_quantity, 0), sale_items.quantity * COALESCE(NULLIF(sale_items.conversion_rate, 0), 1)) as quantity'),
-            'sale_items.subtotal'
-        );
+            'sale_items.subtotal',
+            'sales.status',
+            'sales.payment_status',
+            'sales.grand_total',
+            'sales.paid_amount',
+            'sales.due_amount',
+            'sales.notes',
+        ];
+        if ($this->accounting()->schemaHasColumn('sales', 'returned_credit_amount')) {
+            $saleSelects[] = 'sales.returned_credit_amount as credit_amount';
+        }
+        if ($this->accounting()->schemaHasColumn('sales', 'user_name')) {
+            $saleSelects[] = 'sales.user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('sales', 'created_by')) {
+            $saleSelects[] = 'sales.created_by';
+        }
+        $salesQuery->select($saleSelects);
 
         if (!empty($allowedOutlets)) {
             $salesQuery->whereIn('sales.warehouse_id', $allowedOutlets);
@@ -7862,7 +10143,7 @@ class ReportController extends Controller
             });
         }
 
-        $purchQuery->select(
+        $purchSelects = [
             'purchases.id as transaction_id',
             'purchases.date',
             'purchases.created_at',
@@ -7871,8 +10152,24 @@ class ReportController extends Controller
             'purchases.supplier_name as party_name',
             'purchases.warehouse_name',
             DB::raw('COALESCE(NULLIF(purchase_items.base_quantity, 0), purchase_items.quantity * COALESCE(NULLIF(purchase_items.conversion_rate, 0), 1)) as quantity'),
-            'purchase_items.subtotal'
-        );
+            'purchase_items.subtotal',
+            'purchases.status',
+            'purchases.payment_status',
+            'purchases.grand_total',
+            'purchases.paid_amount',
+            'purchases.due_amount',
+            'purchases.notes',
+        ];
+        if ($this->accounting()->schemaHasColumn('purchases', 'returned_credit_amount')) {
+            $purchSelects[] = 'purchases.returned_credit_amount as credit_amount';
+        }
+        if ($this->accounting()->schemaHasColumn('purchases', 'user_name')) {
+            $purchSelects[] = 'purchases.user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('purchases', 'created_by')) {
+            $purchSelects[] = 'purchases.created_by';
+        }
+        $purchQuery->select($purchSelects);
 
         if (!empty($allowedOutlets)) {
             $purchQuery->whereIn('purchases.warehouse_id', $allowedOutlets);
@@ -7897,7 +10194,19 @@ class ReportController extends Controller
 
         // 4. Movements: Sales Returns (cost-layer indexed lookup + bounded fallback for unlayered legacy rows)
         $saleRefNos = $salesList->pluck('reference')->unique()->filter()->toArray();
-        $srCols = ['id', 'date', 'created_at', 'reference_no', 'sale_reference_no', 'customer_name', 'warehouse_name', 'grand_total', 'items_payload'];
+        $srCols = ['id', 'date', 'created_at', 'reference_no', 'sale_reference_no', 'customer_name', 'warehouse_name', 'status', 'payment_status', 'grand_total', 'paid_amount', 'due_amount', 'notes', 'items_payload'];
+        if ($this->accounting()->schemaHasColumn('sale_returns', 'applied_credit_amount')) {
+            $srCols[] = 'applied_credit_amount';
+        }
+        if ($this->accounting()->schemaHasColumn('sale_returns', 'return_reason')) {
+            $srCols[] = 'return_reason';
+        }
+        if ($this->accounting()->schemaHasColumn('sale_returns', 'user_name')) {
+            $srCols[] = 'user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('sale_returns', 'created_by')) {
+            $srCols[] = 'created_by';
+        }
         $buildSrBase = function () use ($allowedOutlets, $warehouseId, $warehouseName, $search) {
             $q = DB::table('sale_returns');
             $this->applyActiveDocumentFilter($q, 'status');
@@ -7947,15 +10256,26 @@ class ReportController extends Controller
             if (!is_array($rawSrItems) || empty($rawSrItems)) {
                 if (!empty($saleRefNos) && in_array($srRow->sale_reference_no, $saleRefNos, true)) {
                     $saleReturnsList->push($mapRow((object)[
-                        'transaction_id' => $srRow->id,
-                        'date'           => $srRow->date,
-                        'created_at'     => $srRow->created_at,
-                        'reference_no'   => $srRow->reference_no,
-                        'product_name'   => $fallbackItemName,
-                        'party_name'     => $srRow->customer_name,
-                        'warehouse_name' => $srRow->warehouse_name,
-                        'quantity'       => 1.0,
-                        'subtotal'       => (float)$srRow->grand_total,
+                        'transaction_id'   => $srRow->id,
+                        'date'             => $srRow->date,
+                        'created_at'       => $srRow->created_at,
+                        'reference_no'     => $srRow->reference_no,
+                        'product_name'     => $fallbackItemName,
+                        'party_name'       => $srRow->customer_name,
+                        'warehouse_name'   => $srRow->warehouse_name,
+                        'quantity'         => 1.0,
+                        'subtotal'         => (float)$srRow->grand_total,
+                        'status'           => $srRow->status ?? '',
+                        'payment_status'   => $srRow->payment_status ?? '',
+                        'grand_total'      => (float)($srRow->grand_total ?? 0),
+                        'paid_amount'      => (float)($srRow->paid_amount ?? 0),
+                        'due_amount'       => (float)($srRow->due_amount ?? 0),
+                        'credit_amount'    => (float)($srRow->applied_credit_amount ?? 0),
+                        'linked_reference' => $srRow->sale_reference_no ?? '',
+                        'user_name'        => $srRow->user_name ?? '',
+                        'created_by'       => $srRow->created_by ?? '',
+                        'notes'            => $srRow->notes ?? '',
+                        'return_reason'    => $srRow->return_reason ?? '',
                     ]));
                 }
                 return;
@@ -7988,15 +10308,26 @@ class ReportController extends Controller
             }
             if ($matchedQty > 0.0001) {
                 $saleReturnsList->push($mapRow((object)[
-                    'transaction_id' => $srRow->id,
-                    'date'           => $srRow->date,
-                    'created_at'     => $srRow->created_at,
-                    'reference_no'   => $srRow->reference_no,
-                    'product_name'   => $matchedName,
-                    'party_name'     => $srRow->customer_name,
-                    'warehouse_name' => $srRow->warehouse_name,
-                    'quantity'       => $matchedQty,
-                    'subtotal'       => $matchedSubtotal,
+                    'transaction_id'   => $srRow->id,
+                    'date'             => $srRow->date,
+                    'created_at'       => $srRow->created_at,
+                    'reference_no'     => $srRow->reference_no,
+                    'product_name'     => $matchedName,
+                    'party_name'       => $srRow->customer_name,
+                    'warehouse_name'   => $srRow->warehouse_name,
+                    'quantity'         => $matchedQty,
+                    'subtotal'         => $matchedSubtotal,
+                    'status'           => $srRow->status ?? '',
+                    'payment_status'   => $srRow->payment_status ?? '',
+                    'grand_total'      => (float)($srRow->grand_total ?? 0),
+                    'paid_amount'      => (float)($srRow->paid_amount ?? 0),
+                    'due_amount'       => (float)($srRow->due_amount ?? 0),
+                    'credit_amount'    => (float)($srRow->applied_credit_amount ?? 0),
+                    'linked_reference' => $srRow->sale_reference_no ?? '',
+                    'user_name'        => $srRow->user_name ?? '',
+                    'created_by'       => $srRow->created_by ?? '',
+                    'notes'            => $srRow->notes ?? '',
+                    'return_reason'    => $srRow->return_reason ?? '',
                 ]));
             }
         };
@@ -8030,7 +10361,19 @@ class ReportController extends Controller
 
         // 5. Movements: Purchases Returns (cost-layer indexed lookup + bounded fallback for unlayered legacy rows)
         $purchRefNos = $purchasesList->pluck('reference')->unique()->filter()->toArray();
-        $prCols = ['id', 'date', 'created_at', 'reference_no', 'purchase_reference_no', 'supplier_name', 'warehouse_name', 'grand_total', 'items_payload'];
+        $prCols = ['id', 'date', 'created_at', 'reference_no', 'purchase_reference_no', 'supplier_name', 'warehouse_name', 'status', 'payment_status', 'grand_total', 'paid_amount', 'due_amount', 'notes', 'items_payload'];
+        if ($this->accounting()->schemaHasColumn('purchase_returns', 'allocated_credit_amount')) {
+            $prCols[] = 'allocated_credit_amount';
+        }
+        if ($this->accounting()->schemaHasColumn('purchase_returns', 'return_reason')) {
+            $prCols[] = 'return_reason';
+        }
+        if ($this->accounting()->schemaHasColumn('purchase_returns', 'user_name')) {
+            $prCols[] = 'user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('purchase_returns', 'created_by')) {
+            $prCols[] = 'created_by';
+        }
         $buildPrBase = function () use ($allowedOutlets, $warehouseId, $warehouseName, $search) {
             $q = DB::table('purchase_returns')->whereIn('status', ['Completed', 'Received']);
             if (!empty($allowedOutlets)) {
@@ -8079,15 +10422,26 @@ class ReportController extends Controller
             if (!is_array($rawPrItems) || empty($rawPrItems)) {
                 if (!empty($purchRefNos) && in_array($prRow->purchase_reference_no, $purchRefNos, true)) {
                     $purchReturnsList->push($mapCostRow((object)[
-                        'transaction_id' => $prRow->id,
-                        'date'           => $prRow->date,
-                        'created_at'     => $prRow->created_at,
-                        'reference_no'   => $prRow->reference_no,
-                        'product_name'   => $fallbackItemName,
-                        'party_name'     => $prRow->supplier_name,
-                        'warehouse_name' => $prRow->warehouse_name,
-                        'quantity'       => 1.0,
-                        'subtotal'       => (float)$prRow->grand_total,
+                        'transaction_id'   => $prRow->id,
+                        'date'             => $prRow->date,
+                        'created_at'       => $prRow->created_at,
+                        'reference_no'     => $prRow->reference_no,
+                        'product_name'     => $fallbackItemName,
+                        'party_name'       => $prRow->supplier_name,
+                        'warehouse_name'   => $prRow->warehouse_name,
+                        'quantity'         => 1.0,
+                        'subtotal'         => (float)$prRow->grand_total,
+                        'status'           => $prRow->status ?? '',
+                        'payment_status'   => $prRow->payment_status ?? '',
+                        'grand_total'      => (float)($prRow->grand_total ?? 0),
+                        'paid_amount'      => (float)($prRow->paid_amount ?? 0),
+                        'due_amount'       => (float)($prRow->due_amount ?? 0),
+                        'credit_amount'    => (float)($prRow->allocated_credit_amount ?? 0),
+                        'linked_reference' => $prRow->purchase_reference_no ?? '',
+                        'user_name'        => $prRow->user_name ?? '',
+                        'created_by'       => $prRow->created_by ?? '',
+                        'notes'            => $prRow->notes ?? '',
+                        'return_reason'    => $prRow->return_reason ?? '',
                     ]));
                 }
                 return;
@@ -8120,15 +10474,26 @@ class ReportController extends Controller
             }
             if ($matchedQty > 0.0001) {
                 $purchReturnsList->push($mapCostRow((object)[
-                    'transaction_id' => $prRow->id,
-                    'date'           => $prRow->date,
-                    'created_at'     => $prRow->created_at,
-                    'reference_no'   => $prRow->reference_no,
-                    'product_name'   => $matchedName,
-                    'party_name'     => $prRow->supplier_name,
-                    'warehouse_name' => $prRow->warehouse_name,
-                    'quantity'       => round($matchedQty, 4),
-                    'subtotal'       => round($matchedSubtotal, 2),
+                    'transaction_id'   => $prRow->id,
+                    'date'             => $prRow->date,
+                    'created_at'       => $prRow->created_at,
+                    'reference_no'     => $prRow->reference_no,
+                    'product_name'     => $matchedName,
+                    'party_name'       => $prRow->supplier_name,
+                    'warehouse_name'   => $prRow->warehouse_name,
+                    'quantity'         => round($matchedQty, 4),
+                    'subtotal'         => round($matchedSubtotal, 2),
+                    'status'           => $prRow->status ?? '',
+                    'payment_status'   => $prRow->payment_status ?? '',
+                    'grand_total'      => (float)($prRow->grand_total ?? 0),
+                    'paid_amount'      => (float)($prRow->paid_amount ?? 0),
+                    'due_amount'       => (float)($prRow->due_amount ?? 0),
+                    'credit_amount'    => (float)($prRow->allocated_credit_amount ?? 0),
+                    'linked_reference' => $prRow->purchase_reference_no ?? '',
+                    'user_name'        => $prRow->user_name ?? '',
+                    'created_by'       => $prRow->created_by ?? '',
+                    'notes'            => $prRow->notes ?? '',
+                    'return_reason'    => $prRow->return_reason ?? '',
                 ]));
             }
         };
@@ -8183,7 +10548,7 @@ class ReportController extends Controller
             });
         }
 
-        $adjQuery->select(
+        $adjSelects = [
             'stock_adjustments.id as transaction_id',
             'stock_adjustments.date',
             'stock_adjustments.created_at',
@@ -8192,8 +10557,16 @@ class ReportController extends Controller
             DB::raw("COALESCE(NULLIF(TRIM(stock_adjustment_items.type), ''), stock_adjustments.type) as party_name"),
             'stock_adjustments.warehouse_name',
             DB::raw("COALESCE(NULLIF(stock_adjustment_items.base_quantity, 0), stock_adjustment_items.quantity * COALESCE(NULLIF(stock_adjustment_items.conversion_rate, 0), 1)) as quantity"),
-            'stock_adjustment_items.subtotal'
-        );
+            'stock_adjustment_items.subtotal',
+            'stock_adjustments.notes',
+        ];
+        if ($this->accounting()->schemaHasColumn('stock_adjustments', 'user_name')) {
+            $adjSelects[] = 'stock_adjustments.user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('stock_adjustments', 'created_by')) {
+            $adjSelects[] = 'stock_adjustments.created_by';
+        }
+        $adjQuery->select($adjSelects);
 
         if (!empty($allowedOutlets)) {
             $adjQuery->whereIn('stock_adjustments.warehouse_id', $allowedOutlets);
@@ -8244,7 +10617,7 @@ class ReportController extends Controller
             ? "(stock_transfers.from_warehouse || ' ➔ ' || stock_transfers.to_warehouse) as party_name"
             : "CONCAT(stock_transfers.from_warehouse, ' ➔ ', stock_transfers.to_warehouse) as party_name";
 
-        $transQuery->select(
+        $transSelects = [
             'stock_transfers.id as transaction_id',
             'stock_transfers.date',
             'stock_transfers.created_at',
@@ -8253,8 +10626,29 @@ class ReportController extends Controller
             DB::raw($partyExpr),
             'stock_transfers.to_warehouse as warehouse_name',
             DB::raw('COALESCE(NULLIF(stock_transfer_items.base_quantity, 0), stock_transfer_items.quantity * COALESCE(NULLIF(stock_transfer_items.conversion_rate, 0), 1)) as quantity'),
-            'stock_transfer_items.subtotal'
-        );
+            'stock_transfer_items.subtotal',
+            'stock_transfers.status',
+            'stock_transfers.from_warehouse',
+            'stock_transfers.to_warehouse',
+            'stock_transfers.shipping_charge',
+            'stock_transfers.notes',
+        ];
+        if ($this->accounting()->schemaHasColumn('stock_transfers', 'other_charge')) {
+            $transSelects[] = 'stock_transfers.other_charge';
+        }
+        if ($this->accounting()->schemaHasColumn('stock_transfers', 'payment_method')) {
+            $transSelects[] = 'stock_transfers.payment_method';
+        }
+        if ($this->accounting()->schemaHasColumn('stock_transfers', 'receiving_notes')) {
+            $transSelects[] = 'stock_transfers.receiving_notes';
+        }
+        if ($this->accounting()->schemaHasColumn('stock_transfers', 'user_name')) {
+            $transSelects[] = 'stock_transfers.user_name';
+        }
+        if ($this->accounting()->schemaHasColumn('stock_transfers', 'created_by')) {
+            $transSelects[] = 'stock_transfers.created_by';
+        }
+        $transQuery->select($transSelects);
 
         if (!empty($allowedOutlets)) {
             $transQuery->where(function ($q) use ($allowedOutlets) {
@@ -8326,6 +10720,8 @@ class ReportController extends Controller
             }
         }
 
+        $alertQtyVal = (float)($product->alert_quantity ?: ($product->stock_alert ?: ($product->low_qty ?: 10)));
+
         return $this->noStoreJson([
             'status' => 'success',
             'cost_masked' => !$canViewCost,
@@ -8334,11 +10730,15 @@ class ReportController extends Controller
                     'id' => $product->id,
                     'variant_id' => $selectedVariant ? $selectedVariant->id : null,
                     'name' => $fallbackItemName,
+                    'alternative_name' => (string)($product->alternative_name ?? ''),
                     'code' => $selectedVariant ? ($selectedVariant->sku ?? $selectedVariant->barcode ?? $product->code ?? '') : ($product->code ?? $product->sku ?? ''),
                     'sku' => $selectedVariant ? ($selectedVariant->sku ?? $product->sku ?? '') : ($product->sku ?? ''),
+                    'brand_name' => (string)($product->brand_name ?? ''),
                     'category_name' => $product->category_name ?? '',
                     'unit_name' => $product->unit_name ?? '',
                     'stock_quantity' => $effectiveStockQty,
+                    'alert_quantity' => $alertQtyVal,
+                    'stock_alert' => $alertQtyVal,
                     'cost_price' => $canViewCost ? (float)($selectedVariant ? ($selectedVariant->cost_price ?: $product->cost_price) : $product->cost_price) : 0.0,
                     'retail_price' => (float)($selectedVariant ? ($selectedVariant->selling_price ?: $product->retail_price ?: $product->selling_price) : ($product->retail_price ?: $product->selling_price)),
                     'image_url' => $selectedVariant && !empty($selectedVariant->image_url) ? $selectedVariant->image_url : ($product->image_url ?? ''),
@@ -9813,6 +12213,7 @@ class ReportController extends Controller
                 SUBSTRING(sales.date, 1, 10) as sale_date,
                 COALESCE(sales.warehouse_id, 1) as w_id,
                 COALESCE(SUM(COALESCE(sale_items.tax, 0)), 0) as line_tax,
+                COALESCE(SUM(COALESCE(sale_items.discount, 0)), 0) as line_discount,
                 COALESCE(SUM(CASE WHEN COALESCE(sale_items.total_cogs, 0) > 0 THEN sale_items.total_cogs ELSE 0 END), 0) as total_cogs,
                 COALESCE(SUM(CASE WHEN COALESCE(sale_items.total_cogs, 0) <= 0 THEN 1 ELSE 0 END), 0) as missing_cogs_cnt
             ")
@@ -9821,11 +12222,13 @@ class ReportController extends Controller
 
         $cogsAgg = [];
         $lineTaxByBucket = [];
+        $lineDiscountByBucket = [];
         $missingCogsCnt = 0;
         foreach ($cogsAndLineTaxRows as $cr) {
             $bKey = $cr->sale_date . '_' . (int)$cr->w_id;
             $cogsAgg[$bKey] = (float)$cr->total_cogs;
             $lineTaxByBucket[$bKey] = (float)$cr->line_tax;
+            $lineDiscountByBucket[$bKey] = (float)$cr->line_discount;
             $missingCogsCnt += (int)($cr->missing_cogs_cnt ?? 0);
         }
 
@@ -9936,9 +12339,10 @@ class ReportController extends Controller
             $b = $initZBucket($d, $wId, (string)$sr->w_name);
             $b->tx_count = (int)$sr->tx_count;
             $lineTax = (float)($lineTaxByBucket[$bKey] ?? 0.0);
+            $lineDiscount = (float)($lineDiscountByBucket[$bKey] ?? 0.0);
             $b->gross_sales = max(0.0, (float)$sr->pre_line_tax_sales - $lineTax);
             $b->tax_amount = (float)$sr->order_tax + $lineTax;
-            $b->discount = (float)$sr->discount_sum;
+            $b->discount = round((float)$sr->discount_sum + $lineDiscount, 2);
             $fb = $fbByBucket[$bKey] ?? null;
             if ($fb) {
                 $b->cash_sales = (float)$fb->fb_cash;
@@ -19426,11 +21830,26 @@ class ReportController extends Controller
         $needSalesMeta = !$skipSummary || $type === 'all' || $type === 'sales';
         $needPurchMeta = !$skipSummary || $type === 'all' || $type === 'purchases';
 
+        $embeddedSaleTaxSql = $this->embeddedSaleItemTaxSql('si', 'sales');
+        $embeddedSaleTaxChkSql = $this->embeddedSaleItemTaxSql('si_chk', 'sales');
+        $embeddedPurchTaxSql = $this->embeddedPurchaseItemTaxSql('pi', 'purchases');
+        $embeddedPurchTaxChkSql = $this->embeddedPurchaseItemTaxSql('pi_chk', 'purchases');
+
         $hasAnySaleLineTax = $needSalesMeta
-            ? DB::table('sale_items')->where('tax', '>', 0)->limit(1)->exists()
+            ? (clone $salesQuery)
+                ->join('sale_items as si', 'si.sale_id', '=', 'sales.id')
+                ->where('si.tax', '>', 0)
+                ->whereRaw("{$embeddedSaleTaxSql} > 0")
+                ->limit(1)
+                ->exists()
             : false;
         $hasAnyPurchLineTax = $needPurchMeta
-            ? DB::table('purchase_items')->where('tax', '>', 0)->limit(1)->exists()
+            ? (clone $purchQuery)
+                ->join('purchase_items as pi', 'pi.purchase_id', '=', 'purchases.id')
+                ->where('pi.tax', '>', 0)
+                ->whereRaw("{$embeddedPurchTaxSql} > 0")
+                ->limit(1)
+                ->exists()
             : false;
 
         $saleLineRows = collect();
@@ -19441,7 +21860,8 @@ class ReportController extends Controller
             $saleLineRows = (clone $salesQuery)
                 ->join('sale_items as si', 'si.sale_id', '=', 'sales.id')
                 ->where('si.tax', '>', 0)
-                ->selectRaw('sales.id, sales.tax_amount, sales.subtotal, sales.discount, sales.shipping, sales.grand_total, SUM(si.tax) as line_tax_sum, SUM(CASE WHEN (COALESCE(si.subtotal, 0) - COALESCE(si.tax, 0)) > 0 THEN (COALESCE(si.subtotal, 0) - COALESCE(si.tax, 0)) ELSE 0 END) as taxable_line_base, SUM(COALESCE(si.subtotal, 0)) as taxable_line_gross')
+                ->whereRaw("{$embeddedSaleTaxSql} > 0")
+                ->selectRaw("sales.id, sales.tax_amount, sales.subtotal, sales.discount, sales.shipping, sales.grand_total, SUM({$embeddedSaleTaxSql}) as line_tax_sum, SUM(CASE WHEN (COALESCE(si.subtotal, 0) - {$embeddedSaleTaxSql}) > 0 THEN (COALESCE(si.subtotal, 0) - {$embeddedSaleTaxSql}) ELSE 0 END) as taxable_line_base, SUM(COALESCE(si.subtotal, 0)) as taxable_line_gross")
                 ->groupBy('sales.id', 'sales.tax_amount', 'sales.subtotal', 'sales.discount', 'sales.shipping', 'sales.grand_total')
                 ->get();
             foreach ($saleLineRows as $lr) {
@@ -19468,7 +21888,8 @@ class ReportController extends Controller
             $purchLineRows = (clone $purchQuery)
                 ->join('purchase_items as pi', 'pi.purchase_id', '=', 'purchases.id')
                 ->where('pi.tax', '>', 0)
-                ->selectRaw('purchases.id, purchases.tax_amount, purchases.discount, purchases.shipping, purchases.grand_total, SUM(pi.tax) as line_tax_sum, SUM(CASE WHEN (COALESCE(pi.subtotal, 0) - COALESCE(pi.tax, 0)) > 0 THEN (COALESCE(pi.subtotal, 0) - COALESCE(pi.tax, 0)) ELSE 0 END) as taxable_line_base, SUM(COALESCE(pi.subtotal, 0)) as taxable_line_gross')
+                ->whereRaw("{$embeddedPurchTaxSql} > 0")
+                ->selectRaw("purchases.id, purchases.tax_amount, purchases.discount, purchases.shipping, purchases.grand_total, SUM({$embeddedPurchTaxSql}) as line_tax_sum, SUM(CASE WHEN (COALESCE(pi.subtotal, 0) - {$embeddedPurchTaxSql}) > 0 THEN (COALESCE(pi.subtotal, 0) - {$embeddedPurchTaxSql}) ELSE 0 END) as taxable_line_base, SUM(COALESCE(pi.subtotal, 0)) as taxable_line_gross")
                 ->groupBy('purchases.id', 'purchases.tax_amount', 'purchases.discount', 'purchases.shipping', 'purchases.grand_total')
                 ->get();
             foreach ($purchLineRows as $pr) {
@@ -19513,11 +21934,12 @@ class ReportController extends Controller
             // Use whereNotExists instead of >500 bind-param whereNotIn so mixed-exempt taxable base isolation stays exact at any scale.
             $hdrSalesQuery = (clone $salesQuery)->where('sales.tax_amount', '>', 0);
             if ($hasAnySaleLineTax) {
-                $hdrSalesQuery->whereNotExists(function ($sub) {
+                $hdrSalesQuery->whereNotExists(function ($sub) use ($embeddedSaleTaxChkSql) {
                     $sub->select(DB::raw(1))
                         ->from('sale_items as si_chk')
                         ->whereColumn('si_chk.sale_id', 'sales.id')
-                        ->where('si_chk.tax', '>', 0);
+                        ->where('si_chk.tax', '>', 0)
+                        ->whereRaw("{$embeddedSaleTaxChkSql} > 0");
                 });
             }
             $hdrSalesAgg = $hdrSalesQuery
@@ -19648,11 +22070,12 @@ class ReportController extends Controller
             // 3. Input Tax from Taxable Recoverable Purchases (ONLY tax > 0)
             $hdrPurchQuery = (clone $purchQuery)->where('purchases.tax_amount', '>', 0);
             if ($hasAnyPurchLineTax) {
-                $hdrPurchQuery->whereNotExists(function ($sub) {
+                $hdrPurchQuery->whereNotExists(function ($sub) use ($embeddedPurchTaxChkSql) {
                     $sub->select(DB::raw(1))
                         ->from('purchase_items as pi_chk')
                         ->whereColumn('pi_chk.purchase_id', 'purchases.id')
-                        ->where('pi_chk.tax', '>', 0);
+                        ->where('pi_chk.tax', '>', 0)
+                        ->whereRaw("{$embeddedPurchTaxChkSql} > 0");
                 });
             }
             $hdrPurchAgg = $hdrPurchQuery
@@ -19733,7 +22156,7 @@ class ReportController extends Controller
         }
 
         // Taxable Invoices with Tax Breakdown (Progressive pagination per tab)
-        $applyTaxableSaleScope = function ($q) use ($hasAnySaleLineTax, $saleLineIds) {
+        $applyTaxableSaleScope = function ($q) use ($hasAnySaleLineTax, $saleLineIds, $embeddedSaleTaxSql) {
             if (!$hasAnySaleLineTax) {
                 $q->where('sales.tax_amount', '>', 0);
             } elseif (!empty($saleLineIds) && count($saleLineIds) <= 500) {
@@ -19742,9 +22165,9 @@ class ReportController extends Controller
                        ->orWhereIn('sales.id', $saleLineIds);
                 });
             } else {
-                $q->where(function ($tq) {
+                $q->where(function ($tq) use ($embeddedSaleTaxSql) {
                     $tq->where('sales.tax_amount', '>', 0)
-                       ->orWhereRaw('EXISTS (SELECT 1 FROM sale_items si WHERE si.sale_id = sales.id AND si.tax > 0)');
+                       ->orWhereRaw("EXISTS (SELECT 1 FROM sale_items si WHERE si.sale_id = sales.id AND si.tax > 0 AND {$embeddedSaleTaxSql} > 0)");
                 });
             }
         };
@@ -19788,11 +22211,13 @@ class ReportController extends Controller
             $lineTaxForPage = $saleLineTaxById;
             if (empty($lineTaxForPage) && $hasAnySaleLineTax && $pageSaleRows->isNotEmpty()) {
                 foreach (array_chunk($pageSaleRows->pluck('id')->all(), 400) as $idChunk) {
-                    foreach (DB::table('sale_items')
-                        ->whereIn('sale_id', $idChunk)
-                        ->where('tax', '>', 0)
-                        ->selectRaw('sale_id, COALESCE(SUM(tax), 0) as lt')
-                        ->groupBy('sale_id')
+                    foreach (DB::table('sale_items as si')
+                        ->join('sales', 'sales.id', '=', 'si.sale_id')
+                        ->whereIn('si.sale_id', $idChunk)
+                        ->where('si.tax', '>', 0)
+                        ->whereRaw("{$embeddedSaleTaxSql} > 0")
+                        ->selectRaw("si.sale_id, COALESCE(SUM({$embeddedSaleTaxSql}), 0) as lt")
+                        ->groupBy('si.sale_id')
                         ->pluck('lt', 'sale_id') as $sid => $lt) {
                         $lineTaxForPage[(int)$sid] = (float)$lt;
                     }
@@ -19830,7 +22255,7 @@ class ReportController extends Controller
             });
         }
 
-        $applyTaxablePurchaseScope = function ($q) use ($hasAnyPurchLineTax, $purchLineIds) {
+        $applyTaxablePurchaseScope = function ($q) use ($hasAnyPurchLineTax, $purchLineIds, $embeddedPurchTaxSql) {
             if (!$hasAnyPurchLineTax) {
                 $q->where('purchases.tax_amount', '>', 0);
             } elseif (!empty($purchLineIds) && count($purchLineIds) <= 500) {
@@ -19839,9 +22264,9 @@ class ReportController extends Controller
                        ->orWhereIn('purchases.id', $purchLineIds);
                 });
             } else {
-                $q->where(function ($tq) {
+                $q->where(function ($tq) use ($embeddedPurchTaxSql) {
                     $tq->where('purchases.tax_amount', '>', 0)
-                       ->orWhereRaw('EXISTS (SELECT 1 FROM purchase_items pi WHERE pi.purchase_id = purchases.id AND pi.tax > 0)');
+                       ->orWhereRaw("EXISTS (SELECT 1 FROM purchase_items pi WHERE pi.purchase_id = purchases.id AND pi.tax > 0 AND {$embeddedPurchTaxSql} > 0)");
                 });
             }
         };
@@ -19884,11 +22309,13 @@ class ReportController extends Controller
             $lineTaxForPurchPage = $purchLineTaxById;
             if (empty($lineTaxForPurchPage) && $hasAnyPurchLineTax && $pagePurchRows->isNotEmpty()) {
                 foreach (array_chunk($pagePurchRows->pluck('id')->all(), 400) as $idChunk) {
-                    foreach (DB::table('purchase_items')
-                        ->whereIn('purchase_id', $idChunk)
-                        ->where('tax', '>', 0)
-                        ->selectRaw('purchase_id, COALESCE(SUM(tax), 0) as lt')
-                        ->groupBy('purchase_id')
+                    foreach (DB::table('purchase_items as pi')
+                        ->join('purchases', 'purchases.id', '=', 'pi.purchase_id')
+                        ->whereIn('pi.purchase_id', $idChunk)
+                        ->where('pi.tax', '>', 0)
+                        ->whereRaw("{$embeddedPurchTaxSql} > 0")
+                        ->selectRaw("pi.purchase_id, COALESCE(SUM({$embeddedPurchTaxSql}), 0) as lt")
+                        ->groupBy('pi.purchase_id')
                         ->pluck('lt', 'purchase_id') as $pid => $lt) {
                         $lineTaxForPurchPage[(int)$pid] = (float)$lt;
                     }

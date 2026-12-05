@@ -176,20 +176,22 @@ class PurchaseController extends Controller
             $query->where('purchases.supplier_id', $request->input('supplier_id'));
         }
 
-        if ($request->filled('supplier') && $request->input('supplier') !== 'All') {
-            $supplier = $request->input('supplier');
-            $query->where(function ($q) use ($supplier) {
-                $q->where('purchases.supplier_name', $supplier);
+        if ($request->filled('supplier') && strcasecmp(trim((string) $request->input('supplier')), 'All') !== 0) {
+            $supplier = trim((string) $request->input('supplier'));
+            $supplierLower = mb_strtolower($supplier, 'UTF-8');
+            $query->where(function ($q) use ($supplier, $supplierLower) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(purchases.supplier_name, ''))) = ?", [$supplierLower]);
                 if (is_numeric($supplier)) {
                     $q->orWhere('purchases.supplier_id', (int)$supplier);
                 }
             });
         }
 
-        if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-            $warehouse = $request->input('warehouse');
-            $query->where(function ($q) use ($warehouse) {
-                $q->where('purchases.warehouse_name', $warehouse);
+        if ($request->filled('warehouse') && strcasecmp(trim((string) $request->input('warehouse')), 'All') !== 0) {
+            $warehouse = trim((string) $request->input('warehouse'));
+            $warehouseLower = mb_strtolower($warehouse, 'UTF-8');
+            $query->where(function ($q) use ($warehouse, $warehouseLower) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(purchases.warehouse_name, ''))) = ?", [$warehouseLower]);
                 if (is_numeric($warehouse)) {
                     $q->orWhere('purchases.warehouse_id', (int)$warehouse);
                 }
@@ -199,22 +201,27 @@ class PurchaseController extends Controller
             $query->where('purchases.warehouse_id', (int)$request->input('warehouse_id'));
         }
 
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $query->where('purchases.status', $request->input('status'));
+        if ($request->filled('status') && strcasecmp(trim((string) $request->input('status')), 'All') !== 0) {
+            $statusLower = mb_strtolower(trim((string) $request->input('status')), 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(purchases.status, ''))) = ?", [$statusLower]);
         }
 
         $paymentFilter = $request->input('payment_status') ?? $request->input('payment');
-        if (!empty($paymentFilter) && $paymentFilter !== 'All') {
-            $query->where('purchases.payment_status', $paymentFilter);
+        if (!empty($paymentFilter) && strcasecmp(trim((string) $paymentFilter), 'All') !== 0) {
+            $payLower = mb_strtolower(trim((string) $paymentFilter), 'UTF-8');
+            $query->whereRaw("LOWER(TRIM(COALESCE(purchases.payment_status, ''))) = ?", [$payLower]);
         }
 
         $creatorFilter = $request->input('created_by') ?? $request->input('creator');
-        if (!empty($creatorFilter) && $creatorFilter !== 'All') {
+        if (!empty($creatorFilter) && strcasecmp(trim((string) $creatorFilter), 'All') !== 0) {
             $creatorTrim = trim((string)$creatorFilter);
-            $query->where(function ($q) use ($creatorTrim) {
-                $q->where('purchases.created_by', $creatorTrim)
-                  ->orWhere('purchases.user_name', $creatorTrim)
-                  ->orWhere('purchases.created_by', 'like', $creatorTrim . ' (%');
+            $creatorLower = mb_strtolower($creatorTrim, 'UTF-8');
+            $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+            $creatorPrefixLike = $escapeLike($creatorLower) . ' (%';
+            $query->where(function ($q) use ($creatorLower, $creatorPrefixLike) {
+                $q->whereRaw("LOWER(TRIM(COALESCE(purchases.created_by, ''))) = ?", [$creatorLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(purchases.user_name, ''))) = ?", [$creatorLower])
+                  ->orWhereRaw("LOWER(TRIM(COALESCE(purchases.created_by, ''))) LIKE ? ESCAPE '!'", [$creatorPrefixLike]);
             });
         }
 
@@ -222,46 +229,131 @@ class PurchaseController extends Controller
         $endDate = $request->input('end_date') ?? $request->input('to_date') ?? $request->input('date_to');
         $this->applyDateRangeFilter($query, $startDate, $endDate);
 
+        if ($request->boolean('return_eligible')) {
+            $query->whereNotIn(DB::raw("LOWER(COALESCE(purchases.status, ''))"), [
+                'pending', 'ordered', 'voided', 'cancelled', 'canceled', 'rejected',
+            ]);
+        }
+
         if ($request->filled('search')) {
-            $search = trim($request->input('search'));
-            $altHyphen = str_replace('_', '-', $search);
-            $altUnderscore = str_replace('-', '_', $search);
-            if (preg_match('/^(PU|PO|PUR)[-_]/i', $search)) {
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    $q->where('purchases.reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('purchases.reference_no', 'like', "{$altHyphen}%");
+            $search = trim((string) $request->input('search'));
+            $search = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $search) ?? $search;
+            $search = trim(str_replace("\u{00A0}", ' ', $search));
+            $searchNoHash = ltrim($search, "# \t");
+            $isCompactRef = $request->boolean('compact_ref');
+
+            if ($searchNoHash !== '') {
+                $tokens = array_slice(
+                    array_values(array_filter(preg_split('/\s+/u', mb_strtolower($searchNoHash, 'UTF-8')) ?: [])),
+                    0,
+                    6
+                );
+                $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+                $canViewCostForSearch = $accounting->canViewCost($request);
+
+                foreach ($tokens as $tok) {
+                    $cleanTok = ltrim($tok, '#');
+                    if ($cleanTok === '') {
+                        continue;
                     }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('purchases.reference_no', 'like', "{$altUnderscore}%");
+                    $tokHyphen = str_replace('_', '-', $cleanTok);
+                    $tokUnderscore = str_replace('-', '_', $cleanTok);
+                    $like = '%' . $escapeLike($cleanTok) . '%';
+                    $likeHyphen = '%' . $escapeLike($tokHyphen) . '%';
+                    $likeUnderscore = '%' . $escapeLike($tokUnderscore) . '%';
+
+                    // Extract numeric suffix ONLY when the token itself is a purchase reference code
+                    // (e.g. "pu_0025002", "po-25002", "pur_123") — never strip a digit out of "supplier 1"!
+                    $refNumericLike = null;
+                    $refNumericTrimmedLike = null;
+                    $refExactId = null;
+                    if (preg_match('/^(?:pu|po|pur|pr|inv)[-_]?(\d+)$/i', $cleanTok, $refMatch)) {
+                        $rawDigits = $refMatch[1];
+                        $trimmedDigits = ltrim($rawDigits, '0');
+                        if (strlen($rawDigits) >= 2) {
+                            $refNumericLike = '%' . $escapeLike($rawDigits) . '%';
+                            if (strlen($trimmedDigits) >= 2 && $trimmedDigits !== $rawDigits) {
+                                $refNumericTrimmedLike = '%' . $escapeLike($trimmedDigits) . '%';
+                            }
+                        }
+                        if ($trimmedDigits !== '' && ctype_digit($trimmedDigits)) {
+                            $refExactId = (int) $trimmedDigits;
+                        }
                     }
-                });
-            } else {
-                $digits = preg_replace('/[^0-9]/', '', $search);
-                $query->where(function ($q) use ($search, $digits, $altHyphen, $altUnderscore) {
-                    $q->where('purchases.reference_no', 'like', "%{$search}%")
-                      ->orWhere('purchases.supplier_name', 'like', "%{$search}%")
-                      ->orWhere('purchases.created_by', 'like', "%{$search}%")
-                      ->orWhere('purchases.user_name', 'like', "%{$search}%")
-                      ->orWhere('purchases.user_role', 'like', "%{$search}%")
-                      ->orWhere('purchases.notes', 'like', "%{$search}%")
-                      ->orWhereHas('items', function ($iq) use ($search) {
-                          $iq->where('product_name', 'like', "%{$search}%")
-                             ->orWhere('product_code', 'like', "%{$search}%");
-                      });
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('purchases.reference_no', 'like', "%{$altHyphen}%");
+
+                    // Comma-tolerant amount match (e.g. "778,335" or "778335.00") gated by cost visibility RBAC
+                    $amountSearch = null;
+                    $amountPrefixLike = null;
+                    if ($canViewCostForSearch) {
+                        $amountCandidate = str_replace(',', '', $cleanTok);
+                        if (preg_match('/^\d+(?:\.\d{1,2})?$/', $amountCandidate)) {
+                            $amountSearch = (float) $amountCandidate;
+                            if (strlen(explode('.', $amountCandidate)[0]) >= 3) {
+                                $amountPrefixLike = $escapeLike($amountCandidate) . '%';
+                            }
+                        }
                     }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('purchases.reference_no', 'like', "%{$altUnderscore}%");
-                    }
-                    if (preg_match('/^#?(\d+)$/', $search, $m)) {
-                        $q->orWhere('purchases.id', (int)$m[1]);
-                    }
-                    if (!empty($digits)) {
-                        $q->orWhere('purchases.reference_no', 'like', "%{$digits}%");
-                    }
-                });
+
+                    $query->where(function ($q) use (
+                        $cleanTok,
+                        $like,
+                        $likeHyphen,
+                        $likeUnderscore,
+                        $tokHyphen,
+                        $tokUnderscore,
+                        $refNumericLike,
+                        $refNumericTrimmedLike,
+                        $refExactId,
+                        $amountSearch,
+                        $amountPrefixLike,
+                        $isCompactRef
+                    ) {
+                        $q->whereRaw("LOWER(COALESCE(purchases.reference_no, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(purchases.supplier_name, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(purchases.warehouse_name, '')) LIKE ? ESCAPE '!'", [$like])
+                          ->orWhereRaw("LOWER(COALESCE(purchases.date, '')) LIKE ? ESCAPE '!'", [$like]);
+
+                        if ($tokHyphen !== $cleanTok) {
+                            $q->orWhereRaw("LOWER(COALESCE(purchases.reference_no, '')) LIKE ? ESCAPE '!'", [$likeHyphen]);
+                        }
+                        if ($tokUnderscore !== $cleanTok) {
+                            $q->orWhereRaw("LOWER(COALESCE(purchases.reference_no, '')) LIKE ? ESCAPE '!'", [$likeUnderscore]);
+                        }
+                        if ($refNumericLike !== null) {
+                            $q->orWhereRaw("LOWER(COALESCE(purchases.reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericLike]);
+                        }
+                        if ($refNumericTrimmedLike !== null) {
+                            $q->orWhereRaw("LOWER(COALESCE(purchases.reference_no, '')) LIKE ? ESCAPE '!'", [$refNumericTrimmedLike]);
+                        }
+                        if ($refExactId !== null && $refExactId > 0) {
+                            $q->orWhere('purchases.id', $refExactId);
+                        }
+                        if (ctype_digit($cleanTok)) {
+                            $q->orWhere('purchases.id', (int) $cleanTok);
+                        }
+                        if ($amountSearch !== null) {
+                            $q->orWhereBetween('purchases.grand_total', [$amountSearch - 0.005, $amountSearch + 0.005]);
+                            if ($amountPrefixLike !== null) {
+                                $q->orWhereRaw("CAST(purchases.grand_total AS CHAR) LIKE ? ESCAPE '!'", [$amountPrefixLike]);
+                            }
+                        }
+
+                        if (!$isCompactRef) {
+                            $q->orWhereRaw("LOWER(COALESCE(purchases.created_by, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.user_name, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.user_role, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.status, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.payment_status, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.payment_type, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(purchases.notes, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereHas('items', function ($iq) use ($like) {
+                                  $iq->whereRaw("LOWER(COALESCE(product_name, '')) LIKE ? ESCAPE '!'", [$like])
+                                     ->orWhereRaw("LOWER(COALESCE(product_code, '')) LIKE ? ESCAPE '!'", [$like])
+                                     ->orWhereRaw("LOWER(COALESCE(variant_name, '')) LIKE ? ESCAPE '!'", [$like]);
+                              });
+                        }
+                    });
+                }
             }
         }
 
@@ -297,6 +389,7 @@ class PurchaseController extends Controller
             || (!empty($paymentFilter) && $paymentFilter !== 'All')
             || ($request->filled('payment_type') && $request->input('payment_type') !== 'All')
             || $request->boolean('include_opening_stock')
+            || $request->boolean('return_eligible')
             || (!empty($creatorFilter) && $creatorFilter !== 'All')
             || !empty($request->input('start_date') ?? $request->input('from_date') ?? $request->input('date_from'))
             || !empty($request->input('end_date') ?? $request->input('to_date') ?? $request->input('date_to'))
@@ -325,9 +418,10 @@ class PurchaseController extends Controller
             )
             : null;
         $isScrollPage = ($page > 1 || $cursorData !== null);
+        $isCompactRef = $request->boolean('compact_ref');
 
-        if ($skipSummary && $knownTotal !== null) {
-            $totalCount = $knownTotal;
+        if ($isCompactRef || ($skipSummary && $knownTotal !== null)) {
+            $totalCount = $isCompactRef ? 0 : $knownTotal;
             $summaryGrandTotal = 0.0;
             $summaryPaid = 0.0;
             $summaryDue = 0.0;
@@ -403,6 +497,9 @@ class PurchaseController extends Controller
             $purchases->each->setAppends([]);
         }
         $purchases->each(fn($p) => $accounting->maskPurchaseCostFields($p, $canViewCost));
+        if ($isCompactRef) {
+            $totalCount = $offset + $purchases->count() + ($hasMore ? 1 : 0);
+        }
         $lastPage = max(1, (int)ceil($totalCount / max(1, $perPage)));
 
         $pagination = [
@@ -460,14 +557,15 @@ class PurchaseController extends Controller
 
         // Pre-aggregate purchase items via high-speed group-by join to eliminate 10,000 N+1 queries
         $query->leftJoin(
-            \DB::raw('(SELECT purchase_id, COUNT(*) as item_lines, SUM(quantity) as total_qty, SUM(subtotal) as items_subtotal FROM purchase_items GROUP BY purchase_id) pi'),
+            \DB::raw('(SELECT purchase_id, COUNT(*) as item_lines, SUM(quantity) as total_qty, SUM(subtotal) as items_subtotal, COALESCE(SUM(discount), 0) as item_discounts_sum FROM purchase_items GROUP BY purchase_id) pi'),
             'purchases.id',
             '=',
             'pi.purchase_id'
         )->addSelect([
             \DB::raw('COALESCE(pi.item_lines, 0) as item_lines'),
             \DB::raw('COALESCE(pi.total_qty, 0) as total_qty'),
-            \DB::raw('pi.items_subtotal as items_subtotal')
+            \DB::raw('pi.items_subtotal as items_subtotal'),
+            \DB::raw('COALESCE(pi.item_discounts_sum, 0) as item_discounts_sum'),
         ]);
 
         $accounting = $this->accounting();
@@ -552,11 +650,13 @@ class PurchaseController extends Controller
                 'Payment Status',
                 'Created By',
                 'User Role',
-            'Notes',
-            "Returned Credit Offset ({$currencyCode})",
-            'Tax Recoverable',
-        ];
-        fputcsv($file, $columns);
+                'Notes',
+                "Returned Credit Offset ({$currencyCode})",
+                'Tax Recoverable',
+                "Item Discounts ({$currencyCode})",
+                'Payment Type',
+            ];
+            fputcsv($file, $columns);
 
         $sn = 1;
         $formatNum = function ($num) {
@@ -567,6 +667,7 @@ class PurchaseController extends Controller
         $totalCount = 0;
         $totalTax = 0.0;
         $totalDiscount = 0.0;
+        $totalItemDiscounts = 0.0;
         $totalShipping = 0.0;
         $totalGrandTotal = 0.0;
         $totalPaid = 0.0;
@@ -585,6 +686,7 @@ class PurchaseController extends Controller
             $isPosted = in_array((string)$p->status, ['Received', 'Completed'], true);
             $itemLines = (int)$p->item_lines;
             $totalQty = (float)$p->total_qty;
+            $lineDisc = (float)($p->item_discounts_sum ?? 0.0);
             $subtotal = $p->items_subtotal !== null
                 ? (float)$p->items_subtotal
                 : max(0.0, (float)$p->grand_total - (float)$p->tax_amount - (float)$p->shipping + (float)$p->discount);
@@ -593,6 +695,7 @@ class PurchaseController extends Controller
                 $totalUnitsCount += $totalQty;
                 $totalTax += (float)$p->tax_amount;
                 $totalDiscount += (float)$p->discount;
+                $totalItemDiscounts += $lineDisc;
                 $totalShipping += (float)$p->shipping;
                 $totalGrandTotal += (float)$p->grand_total;
                 $totalPaid += (float)$p->paid_amount;
@@ -628,6 +731,8 @@ class PurchaseController extends Controller
                 $sanitizeCsv($p->notes ?? ''),
                 $canViewCost ? $formatNum($p->returned_credit_amount ?? 0) : 'Protected',
                 !empty($p->is_tax_recoverable) ? 'Yes' : 'No',
+                $canViewCost ? $formatNum($lineDisc) : 'Protected',
+                $sanitizeCsv($p->payment_type ?: 'N/A'),
             ];
             fputcsv($file, $row);
 
@@ -659,6 +764,8 @@ class PurchaseController extends Controller
             '',
             '',
             $canViewCost ? $formatNum($totalReturnedCredit) : 'Protected',
+            '',
+            $canViewCost ? $formatNum($totalItemDiscounts) : 'Protected',
             '',
         ]);
 

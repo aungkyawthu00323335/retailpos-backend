@@ -105,7 +105,22 @@ class StoreProductRequest extends FormRequest
 
             // Images & Meta
             'images' => ['nullable', 'array', 'max:5'],
-            'images.*' => ['nullable'],
+            'images.*' => [
+                'nullable',
+                function (string $attribute, mixed $value, \Closure $fail): void {
+                    if ($value instanceof \Illuminate\Http\UploadedFile) {
+                        $maxBytes = 5 * 1024 * 1024;
+                        if ($value->getSize() !== false && $value->getSize() > $maxBytes) {
+                            $fail('Image size must not exceed 5 MB.');
+                            return;
+                        }
+                        $ext = strtolower((string) $value->getClientOriginalExtension());
+                        if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp', 'gif'], true)) {
+                            $fail('Image must be a valid jpeg, png, jpg, webp, or gif file.');
+                        }
+                    }
+                },
+            ],
             'image_url' => ['nullable', 'string'],
             'primary_image_index' => ['nullable', 'integer', 'min:0', 'max:4'],
             'note' => ['nullable', 'string', 'max:2000'],

@@ -690,5 +690,342 @@ class RoleAndPermissionTest extends TestCase
         $this->assertContains('sales.pay', $accountant->permissions ?? []);
         $this->assertNotContains('products.view_cost', $inventory->permissions ?? []);
         $this->assertNotContains('processings.view', $inventory->permissions ?? []);
+
+        $super = Role::where('slug', 'super_admin')->first();
+        $this->assertNotNull($super);
+        $this->assertSame(['*'], $super->permissions);
+    }
+
+    public function test_permission_catalog_returns_clean_11_modules_without_redundant_or_dead_keys(): void
+    {
+        $res = $this->withToken($this->superAdmin->api_token)->getJson('/api/roles/permissions');
+        $res->assertStatus(200)
+            ->assertJsonPath('meta.module_count', 11);
+        $cacheHeader = strtolower((string) $res->headers->get('Cache-Control'));
+        $this->assertStringContainsString('no-store', $cacheHeader);
+        $this->assertStringContainsString('private', $cacheHeader);
+
+        $modules = $res->json('modules');
+        $this->assertCount(11, $modules);
+        $this->assertSame('dashboard', $modules[0]['key']);
+        $this->assertSame('settings', $modules[10]['key']);
+
+        $flatKeys = [];
+        foreach (($res->json('data') ?? []) as $item) {
+            $id = $item['id'] ?? '';
+            foreach (($item['actions'] ?? []) as $act) {
+                $flatKeys[] = "{$id}.{$act}";
+            }
+            foreach (($item['special_actions'] ?? []) as $sp) {
+                if (is_array($sp) && !empty($sp['key'])) {
+                    $flatKeys[] = "{$id}.{$sp['key']}";
+                }
+            }
+        }
+
+        // Clean catalog must exclude dead/phantom and redundant keys
+        foreach ([
+            'outlets.manage',
+            'currencies.manage',
+            'payment_methods.manage',
+            'processings.view',
+            'pos.create',
+            'sales.refund',
+            'reports.profit_loss',
+            'reports.commercial_tax',
+            'report_sales.export',
+            'report_profit_loss.export',
+        ] as $removedKey) {
+            $this->assertNotContains($removedKey, $flatKeys, "Redundant/dead key '{$removedKey}' should not be in catalog.");
+        }
+
+        // Canonical replacements remain present
+        $this->assertContains('pos.checkout', $flatKeys);
+        $this->assertContains('sale_returns.pay', $flatKeys);
+        $this->assertContains('reports.export', $flatKeys);
+        $this->assertContains('report_profit_loss.view', $flatKeys);
+        $this->assertContains('report_commercial_tax.view', $flatKeys);
+    }
+
+    public function test_role_store_and_update_reject_unknown_keys_and_wildcards_while_normalizing_legacy_aliases(): void
+    {
+        // 1. Reject arbitrary/dead permission keys (422 INVALID_PERMISSION)
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/roles', [
+            'name' => 'Injected Role',
+            'permissions' => ['products.view', 'evil.backdoor', 'outlets.manage'],
+        ])->assertStatus(422)
+            ->assertJsonPath('code', 'INVALID_PERMISSION');
+
+        // 2. Reject partial module wildcard even from Super Admin (403)
+        $this->withToken($this->superAdmin->api_token)->postJson('/api/roles', [
+            'name' => 'Partial Wildcard Role',
+            'permissions' => ['sales.*'],
+        ])->assertStatus(403);
+
+        // 3. Reject whitespace-padded wildcard from non-SuperAdmin (403)
+        $mgrRole = Role::create([
+            'name' => 'Role Admin',
+            'slug' => 'role_admin',
+            'permissions' => ['roles.view', 'roles.create', 'roles.update', 'products.view'],
+            'status' => 'Active',
+        ]);
+        $mgrUser = User::create([
+            'user_id' => 'USR-RADM-1',
+            'name' => 'Role Admin User',
+            'email' => 'roleadmin@retailpos.test',
+            'role' => 'Role Admin',
+            'role_id' => $mgrRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+            'api_token' => 'role_admin_tok_999',
+        ]);
+        $this->withToken($mgrUser->api_token)->postJson('/api/roles', [
+            'name' => 'Sneaky Wildcard',
+            'permissions' => [' * '],
+        ])->assertStatus(403);
+
+        // 4. Normalize valid legacy aliases cleanly on save & deduplicate
+        $legacyRes = $this->withToken($this->superAdmin->api_token)->postJson('/api/roles', [
+            'name' => 'Normalized Legacy Role',
+            'permissions' => [
+                'outlet:view',
+                'outlets.view',
+                'pos.create',
+                'sales.refund',
+                'reports.profit_loss',
+                'report_sales.export',
+            ],
+        ]);
+        $legacyRes->assertStatus(201);
+        $this->assertSame(
+            ['outlets.view', 'pos.checkout', 'sale_returns.pay', 'report_profit_loss.view', 'reports.export'],
+            $legacyRes->json('data.permissions')
+        );
+    }
+
+    public function test_non_super_admin_cannot_tamper_with_superior_role_or_self_deactivate_or_read_role_users_pii(): void
+    {
+        $execRole = Role::create([
+            'name' => 'Finance Executive',
+            'slug' => 'finance_executive',
+            'permissions' => ['dashboard.view', 'report_profit_loss.view', 'report_commercial_tax.view'],
+            'status' => 'Active',
+        ]);
+
+        $limitedMgrRole = Role::create([
+            'name' => 'Junior Role Manager',
+            'slug' => 'junior_role_manager',
+            'permissions' => ['roles.view', 'roles.create', 'roles.update', 'roles.delete', 'dashboard.view'],
+            'status' => 'Active',
+        ]);
+        $limitedMgr = User::create([
+            'user_id' => 'USR-JRM-1',
+            'name' => 'Junior Role Manager',
+            'email' => 'jrm@retailpos.test',
+            'role' => 'Junior Role Manager',
+            'role_id' => $limitedMgrRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+            'api_token' => 'jrm_token_secure_001',
+        ]);
+
+        // 1. Cannot update or deactivate superior role holding unpossessed permissions -> 403
+        $this->withToken($limitedMgr->api_token)->putJson("/api/roles/{$execRole->id}", [
+            'status' => 'Inactive',
+        ])->assertStatus(403);
+
+        // 2. Cannot delete superior role even when it has 0 assigned users -> 403
+        $this->withToken($limitedMgr->api_token)->deleteJson("/api/roles/{$execRole->id}")
+            ->assertStatus(403);
+
+        // 3. Cannot deactivate own currently assigned role (self-lockout protection) -> 422
+        $this->withToken($limitedMgr->api_token)->putJson("/api/roles/{$limitedMgrRole->id}", [
+            'status' => 'Inactive',
+        ])->assertStatus(422);
+
+        // 4. GET /api/roles/{id} hides staff PII when caller lacks users.view
+        $showRes = $this->withToken($limitedMgr->api_token)->getJson("/api/roles/{$this->cashierRole->id}");
+        $showRes->assertStatus(200)
+            ->assertJsonPath('data.users_count', 1)
+            ->assertJsonPath('data.users', []);
+
+        // 5. Super Admin cannot rename Super Admin role away from Super Admin -> 422
+        $saRole = Role::create([
+            'name' => 'Super Admin',
+            'slug' => 'super_admin',
+            'permissions' => ['*'],
+            'is_default' => true,
+            'status' => 'Active',
+        ]);
+        $this->withToken($this->superAdmin->api_token)->putJson("/api/roles/{$saRole->id}", [
+            'name' => 'Renamed Root',
+        ])->assertStatus(422);
+    }
+
+    public function test_role_column_spoofing_cannot_escalate_to_super_admin_when_role_id_points_to_non_super_role(): void
+    {
+        $spoofedUser = User::create([
+            'user_id' => 'USR-SPOOF-1',
+            'name' => 'Spoofed Staff',
+            'email' => 'spoof@retailpos.test',
+            'role' => 'Super Admin',
+            'role_id' => $this->cashierRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+            'api_token' => 'spoofed_role_token_123',
+        ]);
+
+        $this->assertFalse($spoofedUser->isSuperAdmin());
+        $this->withToken($spoofedUser->api_token)->getJson('/api/settings')->assertStatus(403);
+    }
+
+    public function test_non_super_admin_cannot_toggle_status_or_delete_user_holding_unpossessed_permissions(): void
+    {
+        $accountantRole = Role::create([
+            'name' => 'Chief Accountant',
+            'slug' => 'chief_accountant',
+            'permissions' => ['dashboard.view', 'report_profit_loss.view'],
+            'status' => 'Active',
+        ]);
+        $accountant = User::create([
+            'user_id' => 'USR-ACC-99',
+            'name' => 'Chief Accountant',
+            'email' => 'chiefacc@retailpos.test',
+            'role' => 'Chief Accountant',
+            'role_id' => $accountantRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+        ]);
+
+        $hrRole = Role::create([
+            'name' => 'HR Manager',
+            'slug' => 'hr_manager',
+            'permissions' => ['users.view', 'users.update', 'users.delete', 'dashboard.view'],
+            'status' => 'Active',
+        ]);
+        $hrUser = User::create([
+            'user_id' => 'USR-HR-99',
+            'name' => 'HR Manager',
+            'email' => 'hrmgr@retailpos.test',
+            'role' => 'HR Manager',
+            'role_id' => $hrRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+            'api_token' => 'hr_mgr_tok_999',
+        ]);
+
+        $this->withToken($hrUser->api_token)
+            ->patchJson("/api/users/{$accountant->id}/toggle-status")
+            ->assertStatus(403);
+
+        $this->withToken($hrUser->api_token)
+            ->deleteJson("/api/users/{$accountant->id}")
+            ->assertStatus(403);
+    }
+
+    public function test_low_stock_alert_permission_scopes_stock_report_and_export_strictly(): void
+    {
+        $alertOnlyRole = Role::create([
+            'name' => 'Stock Alert Clerk',
+            'slug' => 'stock_alert_clerk',
+            'permissions' => ['report_stock_alert.view', 'report_stock_alert.export'],
+            'status' => 'Active',
+        ]);
+        $alertClerk = User::create([
+            'user_id' => 'USR-ALERT-01',
+            'name' => 'Alert Clerk',
+            'email' => 'alertclerk@retailpos.test',
+            'role' => 'Stock Alert Clerk',
+            'role_id' => $alertOnlyRole->id,
+            'status' => 'Active',
+            'password' => bcrypt('password123'),
+            'api_token' => 'alert_clerk_tok_001',
+        ]);
+
+        // Allowed low/out stock alert scopes succeed
+        $this->withToken($alertClerk->api_token)
+            ->getJson('/api/reports/stock?stock_status=low_stock')
+            ->assertStatus(200);
+        $this->withToken($alertClerk->api_token)
+            ->getJson('/api/reports/stock?stock_status=low_stock_only')
+            ->assertStatus(200);
+        $this->withToken($alertClerk->api_token)
+            ->getJson('/api/reports/stock?stock_status=out_of_stock')
+            ->assertStatus(200);
+        $this->withToken($alertClerk->api_token)
+            ->get('/api/reports/stock/export?stock_status=low_stock')
+            ->assertStatus(200);
+
+        // Full stock report / in_stock status without report_stock.view must be denied (403)
+        $this->withToken($alertClerk->api_token)
+            ->getJson('/api/reports/stock')
+            ->assertStatus(403);
+        $this->withToken($alertClerk->api_token)
+            ->getJson('/api/reports/stock?stock_status=in_stock')
+            ->assertStatus(403);
+        $this->withToken($alertClerk->api_token)
+            ->get('/api/reports/stock/export?stock_status=All')
+            ->assertStatus(403);
+    }
+
+    public function test_low_stock_report_excludes_soft_deleted_variants_and_exposes_alert_quantity_in_details(): void
+    {
+        $product = Product::create([
+            'name' => 'Variant Soft Delete Audit Item',
+            'code' => 'VSD-001',
+            'cost_price' => 10000,
+            'retail_price' => 15000,
+            'stock_quantity' => 50,
+            'alert_quantity' => 15,
+            'stock_alert' => 15,
+            'has_variants' => true,
+            'category_name' => 'Audit',
+        ]);
+
+        $activeVar = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'name' => 'Active Healthy',
+            'sku' => 'VSD-001-ACT',
+            'cost_price' => 10000,
+            'selling_price' => 15000,
+            'stock_quantity' => 50,
+            'is_active' => true,
+        ]);
+        \App\Models\StockBalance::create([
+            'warehouse_id' => $this->outlet->id,
+            'product_id' => $product->id,
+            'product_variant_id' => $activeVar->id,
+            'quantity' => 50,
+        ]);
+
+        $deletedVar = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'name' => 'Soft Deleted Zero',
+            'sku' => 'VSD-001-DEL',
+            'cost_price' => 10000,
+            'selling_price' => 15000,
+            'stock_quantity' => 0,
+            'is_active' => true,
+        ]);
+        $deletedVar->delete();
+
+        // Single-warehouse AND All-warehouses low_stock / out_of_stock must exclude soft-deleted zero variant
+        foreach ([
+            "/api/reports/stock?stock_status=low_stock&warehouse_id={$this->outlet->id}",
+            "/api/reports/stock?stock_status=out_of_stock&warehouse_id={$this->outlet->id}",
+            '/api/reports/stock?stock_status=low_stock',
+            '/api/reports/stock?stock_status=out_of_stock',
+        ] as $url) {
+            $res = $this->withToken($this->superAdmin->api_token)->getJson($url);
+            $res->assertStatus(200);
+            $codes = collect($res->json('data'))->pluck('code')->all();
+            $this->assertNotContains('VSD-001', $codes, "Soft-deleted variant leaked into {$url}");
+        }
+
+        // Product details payload must expose authoritative alert_quantity (15, not fallback 10)
+        $detailsRes = $this->withToken($this->superAdmin->api_token)
+            ->getJson("/api/reports/stock/{$product->id}/details");
+        $detailsRes->assertStatus(200)
+            ->assertJsonPath('data.product.alert_quantity', 15);
     }
 }

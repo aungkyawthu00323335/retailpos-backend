@@ -363,8 +363,31 @@ class AdjustmentController extends Controller
         );
     }
 
+    private function signedTotalValueSql(): string
+    {
+        return "(CASE WHEN LOWER(TRIM(COALESCE(stock_adjustments.type, ''))) = 'subtraction' "
+            . "THEN -ABS(COALESCE(stock_adjustments.total_value, 0)) "
+            . "WHEN LOWER(TRIM(COALESCE(stock_adjustments.type, ''))) = 'addition' "
+            . "THEN ABS(COALESCE(stock_adjustments.total_value, 0)) "
+            . "ELSE COALESCE(stock_adjustments.total_value, 0) END)";
+    }
+
     private function applyCursorConstraint($query, string $sortBy, string $sortOrder, array $cursor): void
     {
+        if ($sortBy === 'total_value') {
+            $op = strtolower($sortOrder) === 'asc' ? '>' : '<';
+            $val = round((float)($cursor['v'] ?? 0.0), 4);
+            $id = (int)($cursor['id'] ?? 0);
+            $expr = $this->signedTotalValueSql();
+            $query->where(function ($q) use ($expr, $op, $val, $id) {
+                $q->whereRaw("{$expr} {$op} (? + 0.0)", [$val])
+                  ->orWhere(function ($eq) use ($expr, $op, $val, $id) {
+                      $eq->whereRaw("{$expr} = (? + 0.0)", [$val])
+                         ->where('stock_adjustments.id', $op, $id);
+                  });
+            });
+            return;
+        }
         ListCursorHelper::apply($query, $sortBy, $sortOrder, $cursor);
     }
 
@@ -482,7 +505,20 @@ class AdjustmentController extends Controller
         }
 
         if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-            $query->where('stock_adjustments.warehouse_name', $request->input('warehouse'));
+            $whName = trim((string)$request->input('warehouse'));
+            if ($whName !== '' && strcasecmp($whName, 'All') !== 0) {
+                $matchingOutletIds = DB::table('outlets')
+                    ->where('name', $whName)
+                    ->pluck('id')
+                    ->map(static fn ($id) => (int)$id)
+                    ->all();
+                $query->where(function ($q) use ($whName, $matchingOutletIds) {
+                    $q->where('stock_adjustments.warehouse_name', $whName);
+                    if (!empty($matchingOutletIds)) {
+                        $q->orWhereIn('stock_adjustments.warehouse_id', $matchingOutletIds);
+                    }
+                });
+            }
         }
 
         if ($request->filled('warehouse_id')) {
@@ -490,20 +526,37 @@ class AdjustmentController extends Controller
         }
 
         if ($request->filled('type') && $request->input('type') !== 'All') {
-            $query->where('stock_adjustments.type', $request->input('type'));
+            $rawType = strtolower(trim((string)$request->input('type')));
+            if ($rawType !== '' && $rawType !== 'all') {
+                $normalizedType = match ($rawType) {
+                    'addition' => 'Addition',
+                    'subtraction' => 'Subtraction',
+                    'mixed' => 'Mixed',
+                    default => trim((string)$request->input('type')),
+                };
+                $query->where('stock_adjustments.type', $normalizedType);
+            }
         }
 
         if ($request->filled('reason_code') && $request->input('reason_code') !== 'All') {
-            $reason = trim($request->input('reason_code'));
-            if ($reason === 'Normal / Other' || $reason === 'Normal') {
-                $query->where(function ($q) {
-                    $q->whereNull('stock_adjustments.reason_code')
-                      ->orWhere('stock_adjustments.reason_code', '')
-                      ->orWhere('stock_adjustments.reason_code', 'Normal / Other')
-                      ->orWhere('stock_adjustments.reason_code', 'Normal');
-                });
-            } else {
-                $query->where('stock_adjustments.reason_code', $reason);
+            $rawReason = trim((string)$request->input('reason_code'));
+            if ($rawReason !== '' && strcasecmp($rawReason, 'All') !== 0) {
+                $normalizedReason = AdjustmentReasonCatalog::normalize($rawReason);
+                if ($normalizedReason === 'Normal / Other' || strcasecmp($rawReason, 'Normal') === 0 || strcasecmp($rawReason, 'Normal / Other') === 0) {
+                    $query->where(function ($q) {
+                        $q->whereNull('stock_adjustments.reason_code')
+                          ->orWhere('stock_adjustments.reason_code', '')
+                          ->orWhere('stock_adjustments.reason_code', 'Normal / Other')
+                          ->orWhere('stock_adjustments.reason_code', 'Normal');
+                    });
+                } else {
+                    $query->where(function ($q) use ($rawReason, $normalizedReason) {
+                        $q->where('stock_adjustments.reason_code', $normalizedReason);
+                        if ($rawReason !== $normalizedReason) {
+                            $q->orWhere('stock_adjustments.reason_code', $rawReason);
+                        }
+                    });
+                }
             }
         }
 
@@ -513,20 +566,28 @@ class AdjustmentController extends Controller
 
         if ($request->filled('user') && $request->input('user') !== 'All') {
             $userFilter = trim((string)$request->input('user'));
-            $query->where(function ($q) use ($userFilter) {
-                $q->where('stock_adjustments.created_by', $userFilter)
-                  ->orWhere('stock_adjustments.user_name', $userFilter)
-                  ->orWhere('stock_adjustments.created_by', 'like', $userFilter . ' (%')
-                  ->orWhereHas('user', function ($uq) use ($userFilter) {
-                      $uq->where('name', $userFilter);
-                  });
-            });
+            if ($userFilter !== '' && strcasecmp($userFilter, 'All') !== 0) {
+                // Pre-resolve matching user IDs once (O(1) indexed lookup) instead of correlated orWhereHas scan.
+                $matchingUserIds = DB::table('users')
+                    ->where('name', $userFilter)
+                    ->pluck('id')
+                    ->map(static fn ($id) => (int)$id)
+                    ->all();
+                $query->where(function ($q) use ($userFilter, $matchingUserIds) {
+                    $q->where('stock_adjustments.created_by', $userFilter)
+                      ->orWhere('stock_adjustments.user_name', $userFilter)
+                      ->orWhere('stock_adjustments.created_by', 'like', $userFilter . ' (%');
+                    if (!empty($matchingUserIds)) {
+                        $q->orWhereIn('stock_adjustments.user_id', $matchingUserIds);
+                    }
+                });
+            }
         }
 
         $dateFrom = $request->input('date_from') ?: $request->input('from_date');
         if (!empty($dateFrom)) {
             $dateFrom = trim((string)$dateFrom);
-            if (preg_match('/^(\d{4}-\d{2}-\d{2})\s+00:00:00$/', $dateFrom, $m)) {
+            if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:[T\s]+00:00:00(?:\.000)?Z?)?$/', $dateFrom, $m)) {
                 $dateFrom = $m[1];
             }
             $query->where('stock_adjustments.date', '>=', $dateFrom);
@@ -535,7 +596,7 @@ class AdjustmentController extends Controller
         $dateTo = $request->input('date_to') ?: $request->input('to_date');
         if (!empty($dateTo)) {
             $dateTo = trim((string)$dateTo);
-            if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:\s+23:59:59)?$/', $dateTo, $m)) {
+            if (preg_match('/^(\d{4}-\d{2}-\d{2})(?:[T\s]+23:59:59(?:\.999)?Z?)?$/', $dateTo, $m)) {
                 $nextDay = \Carbon\Carbon::createFromFormat('Y-m-d', $m[1])->addDay()->format('Y-m-d');
                 $query->where('stock_adjustments.date', '<', $nextDay);
             } else {
@@ -544,24 +605,38 @@ class AdjustmentController extends Controller
         }
 
         if ($request->filled('search')) {
-            $search = trim($request->input('search'));
-            $query->where(function ($q) use ($search) {
-                $q->where('stock_adjustments.reference_no', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.warehouse_name', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.reason_code', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.notes', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.created_by', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.user_name', 'like', "%{$search}%")
-                  ->orWhere('stock_adjustments.user_role', 'like', "%{$search}%")
-                  ->orWhereHas('user', function ($uq) use ($search) {
-                      $uq->where('name', 'like', "%{$search}%")
-                        ->orWhere('role', 'like', "%{$search}%");
-                  })
-                  ->orWhereHas('items', function ($iq) use ($search) {
-                      $iq->where('product_code', 'like', "%{$search}%")
-                        ->orWhere('product_name', 'like', "%{$search}%");
-                  });
-            });
+            $search = trim((string)$request->input('search'));
+            if ($search !== '') {
+                $matchingSearchUserIds = DB::table('users')
+                    ->where('name', 'like', "%{$search}%")
+                    ->orWhere('role', 'like', "%{$search}%")
+                    ->pluck('id')
+                    ->map(static fn ($id) => (int)$id)
+                    ->all();
+
+                $query->where(function ($q) use ($search, $matchingSearchUserIds) {
+                    $q->where('stock_adjustments.reference_no', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.warehouse_name', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.reason_code', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.notes', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.created_by', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.user_name', 'like', "%{$search}%")
+                      ->orWhere('stock_adjustments.user_role', 'like', "%{$search}%");
+                    if (!empty($matchingSearchUserIds)) {
+                        $q->orWhereIn('stock_adjustments.user_id', $matchingSearchUserIds);
+                    }
+                    $q->orWhereExists(function ($sub) use ($search) {
+                        $sub->selectRaw('1')
+                            ->from('stock_adjustment_items as sai_s')
+                            ->whereColumn('sai_s.stock_adjustment_id', 'stock_adjustments.id')
+                            ->where(function ($iq) use ($search) {
+                                $iq->where('sai_s.product_code', 'like', "%{$search}%")
+                                   ->orWhere('sai_s.product_name', 'like', "%{$search}%")
+                                   ->orWhere('sai_s.variant_name', 'like', "%{$search}%");
+                            });
+                    });
+                });
+            }
         }
 
         return $query;
@@ -589,7 +664,7 @@ class AdjustmentController extends Controller
             $sortBy = $sortColumnMap[$sortBy];
         }
         $sortOrder = strtolower((string)$request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $allowedSorts = ['id', 'reference_no', 'warehouse_name', 'date', 'type', 'total_products', 'total_quantity', 'net_quantity', 'gross_quantity', 'total_value', 'reason_code', 'created_at', 'created_by', 'user_role'];
+        $allowedSorts = ['id', 'reference_no', 'warehouse_name', 'date', 'type', 'total_products', 'total_quantity', 'net_quantity', 'gross_quantity', 'total_value', 'reason_code', 'notes', 'created_at', 'created_by', 'user_role'];
         if (!in_array($sortBy, $allowedSorts, true)) {
             $sortBy = 'id';
         }
@@ -629,7 +704,12 @@ class AdjustmentController extends Controller
         };
 
         if ($isAll) {
-            $orderedQuery = (clone $query)->orderBy($sortBy, $sortOrder);
+            $orderedQuery = (clone $query);
+            if ($sortBy === 'total_value') {
+                $orderedQuery->orderByRaw("{$this->signedTotalValueSql()} {$sortOrder}");
+            } else {
+                $orderedQuery->orderBy($sortBy, $sortOrder);
+            }
             if ($sortBy !== 'id') {
                 $orderedQuery->orderBy('id', $sortOrder);
             }
@@ -687,7 +767,11 @@ class AdjustmentController extends Controller
         if ($cursorData !== null) {
             $this->applyCursorConstraint($listQuery, $sortBy, $sortOrder, $cursorData);
         }
-        $listQuery->orderBy($sortBy, $sortOrder);
+        if ($sortBy === 'total_value') {
+            $listQuery->orderByRaw("{$this->signedTotalValueSql()} {$sortOrder}");
+        } else {
+            $listQuery->orderBy($sortBy, $sortOrder);
+        }
         if ($sortBy !== 'id') {
             $listQuery->orderBy('id', $sortOrder);
         }
@@ -730,9 +814,17 @@ class AdjustmentController extends Controller
         }
         $summaryData = $this->maskSummaryIfRestricted($summaryData, $canViewCost);
 
-        $nextCursor = ($hasMore && $lastRowObj !== null)
-            ? $this->encodeListCursor((object)$lastRowObj, $sortBy, $sortOrder)
-            : null;
+        $nextCursor = null;
+        if ($hasMore && $lastRowObj !== null) {
+            $cursorSource = clone (object)$lastRowObj;
+            if ($sortBy === 'total_value') {
+                $cursorSource->total_value = $this->normalizeSignedTotalValue(
+                    $cursorSource->type ?? null,
+                    (float)($cursorSource->total_value ?? 0.0)
+                );
+            }
+            $nextCursor = $this->encodeListCursor($cursorSource, $sortBy, $sortOrder);
+        }
         $lastPage = max(1, (int)ceil($totalCount / max(1, $perPage)));
 
         $pagination = [
@@ -768,7 +860,13 @@ class AdjustmentController extends Controller
         @ini_set('memory_limit', '512M');
 
         $canViewCost = $this->canViewCost($request);
-        $query = $this->buildFilteredQuery($request, true);
+        $baseFilteredQuery = $this->buildFilteredQuery($request, true);
+        $aggSummary = $this->maskSummaryIfRestricted(
+            $this->aggregateCountAndSummaryForQuery($baseFilteredQuery)['summary'],
+            $canViewCost
+        );
+
+        $query = clone $baseFilteredQuery;
         $query->select(array_map(
             static fn (string $col): string => "stock_adjustments.{$col}",
             self::ADJUSTMENT_LIST_COLUMNS
@@ -791,6 +889,7 @@ class AdjustmentController extends Controller
             'user' => 'resolved_user_name',
             'created_by' => 'resolved_user_name',
             'user_role' => 'resolved_user_role',
+            'notes' => 'stock_adjustments.notes',
             'date' => 'stock_adjustments.date',
             'type' => 'stock_adjustments.type',
             'reason_code' => 'stock_adjustments.reason_code',
@@ -821,25 +920,26 @@ class AdjustmentController extends Controller
         $dateTo = $request->input('date_to') ?: $request->input('to_date');
         $searchQuery = $request->input('search');
 
-        // Resolve latest user metadata & aggregated item valuation in O(1) per row without N+1 queries
+        // Resolve latest user metadata in O(1) per matched row via indexed PK join
         $query->leftJoin('users as u', 'stock_adjustments.user_id', '=', 'u.id')
             ->addSelect(
                 DB::raw("COALESCE(NULLIF(u.name, ''), NULLIF(stock_adjustments.created_by, ''), NULLIF(stock_adjustments.user_name, ''), 'Admin') as resolved_user_name"),
                 DB::raw("COALESCE(NULLIF(u.role, ''), NULLIF(stock_adjustments.user_role, ''), 'Admin') as resolved_user_role")
             );
 
-        $saiSql = "(SELECT sai_i.stock_adjustment_id, SUM(CASE WHEN LOWER(COALESCE(NULLIF(TRIM(sai_i.type), ''), NULLIF(TRIM(sai_h.type), ''), 'addition')) = 'subtraction' THEN -ABS(COALESCE(NULLIF(sai_i.subtotal, 0), COALESCE(sai_i.quantity, 0) * COALESCE(sai_i.unit_cost, 0), 0)) ELSE ABS(COALESCE(NULLIF(sai_i.subtotal, 0), COALESCE(sai_i.quantity, 0) * COALESCE(sai_i.unit_cost, 0), 0)) END) as val FROM stock_adjustment_items as sai_i INNER JOIN stock_adjustments as sai_h ON sai_h.id = sai_i.stock_adjustment_id GROUP BY sai_i.stock_adjustment_id) as sai";
-        $query->leftJoin(
-            DB::raw($saiSql),
-            'stock_adjustments.id',
-            '=',
-            'sai.stock_adjustment_id'
-        )->addSelect(DB::raw('COALESCE(sai.val, stock_adjustments.total_value, 0) as estimated_val'));
+        // High-performance signed value expression (zero unfiltered full-table item aggregation scan!):
+        // Simple Addition/Subtraction rows use normalized header total_value directly;
+        // NULL or Mixed rows compute exact signed item sum via indexed stock_adjustment_items lookup.
+        $signedValExpr = $this->signedTotalValueSql();
+        $itemFallbackSql = "(SELECT COALESCE(SUM(CASE WHEN LOWER(COALESCE(NULLIF(TRIM(sai_i.type), ''), NULLIF(TRIM(stock_adjustments.type), ''), 'addition')) = 'subtraction' THEN -ABS(COALESCE(NULLIF(sai_i.subtotal, 0), COALESCE(sai_i.quantity, 0) * COALESCE(sai_i.unit_cost, 0), 0)) ELSE ABS(COALESCE(NULLIF(sai_i.subtotal, 0), COALESCE(sai_i.quantity, 0) * COALESCE(sai_i.unit_cost, 0), 0)) END), 0) FROM stock_adjustment_items as sai_i WHERE sai_i.stock_adjustment_id = stock_adjustments.id)";
+        $estimatedValSql = "CASE WHEN stock_adjustments.total_value IS NOT NULL AND LOWER(TRIM(COALESCE(stock_adjustments.type, ''))) IN ('addition', 'subtraction') THEN {$signedValExpr} ELSE COALESCE(NULLIF({$itemFallbackSql}, 0), {$signedValExpr}, 0) END";
+        $query->addSelect(DB::raw("({$estimatedValSql}) as estimated_val"));
 
         $callback = function () use (
             $query,
             $sortBy,
             $sortOrder,
+            $estimatedValSql,
             $warehouseFilter,
             $typeFilter,
             $reasonFilter,
@@ -847,7 +947,8 @@ class AdjustmentController extends Controller
             $dateFrom,
             $dateTo,
             $searchQuery,
-            $canViewCost
+            $canViewCost,
+            $aggSummary
         ) {
             $file = fopen('php://output', 'w');
             // Write UTF-8 BOM for Microsoft Excel on Windows
@@ -912,7 +1013,10 @@ class AdjustmentController extends Controller
 
             $sn = 1;
             $formatNum = function ($num) {
-                $floatVal = (float)$num;
+                $floatVal = round((float)$num, 2);
+                if (abs($floatVal) < 0.0001) {
+                    $floatVal = 0.0;
+                }
                 return (fmod($floatVal, 1.0) == 0.0) ? (string)((int)$floatVal) : (string)number_format($floatVal, 2, '.', '');
             };
 
@@ -920,9 +1024,16 @@ class AdjustmentController extends Controller
             $totalGrossQtySum = 0.0;
             $totalNetQtySum = 0.0;
             $totalEstimatedValueSum = 0.0;
+            $totalPnlImpactSum = 0.0;
+            $totalNonPnlImpactSum = 0.0;
 
             $flushCount = 0;
-            $orderedQuery = $query->orderBy($sortBy, $sortOrder);
+            $orderedQuery = $query;
+            if ($sortBy === 'estimated_val') {
+                $orderedQuery->orderByRaw("({$estimatedValSql}) {$sortOrder}");
+            } else {
+                $orderedQuery->orderBy($sortBy, $sortOrder);
+            }
             if ($sortBy !== 'stock_adjustments.id') {
                 $orderedQuery->orderBy('stock_adjustments.id', $sortOrder);
             }
@@ -938,13 +1049,24 @@ class AdjustmentController extends Controller
                         $net = -$gross;
                     }
                 }
-                $val = $canViewCost ? (float)$adj->estimated_val : 0.0;
+                $val = $canViewCost
+                    ? $this->normalizeSignedTotalValue($adj->type ?? null, (float)$adj->estimated_val)
+                    : 0.0;
+
+                $adjAffectsPnlBool = $adj->affects_pnl !== null
+                    ? (bool)$adj->affects_pnl
+                    : !AdjustmentReasonCatalog::isNonPnlReasonCode($adj->reason_code);
 
                 $totalItemsSum += (int)$adj->total_products;
                 $totalGrossQtySum += $gross;
                 $totalNetQtySum += $net;
                 if ($canViewCost) {
                     $totalEstimatedValueSum += $val;
+                    if ($adjAffectsPnlBool) {
+                        $totalPnlImpactSum += $val;
+                    } else {
+                        $totalNonPnlImpactSum += $val;
+                    }
                 }
 
                 $rawDate = trim((string)($adj->date ?? ''));
@@ -971,11 +1093,10 @@ class AdjustmentController extends Controller
                 $userRole = trim((string)($adj->resolved_user_role ?: ($adj->user_role ?: 'Admin')));
 
                 $adjCategory = $adj->accounting_category ?: 'general_adjustment';
-                $adjAffectsPnl = ($adj->affects_pnl !== null
-                    ? (bool)$adj->affects_pnl
-                    : !AdjustmentReasonCatalog::isNonPnlReasonCode($adj->reason_code))
-                    ? 'Yes'
-                    : 'No';
+                $adjAffectsPnl = $adjAffectsPnlBool ? 'Yes' : 'No';
+                $reasonLabel = trim((string)($adj->reason_code ?? '')) !== ''
+                    ? $sanitizeCsv($adj->reason_code)
+                    : 'Normal / Other';
 
                 $row = [
                     $sn++,
@@ -984,7 +1105,7 @@ class AdjustmentController extends Controller
                     $dateOnly,
                     $timeStr,
                     $sanitizeCsv($adj->type),
-                    $sanitizeCsv($adj->reason_code ?: '-'),
+                    $reasonLabel,
                     $adj->total_products,
                     $formatNum($gross),
                     $formatNum($net),
@@ -1002,7 +1123,10 @@ class AdjustmentController extends Controller
                 }
             }
 
-            // 4. Summary Row
+            // 4. Senior Accounting Reconciliation Summary Footer
+            $addValTotal = $canViewCost ? (float)($aggSummary['total_additions_value'] ?? 0.0) : 0.0;
+            $subValTotal = $canViewCost ? (float)($aggSummary['total_subtractions_value'] ?? 0.0) : 0.0;
+
             fputcsv($file, []);
             fputcsv($file, [
                 'TOTAL',
@@ -1021,6 +1145,78 @@ class AdjustmentController extends Controller
                 '',
                 '',
                 '',
+            ]);
+            fputcsv($file, [
+                'SUMMARY',
+                'Total Additions (+)',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                $canViewCost ? $formatNum($addValTotal) : 'Protected',
+                '',
+                '',
+                '',
+                '',
+                '',
+            ]);
+            fputcsv($file, [
+                'SUMMARY',
+                'Total Subtractions (-)',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                $canViewCost ? $formatNum(-abs($subValTotal)) : 'Protected',
+                '',
+                '',
+                '',
+                '',
+                '',
+            ]);
+            fputcsv($file, [
+                'SUMMARY',
+                'P&L Impact (Affects P&L = Yes)',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                $canViewCost ? $formatNum($totalPnlImpactSum) : 'Protected',
+                '',
+                '',
+                '',
+                '',
+                'Yes',
+            ]);
+            fputcsv($file, [
+                'SUMMARY',
+                'Non-P&L / Equity (Opening Stock & Capital)',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                '',
+                $canViewCost ? $formatNum($totalNonPnlImpactSum) : 'Protected',
+                '',
+                '',
+                '',
+                '',
+                'No',
             ]);
 
             fclose($file);

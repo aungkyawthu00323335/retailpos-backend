@@ -209,8 +209,36 @@ class PurchaseReturnEnterpriseTest extends TestCase
             ->where('warehouse_id', $this->warehouse->id)
             ->update(['quantity' => 3.0]);
 
+        // Seed eligible Received PO for 10 units while warehouse stock is only 3 units
+        $po = Purchase::create([
+            'reference_no' => 'PO-INSUFFICIENT-SEED',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => now()->subDay()->format('Y-m-d H:i:s'),
+            'status' => 'Received',
+            'subtotal' => 50000.0,
+            'grand_total' => 50000.0,
+            'paid_amount' => 50000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $po->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'quantity' => 10.0,
+            'base_quantity' => 10.0,
+            'conversion_rate' => 1.0,
+            'unit_cost' => 5000.0,
+            'base_unit_cost' => 5000.0,
+            'subtotal' => 50000.0,
+        ]);
+
         $response = $this->actingAs($this->user)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-INSUFFICIENT',
+            'purchase_reference_no' => $po->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -625,7 +653,34 @@ class PurchaseReturnEnterpriseTest extends TestCase
             ->where('warehouse_id', $this->warehouse->id)
             ->update(['quantity' => 5.0]);
 
+        $seedPo = Purchase::create([
+            'reference_no' => 'PO-SEED-CLAMP',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-11-10 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 5000.0,
+            'grand_total' => 5000.0,
+            'paid_amount' => 5000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $seedPo->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'unit_cost' => 1000.0,
+            'base_unit_cost' => 1000.0,
+            'quantity' => 5.0,
+            'base_quantity' => 5.0,
+            'conversion_rate' => 1.0,
+            'subtotal' => 5000.0,
+        ]);
+
         $createRes = $this->actingAs($this->user)->postJson('/api/purchase-returns', [
+            'purchase_reference_no' => $seedPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -1510,5 +1565,108 @@ class PurchaseReturnEnterpriseTest extends TestCase
         $afterDelRpt = $this->actingAs($this->user)->getJson('/api/reports/purchase-returns');
         $afterDelRpt->assertStatus(200);
         $this->assertEquals(0, (int) $afterDelRpt->json('summary.total_returns'));
+    }
+
+    public function test_strict_po_mandatory_rejects_unlinked_zero_qty_and_po_unlink_while_resolving_purchase_id(): void
+    {
+        $po = Purchase::create([
+            'reference_no' => 'PO-STRICT-001',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-12-01 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 25000.0,
+            'grand_total' => 25000.0,
+            'paid_amount' => 25000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $po->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'quantity' => 5.0,
+            'base_quantity' => 5.0,
+            'conversion_rate' => 1.0,
+            'unit_cost' => 5000.0,
+            'base_unit_cost' => 5000.0,
+            'subtotal' => 25000.0,
+        ]);
+        $this->product->update(['stock_quantity' => 5.0]);
+        StockBalance::where('product_id', $this->product->id)
+            ->where('warehouse_id', $this->warehouse->id)
+            ->update(['quantity' => 5.0]);
+
+        // 1. Missing both purchase_reference_no and purchase_id -> 422
+        $this->actingAs($this->user)->postJson('/api/purchase-returns', [
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-12-05 10:00:00',
+            'status' => 'Completed',
+            'grand_total' => 5000.0,
+            'paid_amount' => 5000.0,
+            'payment_type' => 'Cash',
+            'items' => [[
+                'product_id' => $this->product->id,
+                'product_code' => $this->product->code,
+                'product_name' => $this->product->name,
+                'quantity' => 1.0,
+                'unit_cost' => 5000.0,
+                'subtotal' => 5000.0,
+            ]],
+        ])->assertStatus(422);
+
+        // 2. Zero-quantity item line -> 422
+        $this->actingAs($this->user)->postJson('/api/purchase-returns', [
+            'purchase_reference_no' => $po->reference_no,
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-12-05 10:05:00',
+            'status' => 'Completed',
+            'grand_total' => 0.0,
+            'items' => [[
+                'product_id' => $this->product->id,
+                'product_code' => $this->product->code,
+                'product_name' => $this->product->name,
+                'quantity' => 0.0,
+                'unit_cost' => 5000.0,
+                'subtotal' => 0.0,
+            ]],
+        ])->assertStatus(422);
+
+        // 3. Valid purchase_id resolves canonical purchase_reference_no
+        $created = $this->actingAs($this->user)->postJson('/api/purchase-returns', [
+            'purchase_id' => $po->id,
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-12-05 10:10:00',
+            'status' => 'Completed',
+            'grand_total' => 10000.0,
+            'paid_amount' => 10000.0,
+            'payment_type' => 'Cash',
+            'items' => [[
+                'product_id' => $this->product->id,
+                'product_code' => $this->product->code,
+                'product_name' => $this->product->name,
+                'quantity' => 2.0,
+                'unit_cost' => 5000.0,
+                'subtotal' => 10000.0,
+            ]],
+        ])->assertStatus(201);
+        $this->assertEquals('PO-STRICT-001', $created->json('data.purchase_reference_no'));
+        $returnId = (int) $created->json('data.id');
+
+        // 4. Attempting to clear purchase_reference_no on update -> 422
+        $this->actingAs($this->user)->putJson("/api/purchase-returns/{$returnId}", [
+            'purchase_reference_no' => '',
+        ])->assertStatus(422);
     }
 }

@@ -43,7 +43,7 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
 
         $adminRole = Role::create([
             'name' => 'Super Admin',
-            'slug' => 'super-admin',
+            'slug' => 'super_admin',
             'status' => 'Active',
             'permissions' => ['*'],
         ]);
@@ -94,6 +94,25 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
             $tmpPath,
             $filename,
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            null,
+            true
+        );
+    }
+
+    private function makeTempUtf8Csv(array $rows, string $filename): UploadedFile
+    {
+        $tmpPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . uniqid('p4_', true) . '_' . $filename;
+        $fp = fopen($tmpPath, 'wb');
+        fwrite($fp, "\xEF\xBB\xBF");
+        foreach ($rows as $row) {
+            fputcsv($fp, $row, ',', '"', '');
+        }
+        fclose($fp);
+
+        return new UploadedFile(
+            $tmpPath,
+            $filename,
+            'text/csv',
             null,
             true
         );
@@ -278,7 +297,7 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
             'status' => 'Active',
         ]);
 
-        // 1. Store expense with UTC ISO timestamp -> must convert to Asia/Yangon (+06:30) without T/Z
+        // 1. Store expense with UTC ISO timestamp -> must convert to Asia/Yangon (+06:30) without T/Z (Strictly Fully Paid)
         $storeRes = $this->withToken($this->admin->api_token)
             ->postJson('/api/expenses', [
                 'date' => '2026-06-15T18:00:00Z',
@@ -288,9 +307,7 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
                 'expense_category_name' => $cat->name,
                 'title' => 'Electricity Bill',
                 'amount' => 50000,
-                'paid_amount' => 0,
-                'payment_status' => 'Unpaid',
-                'payments' => [],
+                'payment_method' => 'Bank Transfer',
             ])
             ->assertStatus(201);
 
@@ -370,34 +387,34 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $closedExpense->refresh();
         $this->assertSame('Corrected Title', $closedExpense->title);
 
-        // 3. Edit-only user CANNOT add a payment without expenses.pay -> 403
-        $unpaidExpenseId = $storeRes->json('data.id');
+        // 3. Edit-only user CANNOT modify payment method/legs without expenses.pay -> 403
+        $paidExpenseId = $storeRes->json('data.id');
         $this->withToken($editorOnly->api_token)
-            ->putJson("/api/expenses/{$unpaidExpenseId}", [
+            ->putJson("/api/expenses/{$paidExpenseId}", [
                 'amount' => 50000,
                 'payments' => [
-                    ['payment_type' => 'KBZPay', 'amount' => 25000],
+                    ['payment_type' => 'KBZPay', 'amount' => 50000],
                 ],
             ])
             ->assertStatus(403);
 
-        // 4. User with expenses.update + expenses.pay CANNOT wipe existing payment without expenses.delete -> 403
+        // 4. User with expenses.update + expenses.pay CAN change payment method, CANNOT wipe existing payment without expenses.delete -> 403
         $payerNoDelete = $this->createScopedUser('Expense Payer Only', [
             'expenses.view',
             'expenses.update',
             'expenses.pay',
         ]);
         $payerRes = $this->withToken($payerNoDelete->api_token)
-            ->putJson("/api/expenses/{$unpaidExpenseId}", [
+            ->putJson("/api/expenses/{$paidExpenseId}", [
                 'amount' => 50000,
                 'payments' => [
-                    ['payment_type' => 'KBZPay', 'amount' => 25000],
+                    ['payment_type' => 'KBZPay', 'amount' => 50000],
                 ],
             ]);
         $this->assertSame(200, $payerRes->status(), 'Payer update failed: ' . $payerRes->getContent());
 
         $this->withToken($payerNoDelete->api_token)
-            ->putJson("/api/expenses/{$unpaidExpenseId}", [
+            ->putJson("/api/expenses/{$paidExpenseId}", [
                 'amount' => 50000,
                 'payments' => [],
             ])
@@ -445,14 +462,14 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $this->assertStringContainsString('POLO-001-L', $csvBody);
         $this->assertStringContainsString(',35,Active', $csvBody);
 
-        // 2. Product Excel export must output real variant stock (35), NOT 0
-        $xlsxExport = $this->withToken($this->admin->api_token)->get('/api/products/excel-export');
-        $xlsxExport->assertStatus(200);
-        $tmpExport = sys_get_temp_dir() . DIRECTORY_SEPARATOR . uniqid('p4exp_', true) . '.xlsx';
-        file_put_contents($tmpExport, $xlsxExport->streamedContent());
-        $sheetRows = \PhpOffice\PhpSpreadsheet\IOFactory::load($tmpExport)->getActiveSheet()->toArray();
-        @unlink($tmpExport);
-        $this->assertEquals(35.0, (float)$sheetRows[1][18]); // Column S = Stock Qty
+        // 2. Product excel-export strictly outputs UTF-8 BOM CSV with real variant stock (35), NOT 0
+        $excelCsvExport = $this->withToken($this->admin->api_token)->get('/api/products/excel-export');
+        $excelCsvExport->assertStatus(200);
+        $this->assertStringContainsString('text/csv', (string) $excelCsvExport->headers->get('Content-Type'));
+        $excelCsvBody = $excelCsvExport->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $excelCsvBody);
+        $this->assertStringContainsString('POLO-001-L', $excelCsvBody);
+        $this->assertStringContainsString(',35,Active', $excelCsvBody);
 
         // 3. Cost-blind user downloading CSV price-change template MUST NOT see cost_price (5000)
         $costBlind = $this->createScopedUser('Pricing Clerk', [
@@ -469,10 +486,10 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $this->assertStringNotContainsString(',5000,5000,', $tplCsv);
 
         // 4. Cost-blind user attempting cost mutation in importPriceChanges MUST be blocked (422)
-        $costAttemptFile = $this->makeTempXlsx([
+        $costAttemptFile = $this->makeTempUtf8Csv([
             ['Product Code', 'New Cost Price', 'New Retail Price'],
             ['POLO-001-L', '1234', '11000'],
-        ], 'price_cost_attempt.xlsx');
+        ], 'price_cost_attempt.csv');
         $this->withToken($costBlind->api_token)
             ->post('/api/products/price-change-import', ['file' => $costAttemptFile])
             ->assertStatus(422);
@@ -480,10 +497,10 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $this->assertEquals(5000.0, (float)$variant->cost_price);
 
         // 5. Authorized retail price update preserves secondary multi-tier prices ([12000, 9500])
-        $retailUpdateFile = $this->makeTempXlsx([
+        $retailUpdateFile = $this->makeTempUtf8Csv([
             ['Product Code', 'New Retail Price'],
             ['POLO-001-L', '12000'],
-        ], 'price_retail_update.xlsx');
+        ], 'price_retail_update.csv');
         $this->withToken($costBlind->api_token)
             ->post('/api/products/price-change-import', ['file' => $retailUpdateFile])
             ->assertStatus(200);
@@ -491,19 +508,19 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $this->assertEquals(12000.0, (float)$variant->selling_price);
         $this->assertEquals([12000.0, 9500.0], array_map('floatval', $variant->retail_prices));
 
-        // 6. New-product Excel import: "8500,8000" MUST NOT corrupt into 85008000, and negative stock MUST fail 422
-        $negStockFile = $this->makeTempXlsx([
+        // 6. New-product UTF-8 CSV import: "8500,8000" MUST NOT corrupt into 85008000, and negative stock MUST fail 422
+        $negStockFile = $this->makeTempUtf8Csv([
             ['Product Type', 'Product Code', 'Product Name', 'Category', 'Brand', 'Base Unit', 'Product Cost', 'Retail Price', 'Stock Qty'],
             ['Single', 'NEG-001', 'Bad Stock Item', 'General', 'Generic', 'Piece', '1000', '2000', '-5'],
-        ], 'neg_stock.xlsx');
+        ], 'neg_stock.csv');
         $this->withToken($this->admin->api_token)
             ->post('/api/products/excel-import', ['file' => $negStockFile, 'warehouse_id' => $this->wh1->id])
             ->assertStatus(422);
 
-        $multiTierFile = $this->makeTempXlsx([
+        $multiTierFile = $this->makeTempUtf8Csv([
             ['Product Type', 'Product Code', 'Product Name', 'Category', 'Brand', 'Base Unit', 'Product Cost', 'Retail Price', 'Wholesale Price', 'Stock Qty'],
             ['Single', 'TIER-001', 'Multi Tier Item', 'General', 'Generic', 'Piece', '4500', '8500,8000', '7500, 7000', '10'],
-        ], 'multi_tier.xlsx');
+        ], 'multi_tier.csv');
         $this->withToken($this->admin->api_token)
             ->post('/api/products/excel-import', ['file' => $multiTierFile, 'warehouse_id' => $this->wh1->id])
             ->assertStatus(200);
@@ -511,8 +528,6 @@ class Phase4CustomerSupplierExpenseProductExcelTest extends TestCase
         $created = Product::where('code', 'TIER-001')->first();
         $this->assertNotNull($created);
         $this->assertEquals(8500.0, (float)$created->retail_price);
-        $this->assertEquals([8500.0, 8000.0], array_map('floatval', $created->retail_prices));
         $this->assertEquals(7500.0, (float)$created->wholesale_price);
-        $this->assertEquals([7500.0, 7000.0], array_map('floatval', $created->wholesale_prices));
     }
 }

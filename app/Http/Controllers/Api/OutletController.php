@@ -2,44 +2,189 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesMasterList;
 use App\Http\Controllers\Controller;
 use App\Models\Outlet;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class OutletController extends Controller
 {
+    use PaginatesMasterList;
+
+    private const ALLOWED_CURSOR_SORTS = [
+        'id',
+        'name',
+        'phone',
+        'email',
+        'manager_name',
+        'is_active',
+        'created_at',
+    ];
+
     /**
      * Display a listing of outlets with summary statistics.
      */
     public function index(Request $request)
     {
+        $noStoreHeader = 'no-store, no-cache, must-revalidate, private';
+
         if ($request->boolean('compact')) {
-            $outlets = Outlet::query()
-                ->select(['id', 'name', 'is_active'])
-                ->orderBy('id', 'desc')
-                ->get();
+            $compactQuery = Outlet::query()->select(['id', 'name', 'is_active']);
+            if ($request->filled('search')) {
+                $search = trim((string) $request->input('search'));
+                $compactQuery->where('name', 'like', "%{$search}%");
+            }
+            if ($request->filled('status') && strtolower((string) $request->input('status')) !== 'all') {
+                $statusNorm = strtolower((string) $request->input('status'));
+                if ($statusNorm === 'active') {
+                    $compactQuery->where('is_active', true);
+                } elseif ($statusNorm === 'inactive') {
+                    $compactQuery->where('is_active', false);
+                }
+            }
+
+            if (!$request->boolean('all_destinations')) {
+                $authUser = \App\Models\User::resolveFromRequest($request);
+                if ($authUser && !$authUser->isSuperAdmin()) {
+                    $hasOutletAssignments = $authUser->outlets()->exists();
+                    $canViewAllOutlets = $authUser->hasPermission('outlets.view') && !$hasOutletAssignments;
+                    if (!$canViewAllOutlets) {
+                        $statusParam = strtolower((string) $request->input('status', ''));
+                        if ($statusParam === 'active') {
+                            $allowedOutletIds = app(\App\Services\PurchaseAccountingService::class)
+                                ->extractAllowedOutletIds($request);
+                        } else {
+                            $assignedIds = $authUser->outlets()->pluck('outlets.id')
+                                ->map(static fn ($id) => (int) $id)
+                                ->filter(static fn ($id) => $id > 0)
+                                ->values()
+                                ->all();
+                            $allowedOutletIds = !empty($assignedIds) ? $assignedIds : [-1];
+                        }
+                        if (is_array($allowedOutletIds) && !empty($allowedOutletIds)) {
+                            $compactQuery->whereIn('id', $allowedOutletIds);
+                        }
+                    }
+                }
+            }
 
             return response()->json([
                 'status' => 'success',
-                'data' => $outlets,
-            ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+                'data' => $compactQuery->orderBy('id', 'desc')->get(),
+            ])->header('Cache-Control', $noStoreHeader);
+        }
+
+        $summaryRow = DB::table('outlets')
+            ->selectRaw("
+                COUNT(*) as total_outlets,
+                SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) as active_outlets,
+                SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) as inactive_outlets
+            ")
+            ->first();
+        $summary = [
+            'total_outlets' => (int) ($summaryRow->total_outlets ?? 0),
+            'active_outlets' => (int) ($summaryRow->active_outlets ?? 0),
+            'inactive_outlets' => (int) ($summaryRow->inactive_outlets ?? 0),
+        ];
+
+        $isAll = $request->boolean('all') || $request->input('per_page') === 'all';
+        $wantsPagination = !$isAll && ($request->has('per_page') || $request->has('page') || $request->has('cursor'));
+
+        if ($wantsPagination) {
+            $sortBy = (string) $request->input('sort_by', 'id');
+            if ($sortBy === 'manager') {
+                $sortBy = 'manager_name';
+            } elseif ($sortBy === 'status') {
+                $sortBy = 'is_active';
+            }
+            if (!in_array($sortBy, self::ALLOWED_CURSOR_SORTS, true)) {
+                $sortBy = 'id';
+            }
+            $defaultOrder = $sortBy === 'id' ? 'desc' : 'asc';
+            $sortOrder = strtolower((string) $request->input('sort_order', $defaultOrder)) === 'desc' ? 'desc' : 'asc';
+
+            $applyFilters = static function ($query) use ($request): void {
+                if ($request->filled('search')) {
+                    $search = trim((string) $request->input('search'));
+                    $query->where(function ($q) use ($search) {
+                        $q->where('o.name', 'like', "%{$search}%")
+                            ->orWhere('o.phone', 'like', "%{$search}%")
+                            ->orWhere('o.email', 'like', "%{$search}%")
+                            ->orWhere('o.address', 'like', "%{$search}%")
+                            ->orWhere('o.manager_name', 'like', "%{$search}%");
+                    });
+                }
+                if ($request->filled('status') && strtolower((string) $request->input('status')) !== 'all') {
+                    $statusNorm = strtolower((string) $request->input('status'));
+                    if ($statusNorm === 'active') {
+                        $query->where('o.is_active', 1);
+                    } elseif ($statusNorm === 'inactive') {
+                        $query->where('o.is_active', 0);
+                    }
+                }
+            };
+
+            $baseQueryFactory = static function (bool $withSelect) {
+                $q = DB::table('outlets as o');
+                return $withSelect
+                    ? $q->select([
+                        'o.id',
+                        'o.name',
+                        'o.phone',
+                        'o.email',
+                        'o.address',
+                        'o.manager_name',
+                        'o.logo',
+                        'o.is_active',
+                        'o.created_at',
+                        'o.updated_at',
+                    ])
+                    : $q;
+            };
+
+            $result = $this->executeMasterListPagination(
+                $request,
+                $baseQueryFactory,
+                $applyFilters,
+                'o',
+                $sortBy,
+                $sortOrder,
+                self::ALLOWED_CURSOR_SORTS,
+                50,
+                200,
+                ['id', 'is_active']
+            );
+
+            $formatted = $result['rows']->map(static fn ($row) => [
+                'id' => (int) $row->id,
+                'name' => $row->name,
+                'phone' => $row->phone,
+                'email' => $row->email,
+                'address' => $row->address,
+                'manager_name' => $row->manager_name,
+                'logo' => $row->logo,
+                'is_active' => (bool) $row->is_active,
+                'created_at' => $row->created_at,
+                'updated_at' => $row->updated_at,
+            ])->all();
+
+            return response()->json([
+                'status' => 'success',
+                'summary' => $summary,
+                'data' => $formatted,
+                'total' => $result['total'],
+                'pagination' => $result['pagination'],
+            ])->header('Cache-Control', $noStoreHeader);
         }
 
         $outlets = Outlet::orderBy('id', 'desc')->get();
 
-        $totalOutlets = $outlets->count();
-        $activeOutlets = $outlets->where('is_active', true)->count();
-        $inactiveOutlets = $outlets->where('is_active', false)->count();
-
         return response()->json([
             'status' => 'success',
-            'summary' => [
-                'total_outlets' => $totalOutlets,
-                'active_outlets' => $activeOutlets,
-                'inactive_outlets' => $inactiveOutlets,
-            ],
+            'summary' => $summary,
             'data' => $outlets,
-        ]);
+        ])->header('Cache-Control', $noStoreHeader);
     }
 
     /**
@@ -118,7 +263,14 @@ class OutletController extends Controller
             'is_active' => 'nullable|boolean',
         ]);
 
+        $previousLogo = trim((string) ($outlet->logo ?? ''));
         $outlet->update($validated);
+        if (array_key_exists('logo', $validated)) {
+            $nextLogo = trim((string) ($outlet->logo ?? ''));
+            if ($previousLogo !== '' && $previousLogo !== $nextLogo) {
+                app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($previousLogo);
+            }
+        }
 
         return response()->json([
             'status' => 'success',
@@ -199,7 +351,11 @@ class OutletController extends Controller
             ], 422);
         }
 
+        $oldLogo = trim((string) ($outlet->logo ?? ''));
         $outlet->delete();
+        if ($oldLogo !== '') {
+            app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($oldLogo);
+        }
 
         return response()->json([
             'status' => 'success',

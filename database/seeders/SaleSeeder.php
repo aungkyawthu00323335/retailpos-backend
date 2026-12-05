@@ -232,8 +232,10 @@ class SaleSeeder extends Seeder
                 'base_unit_cost' => $baseUnitCost,
                 'qty' => $qty,
                 'base_qty' => $baseQty,
-                'tax' => $taxAmount,
-                'discount' => $discount,
+                // Order-level tax & discount are already recorded on `sales` header;
+                // line subtotal is ex-tax/ex-discount so item tax/discount must remain 0.0.
+                'tax' => 0.0,
+                'discount' => 0.0,
                 'subtotal' => $lineSubtotal,
                 'total_cogs' => $totalCogs,
                 'paid_amount' => $paidAmount,

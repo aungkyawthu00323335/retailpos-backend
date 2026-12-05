@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Models\CashRegister;
+use App\Models\Outlet;
 use App\Models\SalePayment;
 use App\Models\Product;
 use App\Models\Quotation;
@@ -12,6 +13,7 @@ use App\Models\QuotationItem;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\Setting;
+use App\Models\User;
 use App\Services\ProductUnitConversionService;
 use App\Support\ListCursorHelper;
 use Illuminate\Http\Request;
@@ -24,7 +26,16 @@ class QuotationController extends Controller
 
     private const CURSOR_SORT_COLUMNS = [
         'id', 'reference_no', 'customer_name', 'warehouse_name', 'date',
-        'status', 'grand_total', 'user_name', 'user_role', 'created_by',
+        'expiry_date', 'status', 'grand_total', 'user_name', 'user_role', 'created_by',
+    ];
+
+    private const CANONICAL_STATUSES = [
+        'sent' => 'Sent',
+        'pending' => 'Pending',
+        'accepted' => 'Accepted',
+        'ordered' => 'Ordered',
+        'declined' => 'Declined',
+        'expired' => 'Expired',
     ];
     /**
      * Generate next sequential quotation code and formatted reference number.
@@ -91,86 +102,130 @@ class QuotationController extends Controller
             'quotations.warehouse_id'
         );
 
-        // Filter: Warehouse / Outlet
+        // Filter: Warehouse / Outlet (matches exact name + resolved outlet IDs)
         if ($request->filled('warehouse') && $request->input('warehouse') !== 'All') {
-            $warehouse = $request->input('warehouse');
-            $query->where(function ($q) use ($warehouse) {
-                $q->where('quotations.warehouse_name', $warehouse);
-                if (is_numeric($warehouse)) {
-                    $q->orWhere('quotations.warehouse_id', (int)$warehouse);
-                }
-            });
+            $warehouse = trim((string) $request->input('warehouse'));
+            if ($warehouse !== '' && strcasecmp($warehouse, 'All') !== 0) {
+                $matchedOutletIds = Outlet::where('name', $warehouse)
+                    ->pluck('id')
+                    ->map(static fn ($id) => (int) $id)
+                    ->all();
+                $query->where(function ($q) use ($warehouse, $matchedOutletIds) {
+                    $q->where('quotations.warehouse_name', $warehouse);
+                    if (!empty($matchedOutletIds)) {
+                        $q->orWhereIn('quotations.warehouse_id', $matchedOutletIds);
+                    }
+                    if (is_numeric($warehouse)) {
+                        $q->orWhere('quotations.warehouse_id', (int) $warehouse);
+                    }
+                });
+            }
         }
         if ($request->filled('warehouse_id')) {
             $query->where('quotations.warehouse_id', (int)$request->input('warehouse_id'));
         }
 
-        // Filter: Status (evaluating expiry_date for Expired & active Pipeline statuses)
+        // Filter: Status (case-normalized, enforcing live expiry_date for Expired & open Pipeline statuses)
         if ($request->filled('status') && $request->input('status') !== 'All') {
-            $statusParam = trim((string)$request->input('status'));
-            $todayDate = now()->toDateString();
-            if (strcasecmp($statusParam, 'Expired') === 0) {
-                $query->where(function ($q) use ($todayDate) {
-                    $q->where('quotations.status', 'Expired')
-                      ->orWhere(function ($sub) use ($todayDate) {
-                          $sub->whereNotIn('quotations.status', ['Ordered', 'Declined', 'Expired'])
-                              ->whereNotNull('quotations.expiry_date')
-                              ->where('quotations.expiry_date', '<', $todayDate);
-                      });
-                });
-            } elseif (in_array(strtolower($statusParam), ['pending', 'sent', 'accepted'], true)) {
-                $query->where('quotations.status', $statusParam)
-                      ->where(function ($q) use ($todayDate) {
-                          $q->whereNull('quotations.expiry_date')
-                            ->orWhere('quotations.expiry_date', '>=', $todayDate);
-                      });
-            } else {
-                $query->where('quotations.status', $statusParam);
+            $rawStatus = trim((string) $request->input('status'));
+            if ($rawStatus !== '' && strcasecmp($rawStatus, 'All') !== 0) {
+                $lowerStatus = strtolower($rawStatus);
+                $statusParam = self::CANONICAL_STATUSES[$lowerStatus] ?? $rawStatus;
+                $todayDate = now()->toDateString();
+                if ($lowerStatus === 'expired') {
+                    $query->where(function ($q) use ($todayDate) {
+                        $q->where('quotations.status', 'Expired')
+                          ->orWhere(function ($sub) use ($todayDate) {
+                              $sub->whereIn('quotations.status', \App\Services\QuotationAccountingService::OPEN_PIPELINE_STATUSES)
+                                  ->whereNotNull('quotations.expiry_date')
+                                  ->where('quotations.expiry_date', '<', $todayDate);
+                          });
+                    });
+                } elseif (in_array($lowerStatus, ['pending', 'sent', 'accepted'], true)) {
+                    $query->where('quotations.status', $statusParam)
+                          ->where(function ($q) use ($todayDate) {
+                              $q->whereNull('quotations.expiry_date')
+                                ->orWhere('quotations.expiry_date', '>=', $todayDate);
+                          });
+                } else {
+                    $query->where('quotations.status', $statusParam);
+                }
             }
         }
 
-        // Filter: Search (Reference #, Customer, Staff Name, Role, Notes, Product Name/Code)
+        // Filter: Search (Reference #, Customer, Warehouse, Staff Name, Role, Notes, Product/Variant Name & Code)
         if ($request->filled('search')) {
-            $search = trim($request->input('search'));
-            if (preg_match('/^QUO[-_]/i', $search)) {
-                $altHyphen = str_replace('_', '-', $search);
-                $altUnderscore = str_replace('-', '_', $search);
-                $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
-                    $q->where('quotations.reference_no', 'like', "{$search}%");
-                    if ($altHyphen !== $search) {
-                        $q->orWhere('quotations.reference_no', 'like', "{$altHyphen}%");
-                    }
-                    if ($altUnderscore !== $search) {
-                        $q->orWhere('quotations.reference_no', 'like', "{$altUnderscore}%");
-                    }
-                });
-            } else {
-                $query->where(function ($q) use ($search) {
-                    $q->where('quotations.reference_no', 'like', "%{$search}%")
-                      ->orWhere('quotations.customer_name', 'like', "%{$search}%")
-                      ->orWhere('quotations.user_name', 'like', "%{$search}%")
-                      ->orWhere('quotations.user_role', 'like', "%{$search}%")
-                      ->orWhere('quotations.created_by', 'like', "%{$search}%")
-                      ->orWhere('quotations.notes', 'like', "%{$search}%")
-                      ->orWhereHas('items', function ($iq) use ($search) {
-                          $iq->where('product_name', 'like', "%{$search}%")
-                             ->orWhere('product_code', 'like', "%{$search}%");
-                      });
-                });
+            $search = trim((string) $request->input('search'));
+            if ($search !== '') {
+                if (preg_match('/^QUO[-_]/i', $search)) {
+                    $altHyphen = str_replace('_', '-', $search);
+                    $altUnderscore = str_replace('-', '_', $search);
+                    $query->where(function ($q) use ($search, $altHyphen, $altUnderscore) {
+                        $q->where('quotations.reference_no', 'like', "{$search}%");
+                        if ($altHyphen !== $search) {
+                            $q->orWhere('quotations.reference_no', 'like', "{$altHyphen}%");
+                        }
+                        if ($altUnderscore !== $search) {
+                            $q->orWhere('quotations.reference_no', 'like', "{$altUnderscore}%");
+                        }
+                        $q->orWhereExists(function ($sub) use ($search) {
+                            $sub->selectRaw('1')
+                                ->from('quotation_items as qi_s')
+                                ->whereColumn('qi_s.quotation_id', 'quotations.id')
+                                ->where('qi_s.product_code', 'like', "{$search}%");
+                        });
+                    });
+                } else {
+                    $matchingSearchUserIds = User::where('name', 'like', "%{$search}%")
+                        ->limit(50)
+                        ->pluck('id')
+                        ->map(static fn ($id) => (int) $id)
+                        ->all();
+                    $query->where(function ($q) use ($search, $matchingSearchUserIds) {
+                        $q->where('quotations.reference_no', 'like', "%{$search}%")
+                          ->orWhere('quotations.customer_name', 'like', "%{$search}%")
+                          ->orWhere('quotations.warehouse_name', 'like', "%{$search}%")
+                          ->orWhere('quotations.user_name', 'like', "%{$search}%")
+                          ->orWhere('quotations.user_role', 'like', "%{$search}%")
+                          ->orWhere('quotations.created_by', 'like', "%{$search}%")
+                          ->orWhere('quotations.notes', 'like', "%{$search}%");
+                        if (!empty($matchingSearchUserIds)) {
+                            $q->orWhereIn('quotations.user_id', $matchingSearchUserIds);
+                        }
+                        $q->orWhereExists(function ($sub) use ($search) {
+                            $sub->selectRaw('1')
+                                ->from('quotation_items as qi_s')
+                                ->whereColumn('qi_s.quotation_id', 'quotations.id')
+                                ->where(function ($iq) use ($search) {
+                                    $iq->where('qi_s.product_name', 'like', "%{$search}%")
+                                       ->orWhere('qi_s.product_code', 'like', "%{$search}%")
+                                       ->orWhere('qi_s.variant_name', 'like', "%{$search}%");
+                                });
+                        });
+                    });
+                }
             }
         }
 
-        // Filter: Created By / Staff
-        $filterUser = $request->input('created_by');
-        if (empty($filterUser) || $filterUser === 'All') {
-            $filterUser = $request->input('user');
+        // Filter: Created By / Staff (matches user_name, created_by, legacy "Name (Role)", and resolved user_id)
+        $filterUser = trim((string) ($request->input('created_by') ?? ''));
+        if ($filterUser === '' || strcasecmp($filterUser, 'All') === 0) {
+            $filterUser = trim((string) ($request->input('user') ?? ''));
         }
-        if (!empty($filterUser) && $filterUser !== 'All') {
-            $query->where(function ($q) use ($filterUser) {
+        if ($filterUser !== '' && strcasecmp($filterUser, 'All') !== 0) {
+            $matchedUserIds = User::where('name', $filterUser)
+                ->pluck('id')
+                ->map(static fn ($id) => (int) $id)
+                ->all();
+            $query->where(function ($q) use ($filterUser, $matchedUserIds) {
                 $q->where('quotations.created_by', $filterUser)
-                  ->orWhere('quotations.user_name', $filterUser);
+                  ->orWhere('quotations.user_name', $filterUser)
+                  ->orWhere('quotations.created_by', 'like', "{$filterUser} (%");
+                if (!empty($matchedUserIds)) {
+                    $q->orWhereIn('quotations.user_id', $matchedUserIds);
+                }
                 if (is_numeric($filterUser)) {
-                    $q->orWhere('quotations.user_id', (int)$filterUser);
+                    $q->orWhere('quotations.user_id', (int) $filterUser);
                 }
             });
         }
@@ -178,41 +233,70 @@ class QuotationController extends Controller
             $query->where('quotations.user_id', (int)$request->input('user_id'));
         }
         if ($request->filled('user_role') && $request->input('user_role') !== 'All') {
-            $query->where('quotations.user_role', $request->input('user_role'));
+            $query->where('quotations.user_role', trim((string) $request->input('user_role')));
         }
 
-        // Filter: Customer
+        // Filter: Customer (matches customer_name + resolved customer IDs)
         if ($request->filled('customer') && $request->input('customer') !== 'All') {
-            $customer = $request->input('customer');
-            $query->where(function ($q) use ($customer) {
-                $q->where('quotations.customer_name', $customer);
-                if (is_numeric($customer)) {
-                    $q->orWhere('quotations.customer_id', (int)$customer);
-                }
-            });
+            $customer = trim((string) $request->input('customer'));
+            if ($customer !== '' && strcasecmp($customer, 'All') !== 0) {
+                $matchedCustomerIds = Customer::where('name', $customer)
+                    ->pluck('id')
+                    ->map(static fn ($id) => (int) $id)
+                    ->all();
+                $query->where(function ($q) use ($customer, $matchedCustomerIds) {
+                    $q->where('quotations.customer_name', $customer);
+                    if (!empty($matchedCustomerIds)) {
+                        $q->orWhereIn('quotations.customer_id', $matchedCustomerIds);
+                    }
+                    if (is_numeric($customer)) {
+                        $q->orWhere('quotations.customer_id', (int) $customer);
+                    }
+                });
+            }
         }
         if ($request->filled('customer_id')) {
             $query->where('quotations.customer_id', (int)$request->input('customer_id'));
         }
 
-        // Filter: Date Range (Optimized for MySQL Index Usage)
+        // Filter: Date Range (Index-backed; handles YYYY-MM-DD, space timestamps, and ISO-8601 UTC/offset timestamps)
         $fromDate = $request->input('from_date') ?? $request->input('date_from');
         if (!empty($fromDate)) {
-            $from = trim($fromDate);
-            $query->where('quotations.date', '>=', str_contains($from, ':') ? $from : $from . ' 00:00:00');
+            $from = trim((string) $fromDate);
+            if ($from !== '') {
+                if (str_contains($from, ':')) {
+                    try {
+                        $from = \Carbon\Carbon::parse($from)
+                            ->setTimezone(config('app.timezone', 'UTC'))
+                            ->format('Y-m-d H:i:s');
+                    } catch (\Throwable $e) {
+                        $from = str_replace('T', ' ', $from);
+                    }
+                }
+                $query->where('quotations.date', '>=', $from);
+            }
         }
         $toDate = $request->input('to_date') ?? $request->input('date_to');
         if (!empty($toDate)) {
-            $to = trim($toDate);
-            if (str_contains($to, ':')) {
-                $query->where('quotations.date', '<=', $to);
-            } else {
-                // Exclusive upper bound handles both 'YYYY-MM-DD HH:MM:SS' and ISO 'YYYY-MM-DDTHH:MM:SS' timestamps.
-                try {
-                    $nextDay = \Carbon\Carbon::parse($to)->addDay()->format('Y-m-d');
-                    $query->where('quotations.date', '<', $nextDay);
-                } catch (\Throwable $e) {
-                    $query->where('quotations.date', '<=', $to . ' 23:59:59');
+            $to = trim((string) $toDate);
+            if ($to !== '') {
+                if (str_contains($to, ':')) {
+                    try {
+                        $to = \Carbon\Carbon::parse($to)
+                            ->setTimezone(config('app.timezone', 'UTC'))
+                            ->format('Y-m-d H:i:s');
+                    } catch (\Throwable $e) {
+                        $to = str_replace('T', ' ', $to);
+                    }
+                    $query->where('quotations.date', '<=', $to);
+                } else {
+                    // Exclusive upper bound handles date-only, 'YYYY-MM-DD HH:MM:SS', and ISO 'YYYY-MM-DDTHH:MM:SS'.
+                    try {
+                        $nextDay = \Carbon\Carbon::parse($to)->addDay()->format('Y-m-d');
+                        $query->where('quotations.date', '<', $nextDay);
+                    } catch (\Throwable $e) {
+                        $query->where('quotations.date', '<=', $to . ' 23:59:59');
+                    }
                 }
             }
         }
@@ -238,6 +322,7 @@ class QuotationController extends Controller
             'warehouse' => 'warehouse_name',
             'warehouse_name' => 'warehouse_name',
             'date' => 'date',
+            'expiry_date' => 'expiry_date',
             'status' => 'status',
             'grand_total' => 'grand_total',
             'total' => 'grand_total',
@@ -400,6 +485,7 @@ class QuotationController extends Controller
             'warehouse' => 'quotations.warehouse_name',
             'warehouse_name' => 'quotations.warehouse_name',
             'date' => 'quotations.date',
+            'expiry_date' => 'quotations.expiry_date',
             'status' => 'quotations.status',
             'grand_total' => 'quotations.grand_total',
             'total' => 'quotations.grand_total',
@@ -424,20 +510,20 @@ class QuotationController extends Controller
 
         $warehouseFilter = $request->input('warehouse', 'All');
         $statusFilter = $request->input('status', 'All');
-        $customerFilter = $request->input('customer');
-        $userFilter = $request->input('created_by');
+        $customerFilter = trim((string) ($request->input('customer') ?? ''));
+        if (($customerFilter === '' || strcasecmp($customerFilter, 'All') === 0) && $request->filled('customer_id')) {
+            $resolvedCustomerName = Customer::where('id', (int) $request->input('customer_id'))->value('name');
+            $customerFilter = $resolvedCustomerName ?: ('ID #' . (int) $request->input('customer_id'));
+        }
+        $userFilter = trim((string) ($request->input('created_by') ?: ($request->input('user') ?? '')));
+        $userRoleFilter = trim((string) ($request->input('user_role') ?? ''));
         $fromDate = $request->input('from_date') ?? $request->input('date_from');
         $toDate = $request->input('to_date') ?? $request->input('date_to');
         $searchQuery = $request->input('search');
 
-        // Join customer phone & item count aggregates cleanly
+        // Stream filtered quotations without an unfiltered full-table GROUP BY on quotation_items;
+        // item counts & discounts are aggregated strictly for each streamed batch of <=500 IDs.
         $query->leftJoin('customers', 'quotations.customer_id', '=', 'customers.id')
-              ->leftJoin(
-                  DB::raw('(SELECT quotation_id, COUNT(*) as items_count FROM quotation_items GROUP BY quotation_id) qi'),
-                  'quotations.id',
-                  '=',
-                  'qi.quotation_id'
-              )
               ->select([
                   'quotations.id', 'quotations.reference_no', 'quotations.customer_name',
                   'quotations.warehouse_name', 'quotations.date', 'quotations.expiry_date',
@@ -445,7 +531,6 @@ class QuotationController extends Controller
                   'quotations.shipping', 'quotations.grand_total', 'quotations.status',
                   'quotations.notes', 'quotations.created_by', 'quotations.user_name',
                   'quotations.user_role', 'customers.phone as customer_phone',
-                  DB::raw('COALESCE(qi.items_count, 0) as items_count'),
               ]);
 
         $callback = function () use (
@@ -456,6 +541,7 @@ class QuotationController extends Controller
             $statusFilter,
             $customerFilter,
             $userFilter,
+            $userRoleFilter,
             $fromDate,
             $toDate,
             $searchQuery
@@ -480,15 +566,18 @@ class QuotationController extends Controller
             fputcsv($file, ['Generated At', now()->toIso8601String()]);
             fputcsv($file, ['Warehouse Filter', $sanitizeCsv($warehouseFilter ?: 'All')]);
             fputcsv($file, ['Status Filter', $sanitizeCsv($statusFilter ?: 'All')]);
-            if (!empty($customerFilter) && $customerFilter !== 'All') {
+            if ($customerFilter !== '' && strcasecmp($customerFilter, 'All') !== 0) {
                 fputcsv($file, ['Customer Filter', $sanitizeCsv($customerFilter)]);
             }
-            if (!empty($userFilter) && $userFilter !== 'All') {
+            if ($userFilter !== '' && strcasecmp($userFilter, 'All') !== 0) {
                 fputcsv($file, ['Created By Filter', $sanitizeCsv($userFilter)]);
             }
+            if ($userRoleFilter !== '' && strcasecmp($userRoleFilter, 'All') !== 0) {
+                fputcsv($file, ['User Role Filter', $sanitizeCsv($userRoleFilter)]);
+            }
             if (!empty($fromDate) || !empty($toDate)) {
-                $fromStr = !empty($fromDate) ? explode(' ', $fromDate)[0] : 'Beginning';
-                $toStr = !empty($toDate) ? explode(' ', $toDate)[0] : 'Present';
+                $fromStr = !empty($fromDate) ? explode(' ', explode('T', trim((string) $fromDate))[0])[0] : 'Beginning';
+                $toStr = !empty($toDate) ? explode(' ', explode('T', trim((string) $toDate))[0])[0] : 'Present';
                 fputcsv($file, ['Date Range', $sanitizeCsv("$fromStr to $toStr")]);
             }
             if (!empty($searchQuery)) {
@@ -499,7 +588,7 @@ class QuotationController extends Controller
             $accounting = $this->accounting();
             $currency = $accounting->resolveDefaultCurrencyCode();
 
-            // 2. Column Headers (18 columns: 16 core columns + Items Count + Expiry Date)
+            // 2. Column Headers (19 columns aligned across rows, TOTAL, and segregated accounting breakdown)
             $columns = [
                 'SN',
                 'Quotation Reference',
@@ -519,17 +608,23 @@ class QuotationController extends Controller
                 'Notes',
                 'Items Count',
                 'Expiry Date',
+                "Item Discounts ({$currency})",
             ];
             fputcsv($file, $columns);
 
             $sn = 1;
-            $formatNum = function ($num) {
-                $floatVal = (float)$num;
-                return (fmod($floatVal, 1.0) == 0.0) ? (string)((int)$floatVal) : (string)number_format($floatVal, 2, '.', '');
+            $formatNum = static function ($num): string {
+                $floatVal = round((float) $num, 2);
+                if (abs($floatVal) < 0.005) {
+                    return '0';
+                }
+                return (fmod($floatVal, 1.0) == 0.0)
+                    ? (string) ((int) round($floatVal))
+                    : number_format($floatVal, 2, '.', '');
             };
 
-            $formatPhone = function ($phone) use ($sanitizeCsv) {
-                $phone = trim((string)$phone);
+            $formatPhone = static function ($phone) use ($sanitizeCsv): string {
+                $phone = trim((string) $phone);
                 if ($phone === '') return '';
                 if (!preg_match('/^[0-9+\s().-]+$/', $phone)) {
                     return $sanitizeCsv($phone);
@@ -544,104 +639,153 @@ class QuotationController extends Controller
             $totalItemsCount = 0;
             $totalTax = 0.0;
             $totalDiscount = 0.0;
+            $totalItemDiscounts = 0.0;
             $totalShipping = 0.0;
             $totalGrandTotal = 0.0;
 
-            $pipelineCount = 0;
-            $pipelineTotal = 0.0;
-            $convertedCount = 0;
-            $convertedTotal = 0.0;
-            $lostCount = 0;
-            $lostTotal = 0.0;
+            $buckets = [
+                'pipeline' => ['count' => 0, 'tax' => 0.0, 'discount' => 0.0, 'shipping' => 0.0, 'grand' => 0.0, 'items' => 0, 'item_disc' => 0.0],
+                'converted' => ['count' => 0, 'tax' => 0.0, 'discount' => 0.0, 'shipping' => 0.0, 'grand' => 0.0, 'items' => 0, 'item_disc' => 0.0],
+                'lost' => ['count' => 0, 'tax' => 0.0, 'discount' => 0.0, 'shipping' => 0.0, 'grand' => 0.0, 'items' => 0, 'item_disc' => 0.0],
+            ];
             $todayDate = \Carbon\Carbon::today()->toDateString();
 
-            $flushCount = 0;
+            $flushBatch = static function (array &$batch) use (
+                $file,
+                &$sn,
+                $formatNum,
+                $formatPhone,
+                $sanitizeCsv,
+                $todayDate,
+                &$totalCount,
+                &$totalItemsCount,
+                &$totalTax,
+                &$totalDiscount,
+                &$totalItemDiscounts,
+                &$totalShipping,
+                &$totalGrandTotal,
+                &$buckets
+            ): void {
+                if (empty($batch)) {
+                    return;
+                }
+                $ids = array_map(static fn ($r) => (int) $r->id, $batch);
+                $itemAggs = DB::table('quotation_items')
+                    ->selectRaw('quotation_id, COUNT(*) as items_count, COALESCE(SUM(discount), 0) as item_discounts_sum')
+                    ->whereIn('quotation_id', $ids)
+                    ->groupBy('quotation_id')
+                    ->get()
+                    ->keyBy('quotation_id');
+
+                foreach ($batch as $q) {
+                    $agg = $itemAggs->get($q->id);
+                    $rowItemsCount = (int) ($agg->items_count ?? 0);
+                    $rowItemDisc = round((float) ($agg->item_discounts_sum ?? 0.0), 2);
+                    $rowTax = round((float) ($q->tax_amount ?? 0.0), 2);
+                    $rowDiscount = round((float) ($q->discount ?? 0.0), 2);
+                    $rowShipping = round((float) ($q->shipping ?? 0.0), 2);
+                    $rowGrandTotal = round((float) ($q->grand_total ?? 0.0), 2);
+
+                    $totalCount++;
+                    $totalItemsCount += $rowItemsCount;
+                    $totalTax += $rowTax;
+                    $totalDiscount += $rowDiscount;
+                    $totalItemDiscounts += $rowItemDisc;
+                    $totalShipping += $rowShipping;
+                    $totalGrandTotal += $rowGrandTotal;
+
+                    $rowStatus = (string) ($q->status ?? 'Sent');
+                    $rowExpiry = !empty($q->expiry_date) ? substr(trim((string) $q->expiry_date), 0, 10) : '';
+                    $effectiveRowStatus = $rowStatus;
+                    if ($rowStatus === 'Ordered') {
+                        $bucketKey = 'converted';
+                    } elseif (in_array($rowStatus, ['Declined', 'Expired'], true) || ($rowExpiry !== '' && $rowExpiry < $todayDate)) {
+                        $bucketKey = 'lost';
+                        if (in_array($rowStatus, \App\Services\QuotationAccountingService::OPEN_PIPELINE_STATUSES, true) && $rowExpiry !== '' && $rowExpiry < $todayDate) {
+                            $effectiveRowStatus = 'Expired';
+                        }
+                    } else {
+                        $bucketKey = 'pipeline';
+                    }
+
+                    $buckets[$bucketKey]['count']++;
+                    $buckets[$bucketKey]['tax'] += $rowTax;
+                    $buckets[$bucketKey]['discount'] += $rowDiscount;
+                    $buckets[$bucketKey]['shipping'] += $rowShipping;
+                    $buckets[$bucketKey]['grand'] += $rowGrandTotal;
+                    $buckets[$bucketKey]['items'] += $rowItemsCount;
+                    $buckets[$bucketKey]['item_disc'] += $rowItemDisc;
+
+                    $rawDate = trim((string) ($q->date ?? ''));
+                    if ($rawDate !== '' && (str_ends_with($rawDate, 'Z') || str_ends_with($rawDate, 'z') || preg_match('/[+-]\d{2}:?\d{2}$/', $rawDate))) {
+                        try {
+                            $dt = \Carbon\Carbon::parse($rawDate)->setTimezone(config('app.timezone', 'UTC'));
+                            $dateOnly = $dt->format('Y-m-d');
+                            $timeStr = $dt->format('H:i:s');
+                        } catch (\Throwable $e) {
+                            $dateParts = preg_split('/[T ]/', $rawDate, 2);
+                            $dateOnly = $dateParts[0] ?? '';
+                            $timeStr = isset($dateParts[1]) ? preg_replace('/(?:\.\d+)?Z$/i', '', $dateParts[1]) : '';
+                        }
+                    } else {
+                        $dateParts = $rawDate !== '' ? preg_split('/[T ]/', $rawDate, 2) : [];
+                        $dateOnly = $dateParts[0] ?? '';
+                        $timeStr = isset($dateParts[1]) ? preg_replace('/\.\d+$/', '', $dateParts[1]) : '';
+                    }
+
+                    $phone = $q->customer_phone ?? '';
+
+                    $userName = trim((string) ($q->user_name ?: $q->created_by));
+                    if (preg_match('/^(.*?)\s*\(([^)]+)\)\s*$/', $userName, $m)) {
+                        $userName = trim($m[1]);
+                    }
+                    if ($userName === '') {
+                        $userName = 'Sales Staff';
+                    }
+                    $userRole = trim((string) ($q->user_role ?: 'Sales Staff'));
+
+                    fputcsv($file, [
+                        $sn++,
+                        $sanitizeCsv($q->reference_no),
+                        $sanitizeCsv($q->customer_name),
+                        $formatPhone($phone),
+                        $sanitizeCsv($q->warehouse_name),
+                        $formatNum($q->tax_rate),
+                        $formatNum($rowTax),
+                        $formatNum($rowDiscount),
+                        $formatNum($rowShipping),
+                        $formatNum($rowGrandTotal),
+                        $sanitizeCsv($effectiveRowStatus),
+                        $sanitizeCsv($userName),
+                        $sanitizeCsv($userRole),
+                        $dateOnly,
+                        $timeStr,
+                        $sanitizeCsv($q->notes ?? ''),
+                        (string) $rowItemsCount,
+                        $rowExpiry !== '' ? $rowExpiry : '—',
+                        $formatNum($rowItemDisc),
+                    ]);
+                }
+
+                $batch = [];
+                flush();
+            };
+
             $orderedExportQuery = $query->orderBy($sortBy, $sortOrder);
             if ($sortBy !== 'quotations.id') {
                 $orderedExportQuery->orderBy('quotations.id', $sortOrder);
             }
+
+            $batch = [];
             foreach ($orderedExportQuery->toBase()->cursor() as $q) {
-                $totalCount++;
-                $totalItemsCount += (int)($q->items_count ?? 0);
-                $totalTax += (float)$q->tax_amount;
-                $totalDiscount += (float)$q->discount;
-                $totalShipping += (float)$q->shipping;
-                $rowGrandTotal = (float)$q->grand_total;
-                $totalGrandTotal += $rowGrandTotal;
-
-                $rowStatus = (string)($q->status ?? 'Sent');
-                $rowExpiry = !empty($q->expiry_date) ? substr(trim((string)$q->expiry_date), 0, 10) : '';
-                $effectiveRowStatus = $rowStatus;
-                if ($rowStatus === 'Ordered') {
-                    $convertedCount++;
-                    $convertedTotal += $rowGrandTotal;
-                } elseif (in_array($rowStatus, ['Declined', 'Expired'], true) || ($rowExpiry !== '' && $rowExpiry < $todayDate)) {
-                    $lostCount++;
-                    $lostTotal += $rowGrandTotal;
-                    if (in_array($rowStatus, \App\Services\QuotationAccountingService::OPEN_PIPELINE_STATUSES, true) && $rowExpiry !== '' && $rowExpiry < $todayDate) {
-                        $effectiveRowStatus = 'Expired';
-                    }
-                } else {
-                    $pipelineCount++;
-                    $pipelineTotal += $rowGrandTotal;
-                }
-
-                $rawDate = trim((string)($q->date ?? ''));
-                if ($rawDate !== '' && (str_ends_with($rawDate, 'Z') || str_ends_with($rawDate, 'z') || preg_match('/[+-]\d{2}:?\d{2}$/', $rawDate))) {
-                    try {
-                        $dt = \Carbon\Carbon::parse($rawDate)->setTimezone(config('app.timezone', 'UTC'));
-                        $dateOnly = $dt->format('Y-m-d');
-                        $timeStr = $dt->format('H:i:s');
-                    } catch (\Throwable $e) {
-                        $dateParts = preg_split('/[T ]/', $rawDate, 2);
-                        $dateOnly = $dateParts[0] ?? '';
-                        $timeStr = isset($dateParts[1]) ? preg_replace('/(?:\.\d+)?Z$/i', '', $dateParts[1]) : '';
-                    }
-                } else {
-                    $dateParts = $rawDate !== '' ? preg_split('/[T ]/', $rawDate, 2) : [];
-                    $dateOnly = $dateParts[0] ?? '';
-                    $timeStr = isset($dateParts[1]) ? preg_replace('/\.\d+$/', '', $dateParts[1]) : '';
-                }
-
-                $phone = $q->customer_phone ?? '';
-
-                // Clean user name / created_by
-                $userName = trim((string)($q->user_name ?: $q->created_by));
-                if (preg_match('/^(.*?)\s*\(([^)]+)\)\s*$/', $userName, $m)) {
-                    $userName = trim($m[1]);
-                }
-                if (empty($userName)) $userName = 'Sales Staff';
-
-                $userRole = trim((string)($q->user_role ?: 'Sales Staff'));
-
-                $row = [
-                    $sn++,
-                    $sanitizeCsv($q->reference_no),
-                    $sanitizeCsv($q->customer_name),
-                    $formatPhone($phone),
-                    $sanitizeCsv($q->warehouse_name),
-                    $formatNum($q->tax_rate),
-                    $formatNum($q->tax_amount),
-                    $formatNum($q->discount),
-                    $formatNum($q->shipping),
-                    $formatNum($q->grand_total),
-                    $sanitizeCsv($effectiveRowStatus),
-                    $sanitizeCsv($userName),
-                    $sanitizeCsv($userRole),
-                    $dateOnly,
-                    $timeStr,
-                    $sanitizeCsv($q->notes ?? ''),
-                    (string)((int)($q->items_count ?? 0)),
-                    $rowExpiry !== '' ? $rowExpiry : '—',
-                ];
-                fputcsv($file, $row);
-
-                if (++$flushCount % 500 === 0) {
-                    flush();
+                $batch[] = $q;
+                if (count($batch) >= 500) {
+                    $flushBatch($batch);
                 }
             }
+            $flushBatch($batch);
 
-            // Summary rows (18 columns aligned with headers & CsvHelper)
+            // Summary rows (strictly 19 columns aligned across TOTAL and segregated Pipeline/Ordered/Lost reconciliation)
             fputcsv($file, []);
             fputcsv($file, [
                 'TOTAL',
@@ -660,69 +804,38 @@ class QuotationController extends Controller
                 '—',
                 '—',
                 '—',
-                (string)$totalItemsCount,
+                (string) $totalItemsCount,
                 '—',
+                $formatNum($totalItemDiscounts),
             ]);
-            fputcsv($file, [
-                'PIPELINE (Active Open)',
-                "$pipelineCount Quotations",
-                'Sent / Pending / Accepted',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                $formatNum($pipelineTotal),
-                'Open',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-            ]);
-            fputcsv($file, [
-                'ORDERED (Converted)',
-                "$convertedCount Quotations",
-                'Converted to Sale',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                $formatNum($convertedTotal),
-                'Ordered',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-            ]);
-            fputcsv($file, [
-                'CLOSED LOST',
-                "$lostCount Quotations",
-                'Declined / Expired',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                $formatNum($lostTotal),
-                'Declined / Expired',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-                '—',
-            ]);
+
+            $writeBreakdownRow = static function (string $code, string $scope, string $statusLabel, array $b) use ($file, $formatNum): void {
+                fputcsv($file, [
+                    $code,
+                    "{$b['count']} Quotations",
+                    $scope,
+                    '—',
+                    '—',
+                    '—',
+                    $formatNum($b['tax']),
+                    $formatNum($b['discount']),
+                    $formatNum($b['shipping']),
+                    $formatNum($b['grand']),
+                    $statusLabel,
+                    '—',
+                    '—',
+                    '—',
+                    '—',
+                    '—',
+                    (string) $b['items'],
+                    '—',
+                    $formatNum($b['item_disc']),
+                ]);
+            };
+
+            $writeBreakdownRow('PIPELINE (Active Open)', 'Sent / Pending / Accepted', 'Open', $buckets['pipeline']);
+            $writeBreakdownRow('ORDERED (Converted)', 'Converted to Sale', 'Ordered', $buckets['converted']);
+            $writeBreakdownRow('CLOSED LOST', 'Declined / Expired', 'Declined / Expired', $buckets['lost']);
 
             fclose($file);
         };

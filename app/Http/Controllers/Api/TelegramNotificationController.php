@@ -92,11 +92,25 @@ class TelegramNotificationController extends Controller
                 ->values()
                 ->all();
 
+        $allowedChatIds = $allowedOutlets !== null
+            ? array_values(array_unique(array_filter(array_column($recipients, 'chat_id'))))
+            : [];
+
         // Omit heavy message_preview text column on settings load (~90% smaller payload, faster initial load)
         $logs = ($isDenied || ($allowedOutlets !== null && empty($allowedOutletNames)))
             ? []
             : TelegramNotificationLog::query()
-                ->when($allowedOutlets !== null, fn ($q) => $q->whereIn('outlet_name', $allowedOutletNames))
+                ->when($allowedOutlets !== null, function ($q) use ($allowedOutletNames, $allowedChatIds) {
+                    $q->where(function ($sub) use ($allowedOutletNames, $allowedChatIds) {
+                        $sub->whereIn('outlet_name', $allowedOutletNames);
+                        if (!empty($allowedChatIds)) {
+                            $sub->orWhere(function ($testQ) use ($allowedChatIds) {
+                                $testQ->where('event_type', 'test')
+                                    ->whereIn('chat_id', $allowedChatIds);
+                            });
+                        }
+                    });
+                })
                 ->orderByDesc('id')
                 ->limit(20)
                 ->get([
@@ -212,21 +226,30 @@ class TelegramNotificationController extends Controller
             }
         }
 
+        $rawTokenCandidate = isset($validated['bot_token']) ? trim((string)$validated['bot_token']) : '';
+        $normalizedTokenCandidate = '';
+        if (empty($validated['clear_bot_token']) && $rawTokenCandidate !== '' && !str_contains($rawTokenCandidate, '****')) {
+            $normalizedTokenCandidate = $this->telegram->normalizeBotToken($rawTokenCandidate);
+            if (!$this->telegram->isValidBotTokenFormat($normalizedTokenCandidate)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid Telegram Bot Token format. Expected format from @BotFather (e.g. 123456789:AAH...).',
+                ], 422);
+            }
+        }
+
         $triggeredBy = $this->resolveUserLabel($request);
         $tz = $this->telegram->getStoreTimezone();
         $nowStore = Carbon::now($tz);
 
-        DB::transaction(function () use ($validated, $triggeredBy, $nowStore, $allowedOutlets) {
+        DB::transaction(function () use ($validated, $normalizedTokenCandidate, $triggeredBy, $nowStore, $allowedOutlets) {
             $setting = TelegramSetting::current();
             $oldTime = $setting->getNormalizedScheduleTime();
 
             if (!empty($validated['clear_bot_token'])) {
                 $setting->setPlainBotToken(null);
-            } elseif (isset($validated['bot_token'])) {
-                $candidate = trim((string)$validated['bot_token']);
-                if ($candidate !== '' && !str_contains($candidate, '****')) {
-                    $setting->setPlainBotToken($candidate);
-                }
+            } elseif ($normalizedTokenCandidate !== '') {
+                $setting->setPlainBotToken($normalizedTokenCandidate);
             }
 
             $setting->is_enabled = (bool)$validated['is_enabled'];
@@ -488,6 +511,7 @@ class TelegramNotificationController extends Controller
         }
 
         $allowedOutletNames = null;
+        $allowedChatIds = [];
         if ($allowedOutlets !== null) {
             $allowedOutletNames = Outlet::whereIn('id', $allowedOutlets)->pluck('name')->all();
             if (empty($allowedOutletNames)) {
@@ -496,10 +520,26 @@ class TelegramNotificationController extends Controller
                     'logs' => [],
                 ]);
             }
+            $allowedChatIds = TelegramRecipient::whereIn('outlet_id', $allowedOutlets)
+                ->pluck('chat_id')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
         }
 
         $logs = TelegramNotificationLog::query()
-            ->when($allowedOutletNames !== null, fn ($q) => $q->whereIn('outlet_name', $allowedOutletNames))
+            ->when($allowedOutletNames !== null, function ($q) use ($allowedOutletNames, $allowedChatIds) {
+                $q->where(function ($sub) use ($allowedOutletNames, $allowedChatIds) {
+                    $sub->whereIn('outlet_name', $allowedOutletNames);
+                    if (!empty($allowedChatIds)) {
+                        $sub->orWhere(function ($testQ) use ($allowedChatIds) {
+                            $testQ->where('event_type', 'test')
+                                ->whereIn('chat_id', $allowedChatIds);
+                        });
+                    }
+                });
+            })
             ->orderByDesc('id')
             ->limit(50)
             ->get([

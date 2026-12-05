@@ -132,9 +132,37 @@ class PurchaseSeniorAccountingTest extends TestCase
             ->where('product_id', $this->product->id)
             ->update(['quantity' => 20.0]);
 
-        // 1. Return 15 units unlinked -> depletes 10 @ 100 + 5 @ 150 = 1750 FIFO cost (credit 2000 -> variance +250)
+        // Seed linked Received PO authorizing 20 units (fifo depletion still spans batch1 PO-LYR-01 + batch2 PO-LYR-02)
+        $lyrPo = Purchase::create([
+            'reference_no' => 'PO-LYR-LINKED',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-10-03 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 2500.0,
+            'grand_total' => 2500.0,
+            'paid_amount' => 2500.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $lyrPo->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'quantity' => 20.0,
+            'base_quantity' => 20.0,
+            'conversion_rate' => 1.0,
+            'unit_cost' => 125.0,
+            'base_unit_cost' => 125.0,
+            'subtotal' => 2500.0,
+        ]);
+
+        // 1. Return 15 units -> depletes 10 @ 100 + 5 @ 150 = 1750 FIFO cost (credit 2000 -> variance +250)
         $createRes = $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-LYR-01',
+            'purchase_reference_no' => $lyrPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -565,9 +593,37 @@ class PurchaseSeniorAccountingTest extends TestCase
             ]],
         ])->assertStatus(201);
 
-        // Pending Return (unlinked 4,000 + 200 tax)
+        // Prior-period paid Received PO header (outside $today window, no batches/balance_due) for strict PO linkage
+        $priorPo = Purchase::create([
+            'reference_no' => 'PO-PRIOR-PAID-SEED',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2025-01-15 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 10000.0,
+            'grand_total' => 10000.0,
+            'paid_amount' => 10000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $priorPo->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'unit_cost' => 1000.0,
+            'base_unit_cost' => 1000.0,
+            'quantity' => 10.0,
+            'base_quantity' => 10.0,
+            'conversion_rate' => 1.0,
+            'subtotal' => 10000.0,
+        ]);
+
+        // Pending Return (linked 4,000 + 200 tax)
         $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-PEND-ONLY',
+            'purchase_reference_no' => $priorPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -2009,9 +2065,44 @@ class PurchaseSeniorAccountingTest extends TestCase
         $this->assertEmpty($revertedPo->payments);
         $this->assertEqualsWithDelta(0.0, (float)$this->otherSupplier->fresh()->balance_due, 0.01);
 
+        // Index KPI summaries exclude draft Ordered/Pending monetary amounts while preserving total_records
+        $purIndex = $this->withToken($this->admin->api_token)->getJson('/api/purchases')->assertStatus(200);
+        $this->assertEquals(2, (int)$purIndex->json('summary.total_records'));
+        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_grand_total'), 0.01);
+        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_paid'), 0.01);
+        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_due'), 0.01);
+
+        // Seed eligible Received PO for strict PO-linked Pending Purchase Return sanitization test
+        $pendSeedPo = Purchase::create([
+            'reference_no' => 'PO-PEND-SAN-SEED',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-10-10 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 5000.0,
+            'grand_total' => 5000.0,
+            'paid_amount' => 5000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $pendSeedPo->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'unit_cost' => 1000.0,
+            'base_unit_cost' => 1000.0,
+            'quantity' => 5.0,
+            'base_quantity' => 5.0,
+            'conversion_rate' => 1.0,
+            'subtotal' => 5000.0,
+        ]);
+
         // Pending Purchase Return with explicit paid_amount/cash tenders must sanitize to 0 / Unpaid
         $prRes = $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-PEND-SANITIZE',
+            'purchase_reference_no' => $pendSeedPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -2039,13 +2130,6 @@ class PurchaseSeniorAccountingTest extends TestCase
         $this->assertEquals('Unpaid', $pendPr->payment_status);
         $this->assertEquals('N/A', $pendPr->payment_type);
         $this->assertNull($pendPr->cash_register_id);
-
-        // Index KPI summaries exclude draft Ordered/Pending monetary amounts while preserving total_records
-        $purIndex = $this->withToken($this->admin->api_token)->getJson('/api/purchases')->assertStatus(200);
-        $this->assertEquals(2, (int)$purIndex->json('summary.total_records'));
-        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_grand_total'), 0.01);
-        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_paid'), 0.01);
-        $this->assertEqualsWithDelta(0.0, (float)$purIndex->json('summary.total_due'), 0.01);
 
         $prIndex = $this->withToken($this->admin->api_token)->getJson('/api/purchase-returns')->assertStatus(200);
         $this->assertEquals(1, (int)$prIndex->json('summary.total_records'));
@@ -2150,6 +2234,7 @@ class PurchaseSeniorAccountingTest extends TestCase
 
         $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-DASH-UNALLOC-01',
+            'purchase_reference_no' => 'PO-DASH-AP-01',
             'supplier_id' => $this->otherSupplier->id,
             'supplier_name' => $this->otherSupplier->name,
             'warehouse_id' => $this->warehouse->id,
@@ -2393,9 +2478,57 @@ class PurchaseSeniorAccountingTest extends TestCase
             ->assertStatus(200);
         $this->assertEquals('Credit Note', PurchaseReturn::findOrFail($linkedId)->payment_type);
 
-        // (b) Standalone Cash Return with NO credit allocation -> becomes 'N/A'
+        // (b) Strict PO Mandatory: creating a new standalone Purchase Return without purchase_reference_no or purchase_id returns 422
+        $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
+            'reference_no' => 'PR-P2-3-UNLINKED-REJECT',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-10-12 10:00:00',
+            'status' => 'Completed',
+            'grand_total' => 500.0,
+            'paid_amount' => 500.0,
+            'payment_type' => 'Cash',
+            'items' => [[
+                'product_id' => $this->product->id,
+                'product_code' => $this->product->code,
+                'product_name' => $this->product->name,
+                'unit_cost' => 500.0,
+                'quantity' => 1.0,
+                'subtotal' => 500.0,
+            ]],
+        ])->assertStatus(422);
+
+        // (c) Cash Return linked to a fully-paid PO (0 credit allocation) -> deleting its payment resets payment_type to 'N/A'
+        $paidPo = Purchase::create([
+            'reference_no' => 'PO-P2-3-PAID',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->warehouse->id,
+            'warehouse_name' => $this->warehouse->name,
+            'date' => '2026-10-11 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 500.0,
+            'grand_total' => 500.0,
+            'paid_amount' => 500.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $paidPo->items()->create([
+            'product_id' => $this->product->id,
+            'product_code' => $this->product->code,
+            'product_name' => $this->product->name,
+            'unit_cost' => 500.0,
+            'base_unit_cost' => 500.0,
+            'quantity' => 1.0,
+            'base_quantity' => 1.0,
+            'conversion_rate' => 1.0,
+            'subtotal' => 500.0,
+        ]);
         $standalonePrRes = $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
             'reference_no' => 'PR-P2-3-STANDALONE',
+            'purchase_reference_no' => $paidPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->warehouse->id,

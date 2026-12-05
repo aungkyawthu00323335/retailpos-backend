@@ -352,13 +352,16 @@ class CashRegisterController extends Controller
             $triggeredBy = $userRole !== '' ? "{$userName} ({$userRole})" : $userName;
 
             // Send Telegram summary after HTTP response is flushed so POS register close never stalls on external network I/O.
-            // Guard with a one-shot flag so multi-request test containers / long-lived workers never fire twice.
+            // Guard with ignore_user_abort(true) + one-shot flag so Windows loopback socket close never kills the send mid-flight.
             $telegramDispatched = false;
             app()->terminating(function () use ($telegramPayload, $triggeredBy, &$telegramDispatched) {
                 if ($telegramDispatched) {
                     return;
                 }
                 $telegramDispatched = true;
+                if (function_exists('ignore_user_abort')) {
+                    @ignore_user_abort(true);
+                }
                 try {
                     app(TelegramNotificationService::class)->sendRegisterNotification($telegramPayload, $triggeredBy, true);
                 } catch (\Throwable $e) {

@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesMasterList;
+use App\Http\Controllers\Concerns\ValidatesUniqueMasterName;
 use App\Http\Controllers\Controller;
 use App\Models\ProductUnit;
 use Illuminate\Http\Request;
@@ -10,15 +12,121 @@ use Illuminate\Support\Facades\DB;
 
 class ProductUnitController extends Controller
 {
+    use PaginatesMasterList;
+    use ValidatesUniqueMasterName;
+
     private const CACHE_KEY = 'api_product_units_list';
     private const CACHE_TTL_SECONDS = 300;
+    private const ALLOWED_SORTS = ['id', 'name', 'status', 'created_at'];
 
     public function index(Request $request)
     {
-        $hasSearch = $request->filled('search');
-        $hasStatus = $request->filled('status') && $request->input('status') !== 'All';
+        $noStoreHeader = 'no-store, no-cache, must-revalidate, private';
 
-        if (! $hasSearch && ! $hasStatus) {
+        if ($request->boolean('compact')) {
+            $compactQuery = DB::table('product_units')
+                ->select(['id', 'name', 'status']);
+
+            if ($request->filled('search')) {
+                $this->applyMasterTokenSearch($compactQuery, (string) $request->input('search'), ['name', 'description']);
+            }
+            $this->applyMasterStatusFilter($compactQuery, $request->input('status'), 'status');
+
+            return response()->json([
+                'status' => 'success',
+                'data' => $compactQuery->orderBy('id', 'desc')->get(),
+            ])->header('Cache-Control', $noStoreHeader);
+        }
+
+        $hasSearch = $request->filled('search');
+        $hasStatus = $request->filled('status') && strcasecmp(trim((string) $request->input('status')), 'All') !== 0;
+        $sortBy = (string) $request->input('sort_by', 'id');
+        if ($sortBy === 'products') {
+            $sortBy = 'products_count';
+        }
+        if (!in_array($sortBy, [...self::ALLOWED_SORTS, 'products_count'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
+
+        $applyFilters = function ($query) use ($request, $hasSearch, $hasStatus): void {
+            if ($hasSearch) {
+                $this->applyMasterTokenSearch($query, (string) $request->input('search'), ['pu.name', 'pu.description']);
+            }
+
+            if ($hasStatus) {
+                $this->applyMasterStatusFilter($query, $request->input('status'), 'pu.status');
+            }
+        };
+
+        $isAll = $request->boolean('all') || $request->input('per_page') === 'all';
+        $wantsPagination = !$isAll && ($request->has('per_page') || $request->has('page') || $request->has('cursor'));
+
+        if ($wantsPagination) {
+            $result = $this->executeMasterListPagination(
+                $request,
+                function (bool $withSelect) use ($sortBy) {
+                    if ($withSelect && $sortBy === 'products_count') {
+                        return $this->buildListingQuery(false);
+                    }
+                    $q = DB::table('product_units as pu');
+                    return $withSelect
+                        ? $q->select([
+                            'pu.id',
+                            'pu.name',
+                            'pu.description',
+                            'pu.status',
+                            'pu.created_at',
+                            'pu.updated_at',
+                        ])
+                        : $q;
+                },
+                $applyFilters,
+                'pu',
+                $sortBy,
+                $sortOrder,
+                self::ALLOWED_SORTS
+            );
+
+            $pageRows = $result['rows'];
+            if ($sortBy !== 'products_count' && $pageRows->isNotEmpty()) {
+                $pageIds = $pageRows->pluck('id')->all();
+
+                $productCounts = DB::table('products')
+                    ->selectRaw('base_unit_id, COUNT(*) as cnt')
+                    ->whereNull('deleted_at')
+                    ->whereIn('base_unit_id', $pageIds)
+                    ->groupBy('base_unit_id')
+                    ->pluck('cnt', 'base_unit_id');
+
+                $saleCounts = DB::table('sale_units')
+                    ->selectRaw('base_unit_id, COUNT(*) as cnt')
+                    ->whereIn('base_unit_id', $pageIds)
+                    ->groupBy('base_unit_id')
+                    ->pluck('cnt', 'base_unit_id');
+
+                $purchaseCounts = DB::table('purchase_units')
+                    ->selectRaw('base_unit_id, COUNT(*) as cnt')
+                    ->whereIn('base_unit_id', $pageIds)
+                    ->groupBy('base_unit_id')
+                    ->pluck('cnt', 'base_unit_id');
+
+                foreach ($pageRows as $row) {
+                    $row->products_count = (int) ($productCounts[$row->id] ?? 0);
+                    $row->sale_units_count = (int) ($saleCounts[$row->id] ?? 0);
+                    $row->purchase_units_count = (int) ($purchaseCounts[$row->id] ?? 0);
+                }
+            }
+
+            return response()->json([
+                'status' => 'success',
+                'data' => $this->formatListingRows($pageRows),
+                'total' => $result['total'],
+                'pagination' => $result['pagination'],
+            ])->header('Cache-Control', $noStoreHeader);
+        }
+
+        if (!$hasSearch && !$hasStatus && $sortBy === 'id' && $sortOrder === 'desc') {
             $units = $this->formatListingRows(
                 $this->buildListingQuery()->get()
             );
@@ -26,30 +134,28 @@ class ProductUnitController extends Controller
             return response()->json([
                 'status' => 'success',
                 'data' => $units,
-            ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            ])->header('Cache-Control', $noStoreHeader);
         }
 
-        $query = $this->buildListingQuery();
+        $query = $this->buildListingQuery(false);
+        $applyFilters($query);
 
-        if ($hasSearch) {
-            $search = trim((string) $request->input('search'));
-            $query->where(function ($q) use ($search) {
-                $q->where('pu.name', 'like', "%{$search}%")
-                    ->orWhere('pu.description', 'like', "%{$search}%");
-            });
-        }
-
-        if ($hasStatus) {
-            $query->where('pu.status', $request->input('status'));
+        if (in_array($sortBy, self::ALLOWED_SORTS, true)) {
+            $query->orderBy("pu.{$sortBy}", $sortOrder);
+            if ($sortBy !== 'id') {
+                $query->orderBy("pu.id", $sortOrder);
+            }
+        } else {
+            $query->orderBy('products_count', $sortOrder)->orderByDesc('pu.id');
         }
 
         return response()->json([
             'status' => 'success',
             'data' => $this->formatListingRows($query->get()),
-        ]);
+        ])->header('Cache-Control', $noStoreHeader);
     }
 
-    private function buildListingQuery()
+    private function buildListingQuery(bool $defaultOrder = true)
     {
         $productCountsSub = DB::table('products')
             ->selectRaw('base_unit_id, COUNT(*) as products_count')
@@ -67,7 +173,7 @@ class ProductUnitController extends Controller
             ->whereNotNull('base_unit_id')
             ->groupBy('base_unit_id');
 
-        return DB::table('product_units as pu')
+        $q = DB::table('product_units as pu')
             ->leftJoinSub($productCountsSub, 'p_counts', function ($join) {
                 $join->on('pu.id', '=', 'p_counts.base_unit_id');
             })
@@ -87,8 +193,9 @@ class ProductUnitController extends Controller
                 DB::raw('COALESCE(p_counts.products_count, 0) as products_count'),
                 DB::raw('COALESCE(su_counts.sale_units_count, 0) as sale_units_count'),
                 DB::raw('COALESCE(pu_counts.purchase_units_count, 0) as purchase_units_count'),
-            ])
-            ->orderByDesc('pu.id');
+            ]);
+
+        return $defaultOrder ? $q->orderByDesc('pu.id') : $q;
     }
 
     private function formatListingRows($rows): array
@@ -119,17 +226,30 @@ class ProductUnitController extends Controller
 
     public function store(Request $request)
     {
+        if ($request->has('name')) {
+            $request->merge([
+                'name' => $this->normalizeMasterName((string) $request->input('name')),
+            ]);
+        }
+
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
             'status' => 'nullable|string|in:Active,Inactive',
         ]);
 
+        if ($dup = $this->ensureUniqueMasterName('product_units', $validated['name'], 'Base unit')) {
+            return $dup;
+        }
+
         $unit = ProductUnit::create([
             'name' => $validated['name'],
             'description' => $validated['description'] ?? null,
             'status' => $validated['status'] ?? 'Active',
         ]);
+        $unit->setAttribute('products_count', 0);
+        $unit->setAttribute('sale_units_count', 0);
+        $unit->setAttribute('purchase_units_count', 0);
 
         $this->clearListCache();
 
@@ -168,13 +288,38 @@ class ProductUnitController extends Controller
             ], 404);
         }
 
+        if ($request->has('name')) {
+            $request->merge([
+                'name' => $this->normalizeMasterName((string) $request->input('name')),
+            ]);
+        }
+
         $validated = $request->validate([
             'name' => 'sometimes|required|string|max:255',
             'description' => 'nullable|string',
             'status' => 'nullable|string|in:Active,Inactive',
         ]);
 
-        $unit->update($validated);
+        if (array_key_exists('name', $validated)) {
+            if ($dup = $this->ensureUniqueMasterName('product_units', $validated['name'], 'Base unit', (int) $unit->id)) {
+                return $dup;
+            }
+        }
+
+        $oldName = $unit->name;
+        DB::transaction(function () use ($unit, $validated, $oldName): void {
+            $unit->update($validated);
+            if (array_key_exists('name', $validated) && $oldName !== $unit->name) {
+                DB::table('sale_units')->where('base_unit_id', $unit->id)->update(['base_unit_name' => $unit->name]);
+                DB::table('purchase_units')->where('base_unit_id', $unit->id)->update(['base_unit_name' => $unit->name]);
+                DB::table('products')->where('base_unit_id', $unit->id)->update(['unit_name' => $unit->name]);
+                DB::table('product_unit_links')
+                    ->where('unit_id', $unit->id)
+                    ->where('unit_name', $oldName)
+                    ->update(['unit_name' => $unit->name]);
+            }
+        });
+        $unit->loadCount(['products', 'saleUnits', 'purchaseUnits']);
 
         $this->clearListCache(true);
 

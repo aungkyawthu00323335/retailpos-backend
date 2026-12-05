@@ -36,6 +36,17 @@ class ProductCreateEnterpriseTest extends TestCase
      */
     public function test_create_options_endpoint_returns_expected_structure(): void
     {
+        Variation::create([
+            'name' => 'Color',
+            'variation_types' => ['Red', 'Blue', 'Red'],
+            'status' => 'Active',
+        ]);
+        Variation::create([
+            'name' => 'Archived Pack',
+            'variation_types' => ['Old'],
+            'status' => 'Inactive',
+        ]);
+
         $res = $this->getJson('/api/products/create-options');
         $res->assertStatus(200)
             ->assertJsonPath('success', true)
@@ -51,6 +62,96 @@ class ProductCreateEnterpriseTest extends TestCase
                     'config',
                 ],
             ]);
+
+        $vars = collect($res->json('data.variation_attributes'));
+        $this->assertTrue($vars->contains(fn ($v) => ($v['name'] ?? '') === 'Size' && ($v['variation_types'] ?? []) === ['40', '41', '42']));
+        $this->assertTrue($vars->contains(fn ($v) => ($v['name'] ?? '') === 'Color' && ($v['variation_types'] ?? []) === ['Red', 'Blue']));
+        $this->assertFalse($vars->contains(fn ($v) => ($v['name'] ?? '') === 'Archived Pack'));
+
+        $compactRes = $this->getJson('/api/variations?compact=1&status=Active');
+        $compactRes->assertStatus(200)
+            ->assertJsonPath('status', 'success');
+        $compactVars = collect($compactRes->json('data'));
+        $this->assertTrue($compactVars->contains(fn ($v) => ($v['name'] ?? '') === 'Color' && ($v['variation_types'] ?? []) === ['Red', 'Blue']));
+        $this->assertFalse($compactVars->contains(fn ($v) => ($v['name'] ?? '') === 'Archived Pack'));
+    }
+
+    public function test_create_options_50_per_page_and_option_search_endpoint(): void
+    {
+        for ($i = 1; $i <= 60; $i++) {
+            $pad = str_pad((string) $i, 4, '0', STR_PAD_LEFT);
+            ProductCategory::create([
+                'name' => "Household Cleaning {$pad}",
+                'status' => 'Active',
+            ]);
+        }
+
+        Variation::create([
+            'name' => 'Palette Special 0999',
+            'variation_types' => ['Crimson', 'Cobalt'],
+            'status' => 'Active',
+        ]);
+
+        \App\Models\Supplier::create([
+            'name' => 'Apex Logistics',
+            'phone' => '09790000101',
+            'status' => 'Active',
+        ]);
+
+        $unit = ProductUnit::first();
+        \App\Models\PurchaseUnit::create([
+            'name' => 'Master Crate 0050',
+            'base_unit_id' => $unit->id,
+            'base_unit_name' => $unit->name,
+            'status' => 'Active',
+        ]);
+
+        // 1. create-options caps default initial slice to 50 and reports has_more=true
+        $optsRes = $this->getJson('/api/products/create-options');
+        $optsRes->assertStatus(200)
+            ->assertJsonPath('data.options_meta.per_page', 50)
+            ->assertJsonPath('data.options_meta.has_more.categories', true);
+        $this->assertCount(50, $optsRes->json('data.categories'));
+
+        // 2. option-search page 2 returns remaining categories
+        $page2Res = $this->getJson('/api/products/option-search?type=category&page=2&per_page=50');
+        $page2Res->assertStatus(200)
+            ->assertJsonPath('pagination.current_page', 2)
+            ->assertJsonPath('pagination.has_more', false);
+        $this->assertGreaterThanOrEqual(11, count($page2Res->json('data')));
+
+        // 3. Multi-token search finds items beyond the initial 50 rows
+        $catSearchRes = $this->getJson('/api/products/option-search?type=category&search=household+0060&page=1&per_page=50');
+        $catSearchRes->assertStatus(200);
+        $this->assertTrue(
+            collect($catSearchRes->json('data'))->contains(fn ($c) => ($c['name'] ?? '') === 'Household Cleaning 0060')
+        );
+
+        // 4. Variation search matches both variation name and variation_types values
+        $varSearchRes = $this->getJson('/api/products/option-search?type=variation&search=crimson&page=1&per_page=50');
+        $varSearchRes->assertStatus(200);
+        $this->assertTrue(
+            collect($varSearchRes->json('data'))->contains(
+                fn ($v) => ($v['name'] ?? '') === 'Palette Special 0999' && ($v['variation_types'] ?? []) === ['Crimson', 'Cobalt']
+            )
+        );
+
+        // 5. Supplier search matches by phone number
+        $supSearchRes = $this->getJson('/api/products/option-search?type=supplier&search=0979000&page=1&per_page=50');
+        $supSearchRes->assertStatus(200);
+        $this->assertTrue(
+            collect($supSearchRes->json('data'))->contains(fn ($s) => ($s['name'] ?? '') === 'Apex Logistics')
+        );
+
+        // 6. Purchase unit search scopes to base_unit_id and supports multi-token search
+        $puSearchRes = $this->getJson("/api/products/option-search?type=purchase_unit&base_unit_id={$unit->id}&search=crate+0050");
+        $puSearchRes->assertStatus(200);
+        $this->assertTrue(
+            collect($puSearchRes->json('data'))->contains(fn ($u) => ($u['name'] ?? '') === 'Master Crate 0050')
+        );
+
+        // 7. Unsupported type returns 422
+        $this->getJson('/api/products/option-search?type=invalid_type')->assertStatus(422);
     }
 
     /**
@@ -1091,7 +1192,170 @@ class ProductCreateEnterpriseTest extends TestCase
         $this->assertStringContainsString('SP-001', $content);
         $this->assertStringContainsString('Single', $content);
         $this->assertStringContainsString('Box:10', $content);
-        $this->assertStringContainsString('"5000, 4800"', $content);
-        $this->assertStringContainsString('"4500, 4200"', $content);
+        $this->assertStringContainsString(',3000,5000,4500,10,', $content);
+        $this->assertStringNotContainsString('5000, 4800', $content);
+        $this->assertStringNotContainsString('4500, 4200', $content);
+    }
+
+    /**
+     * Senior Accounting & 50-Per-Page Dropdown Integrity Test:
+     * - Verifies variation_type 50/page pagination + server search
+     * - Verifies create-options exposes warehouses has_more metadata
+     * - Rejects cross-category sub-category mismatches (422)
+     * - Enforces canonical base unit conversion_rate = 1.0
+     * - Reconciles scoped sale/purchase unit IDs strictly to the selected base unit
+     */
+    public function test_option_search_variation_types_50_per_page_and_accounting_reference_guards(): void
+    {
+        $shades = [];
+        for ($i = 1; $i <= 75; $i++) {
+            $shades[] = 'Shade ' . str_pad((string) $i, 3, '0', STR_PAD_LEFT);
+        }
+        $palette = Variation::create([
+            'name' => 'Paint Palette',
+            'variation_types' => $shades,
+            'status' => 'Active',
+        ]);
+
+        // 1. variation_type page 1 -> exactly 50 items, has_more = true
+        $p1 = $this->getJson("/api/products/option-search?type=variation_type&variation_id={$palette->id}&page=1&per_page=50");
+        $p1->assertStatus(200)
+            ->assertJsonPath('pagination.current_page', 1)
+            ->assertJsonPath('pagination.per_page', 50)
+            ->assertJsonPath('pagination.has_more', true);
+        $this->assertCount(50, $p1->json('data'));
+
+        // 2. variation_type page 2 -> remaining 25 items, has_more = false, zero overlap
+        $p2 = $this->getJson("/api/products/option-search?type=variation_type&variation_id={$palette->id}&page=2&per_page=50");
+        $p2->assertStatus(200)
+            ->assertJsonPath('pagination.current_page', 2)
+            ->assertJsonPath('pagination.has_more', false);
+        $this->assertCount(25, $p2->json('data'));
+        $p1Names = collect($p1->json('data'))->pluck('name');
+        $p2Names = collect($p2->json('data'))->pluck('name');
+        $this->assertEmpty($p1Names->intersect($p2Names)->all());
+
+        // 3. Multi-token server search finds item beyond page 1
+        $searchRes = $this->getJson("/api/products/option-search?type=variation_type&variation_id={$palette->id}&search=shade+075&page=1&per_page=50");
+        $searchRes->assertStatus(200)
+            ->assertJsonPath('pagination.has_more', false);
+        $this->assertSame(['Shade 075'], collect($searchRes->json('data'))->pluck('name')->all());
+
+        // 4. create-options includes warehouses has_more metadata
+        $optsRes = $this->getJson('/api/products/create-options?per_page=50');
+        $optsRes->assertStatus(200)
+            ->assertJsonStructure([
+                'data' => [
+                    'options_meta' => [
+                        'has_more' => [
+                            'categories',
+                            'sub_categories',
+                            'brands',
+                            'units',
+                            'sale_units',
+                            'purchase_units',
+                            'suppliers',
+                            'variation_attributes',
+                            'warehouses',
+                        ],
+                    ],
+                ],
+            ]);
+
+        // 5. Senior Accounting Guard: Cross-category Sub-Category MUST be rejected (422)
+        $catBev = ProductCategory::create(['name' => 'Beverages Audit', 'status' => 'Active']);
+        $catElec = ProductCategory::create(['name' => 'Electronics Audit', 'status' => 'Active']);
+        $elecSub = \App\Models\SubCategory::create([
+            'parent_category_id' => $catElec->id,
+            'parent_category_name' => $catElec->name,
+            'name' => 'USB Cables Audit',
+            'status' => 'Active',
+        ]);
+        $bevSub = \App\Models\SubCategory::create([
+            'parent_category_id' => $catBev->id,
+            'parent_category_name' => $catBev->name,
+            'name' => 'Cold Drinks Audit',
+            'status' => 'Active',
+        ]);
+
+        $badRes = $this->postJson('/api/products', [
+            'name' => 'Mismatched SubCat Product',
+            'sku' => '991001',
+            'category_id' => $catBev->id,
+            'category_name' => $catBev->name,
+            'sub_category_id' => $elecSub->id,
+            'sub_category_name' => $elecSub->name,
+            'brand_name' => 'Nike',
+            'unit_name' => 'Pair',
+            'cost_price' => 500,
+            'selling_price' => 1000,
+        ]);
+        $badRes->assertStatus(422)
+            ->assertJsonValidationErrors(['sub_category_id']);
+
+        // 6. Scoped Sale/Purchase Unit ID reconciliation + Canonical Base Unit 1:1 Rate Invariant
+        $unitPiece = ProductUnit::create(['name' => 'Piece Audit', 'status' => 'Active']);
+        $unitBottle = ProductUnit::create(['name' => 'Bottle Audit', 'status' => 'Active']);
+        $pieceBoxSale = \App\Models\SaleUnit::create([
+            'name' => 'Box Audit',
+            'base_unit_id' => $unitPiece->id,
+            'base_unit_name' => $unitPiece->name,
+            'status' => 'Active',
+        ]);
+        $bottleBoxSale = \App\Models\SaleUnit::create([
+            'name' => 'Box Audit',
+            'base_unit_id' => $unitBottle->id,
+            'base_unit_name' => $unitBottle->name,
+            'status' => 'Active',
+        ]);
+        $supplier = \App\Models\Supplier::create([
+            'name' => 'Accounting Supplier Audit',
+            'phone' => '09988776655',
+            'status' => 'Active',
+        ]);
+
+        $goodRes = $this->postJson('/api/products', [
+            'name' => 'Accounting Verified Bottle',
+            'sku' => '991002',
+            'category_name' => $catBev->name,
+            'sub_category_name' => $bevSub->name,
+            'brand_name' => 'Nike',
+            'supplier_name' => $supplier->name,
+            'base_unit_id' => $unitBottle->id,
+            'unit_name' => $unitBottle->name,
+            'sale_unit' => 'Box Audit',
+            'purchase_unit' => $unitBottle->name,
+            'cost_price' => 800,
+            'selling_price' => 1200,
+            'unit_links' => [
+                [
+                    'unit_type' => 'sale',
+                    'unit_name' => 'Box Audit',
+                    'conversion_rate' => 12,
+                    'is_default' => true,
+                ],
+                [
+                    'unit_type' => 'purchase',
+                    'unit_name' => $unitBottle->name,
+                    'conversion_rate' => 5, // Must be canonicalized to 1.0!
+                    'is_default' => true,
+                ],
+            ],
+        ]);
+        $goodRes->assertStatus(201);
+        $created = Product::findOrFail($goodRes->json('data.id'));
+        $this->assertSame($catBev->id, (int) $created->category_id);
+        $this->assertSame($bevSub->id, (int) $created->sub_category_id);
+        $this->assertSame($supplier->id, (int) $created->supplier_id);
+        $this->assertSame($bottleBoxSale->id, (int) $created->sale_unit_id);
+        $this->assertNotSame($pieceBoxSale->id, (int) $created->sale_unit_id);
+        $this->assertNull($created->purchase_unit_id);
+
+        $purchaseLink = ProductUnitLink::where('product_id', $created->id)
+            ->where('unit_type', 'purchase')
+            ->where('unit_name', $unitBottle->name)
+            ->first();
+        $this->assertNotNull($purchaseLink);
+        $this->assertEquals(1.0, (float) $purchaseLink->conversion_rate);
     }
 }

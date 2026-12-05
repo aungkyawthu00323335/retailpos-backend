@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\ValidatesUniqueMasterName;
 use App\Http\Controllers\Controller;
 use App\Models\PaymentMethod;
 use Illuminate\Http\Request;
@@ -10,7 +11,10 @@ use Illuminate\Support\Facades\DB;
 
 class PaymentMethodController extends Controller
 {
+    use ValidatesUniqueMasterName;
+
     private const CACHE_KEY = 'payment_methods_list_all';
+    private const ALLOWED_SORTS = ['id', 'name', 'code', 'is_active', 'is_default', 'created_at'];
 
     public function index(Request $request)
     {
@@ -34,10 +38,26 @@ class PaymentMethodController extends Controller
             $query->where('is_active', $isActive);
         }
 
-        $methodsArray = $query->orderBy('id', 'desc')->get()->toArray();
+        $sortBy = (string) $request->input('sort_by', 'id');
+        if ($sortBy === 'status') {
+            $sortBy = 'is_active';
+        }
+        if (!in_array($sortBy, self::ALLOWED_SORTS, true)) {
+            $sortBy = 'id';
+        }
+        $defaultOrder = in_array($sortBy, ['id', 'is_default', 'created_at'], true) ? 'desc' : 'asc';
+        $sortOrder = strtolower((string) $request->input('sort_order', $defaultOrder)) === 'desc' ? 'desc' : 'asc';
+
+        $query->orderBy($sortBy, $sortOrder);
+        if ($sortBy !== 'id') {
+            $query->orderBy('id', 'desc');
+        }
+
+        $methodsArray = $query->get()->toArray();
 
         return response()->json([
             'status' => 'success',
+            'total' => count($methodsArray),
             'data' => $methodsArray,
         ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     }
@@ -49,6 +69,8 @@ class PaymentMethodController extends Controller
     {
         $validated = $request->validate([
             'image' => ['required', 'file', 'image', 'mimes:jpeg,png,jpg,webp,gif', 'max:5120'],
+        ], [
+            'image.max' => 'Image size must not exceed 5 MB.',
         ]);
 
         $file = $request->file('image');
@@ -69,7 +91,7 @@ class PaymentMethodController extends Controller
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'name' => 'required|string|max:255|unique:payment_methods,name',
+            'name' => 'required|string|max:255',
             'code' => 'nullable|string|max:100',
             'icon' => 'nullable|string|max:100',
             'qr_code_image' => 'nullable|string|max:1000',
@@ -80,7 +102,11 @@ class PaymentMethodController extends Controller
             'account_name' => 'nullable|string|max:255',
         ]);
 
-        $name = trim($validated['name']);
+        $name = $this->normalizeMasterName($validated['name']);
+        $dup = $this->ensureUniqueMasterName('payment_methods', $name, 'Payment method');
+        if ($dup) {
+            return $dup;
+        }
         $code = !empty($validated['code'])
             ? trim($validated['code'])
             : strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', $name), 0, 8));
@@ -142,7 +168,7 @@ class PaymentMethodController extends Controller
         }
 
         $validated = $request->validate([
-            'name' => 'sometimes|required|string|max:255|unique:payment_methods,name,' . $id,
+            'name' => 'sometimes|required|string|max:255',
             'code' => 'nullable|string|max:100',
             'icon' => 'nullable|string|max:100',
             'qr_code_image' => 'nullable|string|max:1000',
@@ -153,11 +179,28 @@ class PaymentMethodController extends Controller
             'account_name' => 'nullable|string|max:255',
         ]);
 
-        DB::transaction(function () use ($method, $validated) {
+        if (isset($validated['name'])) {
+            $validated['name'] = $this->normalizeMasterName($validated['name']);
+            $dup = $this->ensureUniqueMasterName('payment_methods', $validated['name'], 'Payment method', (int) $method->id);
+            if ($dup) {
+                return $dup;
+            }
+        }
+
+        $previousQrImage = trim((string) ($method->qr_code_image ?? ''));
+
+        DB::transaction(function () use ($method, $validated, $previousQrImage) {
             if (isset($validated['is_default']) && $validated['is_default']) {
                 PaymentMethod::where('id', '!=', $method->id)->update(['is_default' => false]);
             }
             $method->update($validated);
+
+            if (array_key_exists('qr_code_image', $validated)) {
+                $nextQrImage = trim((string) ($method->qr_code_image ?? ''));
+                if ($previousQrImage !== '' && $previousQrImage !== $nextQrImage) {
+                    app(\App\Services\ImageCleanupService::class)->scheduleDeleteAfterCommit([$previousQrImage]);
+                }
+            }
         });
 
         // Instant Cache Invalidation
@@ -203,7 +246,11 @@ class PaymentMethodController extends Controller
             ], 422);
         }
 
+        $oldQrImage = trim((string) ($method->qr_code_image ?? ''));
         $method->delete();
+        if ($oldQrImage !== '') {
+            app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($oldQrImage);
+        }
 
         Cache::forget(self::CACHE_KEY);
 

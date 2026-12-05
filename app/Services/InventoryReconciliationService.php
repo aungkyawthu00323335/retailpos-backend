@@ -52,7 +52,8 @@ class InventoryReconciliationService
         ?array $productIds = null,
         ?int $knownActiveProductCount = null,
         bool $includeInTransit = true,
-        $productIdsSubQuery = null
+        $productIdsSubQuery = null,
+        bool $includeMasterAndRetail = true
     ): array {
         if ($productIds !== null) {
             $productIds = array_values(array_unique(array_map('intval', $productIds)));
@@ -85,7 +86,15 @@ class InventoryReconciliationService
                     'retail_valuation' => 0.0,
                 ];
                 foreach (array_chunk($productIds, $chunkLimit) as $chunk) {
-                    $part = $this->computeValuationSummary($warehouseId, $allowedWarehouseIds, $chunk, null, $includeInTransit);
+                    $part = $this->computeValuationSummary(
+                        $warehouseId,
+                        $allowedWarehouseIds,
+                        $chunk,
+                        null,
+                        $includeInTransit,
+                        null,
+                        $includeMasterAndRetail
+                    );
                     foreach ($acc as $k => $_) {
                         $acc[$k] += (float)$part[$k];
                     }
@@ -104,6 +113,28 @@ class InventoryReconciliationService
                     'valuation_variance' => round($acc['fifo_batch_valuation'] - $acc['master_valuation'], 2),
                 ];
             }
+        }
+
+        $driver = DB::connection()->getDriverName();
+        $hasVariantsTable = $this->cachedHasTable('product_variants');
+
+        // Fast MySQL/MariaDB zero-LATERAL-DERIVED portfolio path:
+        // Avoids MariaDB 10.4's split_materialized LATERAL DERIVED bug (which turned a 90k x 140k
+        // valuation into a 6–13s nested-loop filesort) by scanning covering indexes in a single
+        // 64-bucket pass with orthogonal invariants, and only inspecting mismatched SKUs if any exist.
+        if (
+            in_array($driver, ['mysql', 'mariadb'], true)
+            && $productIds === null
+            && $productIdsSubQuery === null
+        ) {
+            return $this->computeValuationSummaryFastMysql(
+                $warehouseId,
+                $allowedWarehouseIds,
+                $knownActiveProductCount,
+                $includeInTransit,
+                $includeMasterAndRetail,
+                $hasVariantsTable
+            );
         }
 
         $fifoBase = DB::table('inventory_batches as ib')
@@ -170,8 +201,6 @@ class InventoryReconciliationService
         } elseif ($productIdsSubQuery !== null) {
             $fifoSkuSub->whereIn('product_id', clone $productIdsSubQuery);
         }
-
-        $hasVariantsTable = $this->cachedHasTable('product_variants');
 
         // When warehouseId is fixed, (warehouse_id, product_id, variant_key) is unique in stock_balances
         // so direct table scan avoids derived-table grouping overhead completely.
@@ -281,48 +310,15 @@ class InventoryReconciliationService
             }
         }
 
-        $inTransitQty = 0.0;
-        $inTransitValuation = 0.0;
-        if ($includeInTransit && $this->cachedHasTable('stock_transfers') && $this->cachedHasTable('stock_transfer_items')) {
-            $inTransitQ = DB::table('stock_transfer_items')
-                ->join('stock_transfers', 'stock_transfer_items.stock_transfer_id', '=', 'stock_transfers.id')
-                ->leftJoin('products', 'stock_transfer_items.product_id', '=', 'products.id')
-                ->where('stock_transfers.status', 'Sent');
-            if ($warehouseId !== null) {
-                $inTransitQ->where(function ($q) use ($warehouseId) {
-                    $q->where('stock_transfers.from_warehouse_id', $warehouseId)
-                      ->orWhere('stock_transfers.to_warehouse_id', $warehouseId);
-                });
-            } elseif (!empty($allowedWarehouseIds)) {
-                $inTransitQ->where(function ($q) use ($allowedWarehouseIds) {
-                    $q->whereIn('stock_transfers.from_warehouse_id', $allowedWarehouseIds)
-                      ->orWhereIn('stock_transfers.to_warehouse_id', $allowedWarehouseIds);
-                });
-            }
-            if ($productIds !== null) {
-                $inTransitQ->whereIn('stock_transfer_items.product_id', $productIds);
-            } elseif ($productIdsSubQuery !== null) {
-                $inTransitQ->whereIn('stock_transfer_items.product_id', clone $productIdsSubQuery);
-            }
-            $trfAgg = $inTransitQ->selectRaw("
-                COALESCE(SUM(COALESCE(NULLIF(stock_transfer_items.base_quantity, 0), stock_transfer_items.quantity * COALESCE(NULLIF(stock_transfer_items.conversion_rate, 0), 1))), 0) as qty,
-                COALESCE(SUM(CASE
-                    WHEN COALESCE(stock_transfer_items.subtotal, 0) > 0 THEN stock_transfer_items.subtotal
-                    ELSE COALESCE(NULLIF(stock_transfer_items.base_quantity, 0), stock_transfer_items.quantity * COALESCE(NULLIF(stock_transfer_items.conversion_rate, 0), 1))
-                        * COALESCE(NULLIF(stock_transfer_items.base_unit_cost, 0), NULLIF(stock_transfer_items.unit_cost, 0), COALESCE(products.cost_price, 0))
-                END), 0) as val
-            ")->first();
-            $inTransitQty = (float)($trfAgg->qty ?? 0.0);
-            $inTransitValuation = (float)($trfAgg->val ?? 0.0);
-        }
+        $inTransit = $this->computeInTransitSummary($warehouseId, $allowedWarehouseIds, $productIds, $productIdsSubQuery, $includeInTransit);
 
         return [
             'total_book_qty' => round($totalBookQty, 4),
             'total_fifo_qty' => round($totalFifoQty, 4),
             'total_unbatched_qty' => round($totalUnbatchedQty, 4),
-            'in_transit_qty' => round($inTransitQty, 4),
-            'in_transit_valuation' => round($inTransitValuation, 2),
-            'total_inventory_valuation_with_in_transit' => round($effectiveValuation + $inTransitValuation, 2),
+            'in_transit_qty' => round($inTransit['qty'], 4),
+            'in_transit_valuation' => round($inTransit['val'], 2),
+            'total_inventory_valuation_with_in_transit' => round($effectiveValuation + $inTransit['val'], 2),
             'master_valuation' => round($masterValuation, 2),
             'fifo_batch_valuation' => round($fifoBatchValuation, 2),
             'effective_valuation' => round($effectiveValuation, 2),
@@ -331,11 +327,353 @@ class InventoryReconciliationService
         ];
     }
 
+    /** @var array<string, bool> */
+    private static array $indexExistsCache = [];
+
+    private function cachedHasIndex(string $table, string $indexName): bool
+    {
+        $key = $this->schemaKey() . ':' . $table . ':' . $indexName;
+        if (!array_key_exists($key, self::$indexExistsCache)) {
+            $driver = DB::connection()->getDriverName();
+            if ($driver === 'sqlite') {
+                self::$indexExistsCache[$key] = false;
+            } else {
+                $rows = DB::select("SHOW INDEX FROM `{$table}` WHERE Key_name = ?", [$indexName]);
+                self::$indexExistsCache[$key] = !empty($rows);
+            }
+        }
+        return self::$indexExistsCache[$key];
+    }
+
+    /**
+     * High-performance MySQL/MariaDB valuation engine immune to MariaDB's LATERAL DERIVED bug.
+     * Scans covering indexes on stock_balances & inventory_batches in 64 product-partitioned buckets
+     * with orthogonal linear invariants, drilling into per-SKU discrepancies ONLY when detected.
+     */
+    private function computeValuationSummaryFastMysql(
+        ?int $warehouseId,
+        ?array $allowedWarehouseIds,
+        ?int $knownActiveProductCount,
+        bool $includeInTransit,
+        bool $includeMasterAndRetail,
+        bool $hasVariantsTable
+    ): array {
+        // 1. Check soft-deleted products (usually 0 -> avoids joining 140k batches against products!)
+        $deletedIds = DB::table('products')->whereNotNull('deleted_at')->limit(201)->pluck('id')->all();
+        $useJoinForDeleted = count($deletedIds) > 200;
+
+        $applyWh = static function ($q, string $col) use ($warehouseId, $allowedWarehouseIds): void {
+            if ($warehouseId !== null) {
+                $q->where($col, $warehouseId);
+            } elseif (!empty($allowedWarehouseIds)) {
+                $q->whereIn($col, $allowedWarehouseIds);
+            }
+        };
+
+        $sbFrom = ($warehouseId === null && empty($allowedWarehouseIds) && $this->cachedHasIndex('stock_balances', 'idx_sb_prod_var_wh_qty'))
+            ? DB::raw('`stock_balances` as `sb` FORCE INDEX (`idx_sb_prod_var_wh_qty`)')
+            : 'stock_balances as sb';
+        $ibFrom = $this->cachedHasIndex('inventory_batches', 'idx_ib_status_wh_prod_var_rem')
+            ? DB::raw('`inventory_batches` as `ib` FORCE INDEX (`idx_ib_status_wh_prod_var_rem`)')
+            : 'inventory_batches as ib';
+
+        // 2a. Zero-GROUP-BY covering-index single-row scan of stock_balances (leading product_id index = O(1) memory COUNT(DISTINCT)!)
+        $sbAggQ = DB::table($sbFrom);
+        if ($useJoinForDeleted) {
+            $sbAggQ->join('products as p', 'p.id', '=', 'sb.product_id')->whereNull('p.deleted_at');
+        } elseif (!empty($deletedIds)) {
+            $sbAggQ->whereNotIn('sb.product_id', $deletedIds);
+        }
+        $applyWh($sbAggQ, 'sb.warehouse_id');
+        $sbSelect = '
+            COALESCE(SUM(sb.quantity), 0) as bq,
+            SUM(CASE WHEN sb.quantity < -0.0001 THEN 1 ELSE 0 END) as neg_bq,
+            COALESCE(SUM((sb.quantity + 0.0) * (sb.product_id + 1)), 0) as p_chk,
+            COALESCE(SUM((sb.quantity + 0.0) * (COALESCE(sb.product_variant_id, 0) * 131 + sb.warehouse_id + 1)), 0) as vw_chk
+        ';
+        if ($warehouseId === null && empty($allowedWarehouseIds)) {
+            $sbSelect = 'COUNT(DISTINCT sb.product_id) as prod_cnt, ' . $sbSelect;
+        }
+        $sbRow = $sbAggQ->selectRaw($sbSelect)->first();
+
+        // 2b. Zero-GROUP-BY covering-index single-row scan of active inventory_batches
+        $ibAggQ = DB::table($ibFrom)
+            ->where('ib.status', 'active')
+            ->where('ib.remaining_quantity', '>', 0.0001);
+        if ($useJoinForDeleted) {
+            $ibAggQ->join('products as p', 'p.id', '=', 'ib.product_id')->whereNull('p.deleted_at');
+        } elseif (!empty($deletedIds)) {
+            $ibAggQ->whereNotIn('ib.product_id', $deletedIds);
+        }
+        $applyWh($ibAggQ, 'ib.warehouse_id');
+        $ibRow = $ibAggQ->selectRaw('
+            COALESCE(SUM(ib.remaining_quantity), 0) as fq,
+            COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) as fv,
+            COALESCE(SUM((ib.remaining_quantity + 0.0) * (ib.product_id + 1)), 0) as p_chk,
+            COALESCE(SUM((ib.remaining_quantity + 0.0) * (COALESCE(ib.product_variant_id, 0) * 131 + ib.warehouse_id + 1)), 0) as vw_chk
+        ')->first();
+
+        $sbProdCount = (int)($sbRow->prod_cnt ?? 0);
+        $totalBookQty = (float)($sbRow->bq ?? 0.0);
+        $totalFifoQty = (float)($ibRow->fq ?? 0.0);
+        $fifoBatchValuation = (float)($ibRow->fv ?? 0.0);
+
+        $pDiff = abs((float)($sbRow->p_chk ?? 0.0) - (float)($ibRow->p_chk ?? 0.0));
+        $vwDiff = abs((float)($sbRow->vw_chk ?? 0.0) - (float)($ibRow->vw_chk ?? 0.0));
+        $pTol = max(0.01, abs($totalBookQty) * 1e-6);
+        $hasAnyDiscrepancy = abs($totalBookQty - $totalFifoQty) > 0.0001
+            || $pDiff > $pTol
+            || $vwDiff > $pTol
+            || (int)($sbRow->neg_bq ?? 0) > 0;
+
+        $cappedFifoValuation = $fifoBatchValuation;
+        $unbatchedValuation = 0.0;
+        $totalUnbatchedQty = 0.0;
+
+        // 3. Exact per-SKU drilldown ONLY when book-vs-FIFO divergence is detected (0 queries in healthy ledgers!)
+        if ($hasAnyDiscrepancy) {
+            $sbDiff = DB::table($sbFrom);
+            if ($useJoinForDeleted) {
+                $sbDiff->join('products as p', 'p.id', '=', 'sb.product_id')->whereNull('p.deleted_at');
+            } elseif (!empty($deletedIds)) {
+                $sbDiff->whereNotIn('sb.product_id', $deletedIds);
+            }
+            $applyWh($sbDiff, 'sb.warehouse_id');
+            $sbDiff->selectRaw('
+                sb.warehouse_id,
+                sb.product_id,
+                COALESCE(sb.product_variant_id, 0) as var_key,
+                sb.quantity as bq,
+                0 as fq,
+                0 as fv
+            ');
+
+            $ibDiff = DB::table($ibFrom)
+                ->where('ib.status', 'active')
+                ->where('ib.remaining_quantity', '>', 0.0001);
+            if ($useJoinForDeleted) {
+                $ibDiff->join('products as p', 'p.id', '=', 'ib.product_id')->whereNull('p.deleted_at');
+            } elseif (!empty($deletedIds)) {
+                $ibDiff->whereNotIn('ib.product_id', $deletedIds);
+            }
+            $applyWh($ibDiff, 'ib.warehouse_id');
+            $ibDiff->selectRaw('
+                ib.warehouse_id,
+                ib.product_id,
+                COALESCE(ib.product_variant_id, 0) as var_key,
+                0 as bq,
+                ib.remaining_quantity as fq,
+                ib.remaining_quantity * ib.unit_cost as fv
+            ');
+
+            $diffSkus = DB::query()
+                ->fromSub($sbDiff->unionAll($ibDiff), 'd')
+                ->selectRaw('
+                    warehouse_id,
+                    product_id,
+                    var_key,
+                    COALESCE(SUM(bq), 0) as bq,
+                    COALESCE(SUM(fq), 0) as fq,
+                    COALESCE(SUM(fv), 0) as fv
+                ')
+                ->groupBy('warehouse_id', 'product_id', 'var_key')
+                ->havingRaw('ABS(SUM(bq) - SUM(fq)) > 0.0001 OR SUM(bq) <= 0.0001')
+                ->get();
+
+            $unbatchedPids = [];
+            $unbatchedVids = [];
+            $unbatchedRows = [];
+            foreach ($diffSkus as $ds) {
+                $bq = (float)$ds->bq;
+                $fq = (float)$ds->fq;
+                $fv = (float)$ds->fv;
+
+                if ($fq > 0.0001) {
+                    if ($bq <= 0.0001) {
+                        $cappedFifoValuation -= $fv;
+                    } elseif ($fq > ($bq + 0.0001)) {
+                        $capped = ($fv * $bq) / $fq;
+                        $cappedFifoValuation += ($capped - $fv);
+                    }
+                }
+
+                $unbatched = $bq - $fq;
+                if ($unbatched > 0.0001) {
+                    $totalUnbatchedQty += $unbatched;
+                    $pid = (int)$ds->product_id;
+                    $vid = (int)$ds->var_key;
+                    $unbatchedPids[$pid] = true;
+                    if ($vid > 0) {
+                        $unbatchedVids[$vid] = true;
+                    }
+                    $unbatchedRows[] = ['pid' => $pid, 'vid' => $vid, 'qty' => $unbatched];
+                }
+            }
+
+            if (!empty($unbatchedRows)) {
+                $prodCosts = [];
+                foreach (array_chunk(array_keys($unbatchedPids), 1000) as $chunk) {
+                    foreach (DB::table('products')->whereIn('id', $chunk)->get(['id', 'cost_price', 'purchase_price']) as $pr) {
+                        $c = (float)($pr->cost_price ?? 0);
+                        $prodCosts[(int)$pr->id] = $c > 0 ? $c : (float)($pr->purchase_price ?? 0);
+                    }
+                }
+                $varCosts = [];
+                if ($hasVariantsTable && !empty($unbatchedVids)) {
+                    $varCols = $this->cachedColumnMap('product_variants');
+                    $vSel = ['id'];
+                    if (isset($varCols['cost_price'])) $vSel[] = 'cost_price';
+                    if (isset($varCols['purchase_price'])) $vSel[] = 'purchase_price';
+                    if (count($vSel) > 1) {
+                        foreach (array_chunk(array_keys($unbatchedVids), 1000) as $chunk) {
+                            foreach (DB::table('product_variants')->whereIn('id', $chunk)->get($vSel) as $vr) {
+                                $vc = isset($vr->cost_price) && (float)$vr->cost_price > 0
+                                    ? (float)$vr->cost_price
+                                    : (isset($vr->purchase_price) && (float)$vr->purchase_price > 0 ? (float)$vr->purchase_price : 0.0);
+                                if ($vc > 0) {
+                                    $varCosts[(int)$vr->id] = $vc;
+                                }
+                            }
+                        }
+                    }
+                }
+                foreach ($unbatchedRows as $ur) {
+                    $unitCost = ($ur['vid'] > 0 && isset($varCosts[$ur['vid']]))
+                        ? $varCosts[$ur['vid']]
+                        : ($prodCosts[$ur['pid']] ?? 0.0);
+                    $unbatchedValuation += ($ur['qty'] * $unitCost);
+                }
+            }
+        }
+
+        $effectiveValuation = $cappedFifoValuation + $unbatchedValuation;
+        $masterValuation = 0.0;
+        $retailValuation = 0.0;
+
+        // 4. Optional Master/Retail valuation (skipped in compact dashboard mode -> saves ~150ms)
+        if ($includeMasterAndRetail) {
+            $mQuery = DB::table($sbFrom)
+                ->join('products as p', 'p.id', '=', 'sb.product_id')
+                ->whereNull('p.deleted_at');
+            $applyWh($mQuery, 'sb.warehouse_id');
+
+            $costExpr = 'COALESCE(NULLIF(p.cost_price, 0), NULLIF(p.purchase_price, 0), 0)';
+            $retailExpr = 'COALESCE(NULLIF(p.retail_price, 0), NULLIF(p.selling_price, 0), 0)';
+            if ($hasVariantsTable) {
+                $mQuery->leftJoin('product_variants as pv', 'pv.id', '=', 'sb.product_variant_id');
+                $varCols = $this->cachedColumnMap('product_variants');
+                $vCost = isset($varCols['cost_price']) ? 'NULLIF(pv.cost_price, 0), ' : '';
+                $vPurch = isset($varCols['purchase_price']) ? 'NULLIF(pv.purchase_price, 0), ' : '';
+                $vSell = isset($varCols['selling_price']) ? 'NULLIF(pv.selling_price, 0), ' : '';
+                $costExpr = "COALESCE({$vCost}{$vPurch}NULLIF(p.cost_price, 0), NULLIF(p.purchase_price, 0), 0)";
+                $retailExpr = "COALESCE({$vSell}NULLIF(p.retail_price, 0), NULLIF(p.selling_price, 0), 0)";
+            }
+
+            $mAgg = $mQuery->selectRaw("
+                COALESCE(SUM(sb.quantity * ({$costExpr})), 0) as master_valuation,
+                COALESCE(SUM(sb.quantity * ({$retailExpr})), 0) as retail_valuation
+            ")->first();
+
+            $masterValuation = (float)($mAgg->master_valuation ?? 0.0);
+            $retailValuation = (float)($mAgg->retail_valuation ?? 0.0);
+        }
+
+        // 5. Legacy fallback ONLY if some active products have zero stock_balances rows anywhere
+        if ($warehouseId === null && empty($allowedWarehouseIds)) {
+            $activeProdCount = $knownActiveProductCount ?? (int)DB::table('products')->whereNull('deleted_at')->count();
+            if ($sbProdCount < $activeProdCount) {
+                $legacyIds = DB::table('products as p')
+                    ->whereNull('p.deleted_at')
+                    ->whereNotExists(function ($q) {
+                        $q->select(DB::raw(1))
+                            ->from('stock_balances as sb')
+                            ->whereColumn('sb.product_id', 'p.id');
+                    })
+                    ->pluck('p.id')
+                    ->all();
+                if (!empty($legacyIds)) {
+                    $legacyVal = $this->computeValuation(null, $legacyIds, null);
+                    $totalBookQty += (float)$legacyVal['total_book_qty'];
+                    $totalUnbatchedQty += (float)$legacyVal['total_unbatched_qty'];
+                    $masterValuation += (float)$legacyVal['master_valuation'];
+                    $retailValuation += (float)$legacyVal['retail_valuation'];
+                    $effectiveValuation += (float)$legacyVal['effective_valuation'];
+                }
+            }
+        }
+
+        $inTransit = $this->computeInTransitSummary($warehouseId, $allowedWarehouseIds, null, null, $includeInTransit);
+
+        return [
+            'total_book_qty' => round($totalBookQty, 4),
+            'total_fifo_qty' => round($totalFifoQty, 4),
+            'total_unbatched_qty' => round($totalUnbatchedQty, 4),
+            'in_transit_qty' => round($inTransit['qty'], 4),
+            'in_transit_valuation' => round($inTransit['val'], 2),
+            'total_inventory_valuation_with_in_transit' => round($effectiveValuation + $inTransit['val'], 2),
+            'master_valuation' => round($masterValuation, 2),
+            'fifo_batch_valuation' => round($fifoBatchValuation, 2),
+            'effective_valuation' => round($effectiveValuation, 2),
+            'retail_valuation' => round($retailValuation, 2),
+            'valuation_variance' => round($fifoBatchValuation - $masterValuation, 2),
+        ];
+    }
+
+    private function computeInTransitSummary(
+        ?int $warehouseId,
+        ?array $allowedWarehouseIds,
+        ?array $productIds,
+        $productIdsSubQuery,
+        bool $includeInTransit
+    ): array {
+        if (!$includeInTransit || !$this->cachedHasTable('stock_transfers') || !$this->cachedHasTable('stock_transfer_items')) {
+            return ['qty' => 0.0, 'val' => 0.0];
+        }
+        $inTransitQ = DB::table('stock_transfer_items')
+            ->join('stock_transfers', 'stock_transfer_items.stock_transfer_id', '=', 'stock_transfers.id')
+            ->leftJoin('products', 'stock_transfer_items.product_id', '=', 'products.id')
+            ->where('stock_transfers.status', 'Sent');
+        if ($warehouseId !== null) {
+            $inTransitQ->where(function ($q) use ($warehouseId) {
+                $q->where('stock_transfers.from_warehouse_id', $warehouseId)
+                  ->orWhere('stock_transfers.to_warehouse_id', $warehouseId);
+            });
+        } elseif (!empty($allowedWarehouseIds)) {
+            $inTransitQ->where(function ($q) use ($allowedWarehouseIds) {
+                $q->whereIn('stock_transfers.from_warehouse_id', $allowedWarehouseIds)
+                  ->orWhereIn('stock_transfers.to_warehouse_id', $allowedWarehouseIds);
+            });
+        }
+        if ($productIds !== null) {
+            $inTransitQ->whereIn('stock_transfer_items.product_id', $productIds);
+        } elseif ($productIdsSubQuery !== null) {
+            $inTransitQ->whereIn('stock_transfer_items.product_id', clone $productIdsSubQuery);
+        }
+        $trfAgg = $inTransitQ->selectRaw("
+            COALESCE(SUM(COALESCE(NULLIF(stock_transfer_items.base_quantity, 0), stock_transfer_items.quantity * COALESCE(NULLIF(stock_transfer_items.conversion_rate, 0), 1))), 0) as qty,
+            COALESCE(SUM(CASE
+                WHEN COALESCE(stock_transfer_items.subtotal, 0) > 0 THEN stock_transfer_items.subtotal
+                ELSE COALESCE(NULLIF(stock_transfer_items.base_quantity, 0), stock_transfer_items.quantity * COALESCE(NULLIF(stock_transfer_items.conversion_rate, 0), 1))
+                    * COALESCE(NULLIF(stock_transfer_items.base_unit_cost, 0), NULLIF(stock_transfer_items.unit_cost, 0), COALESCE(products.cost_price, 0))
+            END), 0) as val
+        ")->first();
+
+        return [
+            'qty' => (float)($trfAgg->qty ?? 0.0),
+            'val' => (float)($trfAgg->val ?? 0.0),
+        ];
+    }
+
     /**
      * Authoritative inventory valuation anchored on active FIFO inventory_batches,
      * falling back to master cost_price only for positive unbatched legacy quantities.
      */
-    public function computeValuation(?int $warehouseId = null, ?array $productIds = null, ?array $allowedWarehouseIds = null): array
+    public function computeValuation(
+        ?int $warehouseId = null,
+        ?array $productIds = null,
+        ?array $allowedWarehouseIds = null,
+        bool $includeInTransit = true
+    ): array
     {
         $productsQuery = DB::table('products')->whereNull('deleted_at')->select([
             'id',
@@ -374,8 +712,8 @@ class InventoryReconciliationService
 
         // Select only columns that exist in the current database schema (stock_quantity / purchase_price are optional legacy columns).
         $variants = collect();
-        if (Schema::hasTable('product_variants')) {
-            $variantColumns = array_flip(Schema::getColumnListing('product_variants'));
+        if ($this->cachedHasTable('product_variants')) {
+            $variantColumns = $this->cachedColumnMap('product_variants');
             $desiredVariantColumns = [
                 'id',
                 'product_id',
@@ -617,7 +955,7 @@ class InventoryReconciliationService
         // In-transit stock ('Sent' transfers depleted from source warehouse, not yet received at destination)
         $inTransitQty = 0.0;
         $inTransitValuation = 0.0;
-        if (Schema::hasTable('stock_transfers') && Schema::hasTable('stock_transfer_items')) {
+        if ($includeInTransit && $this->cachedHasTable('stock_transfers') && $this->cachedHasTable('stock_transfer_items')) {
             $inTransitQ = DB::table('stock_transfer_items')
                 ->join('stock_transfers', 'stock_transfer_items.stock_transfer_id', '=', 'stock_transfers.id')
                 ->leftJoin('products', 'stock_transfer_items.product_id', '=', 'products.id')

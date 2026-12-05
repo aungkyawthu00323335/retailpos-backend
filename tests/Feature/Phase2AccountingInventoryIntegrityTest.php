@@ -870,7 +870,34 @@ class Phase2AccountingInventoryIntegrityTest extends TestCase
         ])->assertStatus(422);
 
         // 2. A2.10: Purchase Return returning 2 'Piece' with unit_id=1 MUST deduct ONLY 2 base units (NOT 24!)
+        $seedPo = Purchase::create([
+            'reference_no' => 'PO-P2-A210',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-11-10 10:00:00',
+            'status' => 'Received',
+            'subtotal' => 5000.0,
+            'grand_total' => 5000.0,
+            'paid_amount' => 5000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $seedPo->items()->create([
+            'product_id' => $product->id,
+            'product_code' => $product->code,
+            'product_name' => $product->name,
+            'unit_name' => 'Piece',
+            'conversion_rate' => 1.0,
+            'quantity' => 50.0,
+            'base_quantity' => 50.0,
+            'unit_cost' => 100.0,
+            'base_unit_cost' => 100.0,
+            'subtotal' => 5000.0,
+        ]);
         $prRes = $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
+            'purchase_reference_no' => $seedPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->wh1->id,
@@ -909,7 +936,34 @@ class Phase2AccountingInventoryIntegrityTest extends TestCase
             'stock_quantity' => 20.0,
         ]);
         StockBalance::create(['warehouse_id' => $this->wh1->id, 'product_id' => $noLinkProd->id, 'quantity' => 20.0]);
+        $noLinkPo = Purchase::create([
+            'reference_no' => 'PO-P2-NOLINK',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->name,
+            'warehouse_id' => $this->wh1->id,
+            'warehouse_name' => $this->wh1->name,
+            'date' => '2026-11-10 10:05:00',
+            'status' => 'Received',
+            'subtotal' => 1000.0,
+            'grand_total' => 1000.0,
+            'paid_amount' => 1000.0,
+            'due_amount' => 0.0,
+            'payment_status' => 'Paid',
+        ]);
+        $noLinkPo->items()->create([
+            'product_id' => $noLinkProd->id,
+            'product_code' => $noLinkProd->code,
+            'product_name' => $noLinkProd->name,
+            'unit_name' => 'Piece',
+            'conversion_rate' => 1.0,
+            'quantity' => 20.0,
+            'base_quantity' => 20.0,
+            'unit_cost' => 50.0,
+            'base_unit_cost' => 50.0,
+            'subtotal' => 1000.0,
+        ]);
         $this->withToken($this->admin->api_token)->postJson('/api/purchase-returns', [
+            'purchase_reference_no' => $noLinkPo->reference_no,
             'supplier_id' => $this->supplier->id,
             'supplier_name' => $this->supplier->name,
             'warehouse_id' => $this->wh1->id,

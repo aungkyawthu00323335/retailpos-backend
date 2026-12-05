@@ -48,10 +48,10 @@ class ExpenseEnterpriseAccountingTest extends TestCase
         $this->assertCount(2, ExpensePayment::where('expense_id', $response->json('data.id'))->get());
     }
 
-    public function test_create_partial_expense_and_add_split_payment(): void
+    public function test_partial_or_unpaid_expense_is_rejected_and_add_payment_is_blocked(): void
     {
-        // 1. Create partial expense (100,000 total, 40,000 paid)
-        $payload = [
+        // 1. Reject partial expense creation (100,000 total, 40,000 paid -> 422)
+        $partialPayload = [
             'reference_no'          => 'EXP_PARTIAL_002',
             'warehouse_name'        => 'Main Branch Outlet',
             'expense_category_name' => 'Store Supplies',
@@ -66,19 +66,32 @@ class ExpenseEnterpriseAccountingTest extends TestCase
             ],
         ];
 
-        $res = $this->postJson('/api/expenses', $payload);
-        $res->assertStatus(201)
-            ->assertJsonPath('data.paid_amount', 40000)
-            ->assertJsonPath('data.due_amount', 60000)
-            ->assertJsonPath('data.payment_status', 'Partial');
+        $this->postJson('/api/expenses', $partialPayload)
+            ->assertStatus(422);
 
-        $expenseId = $res->json('data.id');
+        // 2. Reject unpaid status / non-zero due_amount -> 422
+        $this->postJson('/api/expenses', [
+            'warehouse_name'        => 'Main Branch Outlet',
+            'expense_category_name' => 'Store Supplies',
+            'title'                 => 'Unpaid Boxes',
+            'amount'                => 100000.0,
+            'payment_status'        => 'Unpaid',
+            'date'                  => '2026-09-30 11:00:00',
+        ])->assertStatus(422);
 
-        // 2. Add payment with split tenders where amount is 0
-        $addRes = $this->postJson("/api/expenses/{$expenseId}/payments", [
-            'amount'       => 0,
-            'payment_type' => 'Split Payment',
-            'payments'     => [
+        // 3. Create 100% fully paid split-payment expense -> 201
+        $fullSplitRes = $this->postJson('/api/expenses', [
+            'reference_no'          => 'EXP_FULL_SPLIT_002',
+            'warehouse_name'        => 'Main Branch Outlet',
+            'expense_category_name' => 'Store Supplies',
+            'title'                 => 'Packaging Boxes',
+            'amount'                => 100000.0,
+            'date'                  => '2026-09-30 11:00:00',
+            'payments'              => [
+                [
+                    'amount'       => 40000.0,
+                    'payment_type' => 'Cash',
+                ],
                 [
                     'amount'       => 30000.0,
                     'payment_type' => 'KBZPay',
@@ -90,16 +103,24 @@ class ExpenseEnterpriseAccountingTest extends TestCase
             ],
         ]);
 
-        $addRes->assertStatus(200)
+        $fullSplitRes->assertStatus(201)
             ->assertJsonPath('status', 'success')
             ->assertJsonPath('data.paid_amount', 100000)
             ->assertJsonPath('data.due_amount', 0)
-            ->assertJsonPath('data.payment_status', 'Paid');
+            ->assertJsonPath('data.payment_status', 'Paid')
+            ->assertJsonPath('data.payment_method', 'Split Payment');
 
+        $expenseId = $fullSplitRes->json('data.id');
         $this->assertEquals(3, ExpensePayment::where('expense_id', $expenseId)->count());
+
+        // 4. Separate addPayment endpoint is blocked (422) for regular expenses
+        $this->postJson("/api/expenses/{$expenseId}/payments", [
+            'amount'       => 10000.0,
+            'payment_type' => 'Cash',
+        ])->assertStatus(422);
     }
 
-    public function test_expense_update_dynamically_recalculates_due_and_status(): void
+    public function test_expense_update_keeps_single_leg_expense_fully_paid(): void
     {
         $expense = Expense::create([
             'reference_no'          => 'EXP_DYN_003',
@@ -122,7 +143,7 @@ class ExpenseEnterpriseAccountingTest extends TestCase
             'payment_date' => '2026-09-30 12:00:00',
         ]);
 
-        // Increase expense amount from 50,000 to 80,000
+        // Increase expense amount from 50,000 to 80,000 -> auto-syncs single leg to 80,000 Paid (0 Due)
         $updateRes = $this->putJson("/api/expenses/{$expense->id}", [
             'amount'                => 80000.0,
             'warehouse_name'        => 'Main Branch Outlet',
@@ -133,9 +154,9 @@ class ExpenseEnterpriseAccountingTest extends TestCase
 
         $updateRes->assertStatus(200)
             ->assertJsonPath('data.amount', 80000)
-            ->assertJsonPath('data.paid_amount', 50000)
-            ->assertJsonPath('data.due_amount', 30000)
-            ->assertJsonPath('data.payment_status', 'Partial');
+            ->assertJsonPath('data.paid_amount', 80000)
+            ->assertJsonPath('data.due_amount', 0)
+            ->assertJsonPath('data.payment_status', 'Paid');
     }
 
     public function test_cash_vs_digital_breakdown_aggregates_from_payments(): void

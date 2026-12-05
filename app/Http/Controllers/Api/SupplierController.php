@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesMasterList;
 use App\Http\Controllers\Controller;
 use App\Models\CashRegister;
 use App\Models\Outlet;
@@ -18,13 +19,27 @@ use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class SupplierController extends Controller
 {
+    use PaginatesMasterList;
+
+    private const BASE_CURSOR_SORTS = [
+        'id',
+        'name',
+        'contact_person',
+        'phone',
+        'email',
+        'category',
+        'payment_terms',
+        'status',
+        'created_at',
+    ];
+
     protected function accounting(): PurchaseAccountingService
     {
         return app(PurchaseAccountingService::class);
     }
 
     /**
-     * Display a listing of suppliers.
+     * Display a listing of suppliers with keyset cursor pagination (default 50/scroll).
      */
     public function index(Request $request)
     {
@@ -32,87 +47,240 @@ class SupplierController extends Controller
 
         if ($request->boolean('compact')) {
             $compactQuery = Supplier::query()
-                ->select(['id', 'name', 'phone', 'category', 'status']);
+                ->select(['id', 'name', 'contact_person', 'phone', 'email', 'category', 'city', 'status']);
 
-            if ($request->filled('search')) {
-                $search = trim((string) $request->input('search'));
-                $compactQuery->where(function ($q) use ($search) {
-                    $q->where('name', 'like', "%{$search}%")
-                      ->orWhere('phone', 'like', "%{$search}%");
-                });
+            $rawSearch = trim((string) $request->input('search', ''));
+            $rawSearch = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', $rawSearch) ?? $rawSearch;
+            $rawSearch = trim(str_replace("\u{00A0}", ' ', $rawSearch));
+
+            $escapeLike = static fn (string $v): string => str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $v);
+
+            if ($rawSearch !== '') {
+                $tokens = array_slice(
+                    array_values(array_filter(preg_split('/\s+/u', mb_strtolower($rawSearch, 'UTF-8')) ?: [])),
+                    0,
+                    6
+                );
+                $fullDigits = preg_replace('/[^0-9]/', '', $rawSearch) ?? '';
+                $isPhoneQuery = strlen($fullDigits) >= 3 && preg_match('/^[\d\s\-+()]+$/', $rawSearch);
+
+                if ($isPhoneQuery) {
+                    $digitLike = '%' . $escapeLike($fullDigits) . '%';
+                    $compactQuery->where(function ($q) use ($digitLike) {
+                        $q->whereRaw(
+                            "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                            [$digitLike]
+                        )->orWhereRaw("LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!'", [$digitLike]);
+                    });
+                } else {
+                    foreach ($tokens as $tok) {
+                        $like = '%' . $escapeLike($tok) . '%';
+                        $foldedTok = preg_replace('/[\-\s_+()]+/u', '', $tok) ?? '';
+                        $digitsOnly = preg_replace('/[^0-9]/', '', $tok) ?? '';
+                        $compactQuery->where(function ($q) use ($like, $foldedTok, $digitsOnly, $tok, $escapeLike) {
+                            $q->whereRaw("LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(phone, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(contact_person, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(email, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(category, '')) LIKE ? ESCAPE '!'", [$like])
+                              ->orWhereRaw("LOWER(COALESCE(city, '')) LIKE ? ESCAPE '!'", [$like]);
+                            if (strlen($digitsOnly) >= 3 && $digitsOnly !== $tok) {
+                                $digitLike = '%' . $escapeLike($digitsOnly) . '%';
+                                $q->orWhereRaw(
+                                    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? ESCAPE '!'",
+                                    [$digitLike]
+                                );
+                            }
+                            if (mb_strlen($foldedTok, 'UTF-8') >= 2) {
+                                $foldedLike = '%' . $escapeLike($foldedTok) . '%';
+                                $q->orWhereRaw(
+                                    "REPLACE(REPLACE(LOWER(COALESCE(name, '')), '-', ''), ' ', '') LIKE ? ESCAPE '!'",
+                                    [$foldedLike]
+                                );
+                            }
+                        });
+                    }
+                }
             }
             if ($request->filled('status') && $request->input('status') !== 'All') {
-                $compactQuery->where('status', $request->input('status'));
+                $statusVal = (string) $request->input('status');
+                if (strcasecmp($statusVal, 'Active') === 0) {
+                    $compactQuery->where(static fn ($q) => $q->where('status', 'Active')->orWhereNull('status'));
+                } else {
+                    $compactQuery->where('status', $statusVal);
+                }
             }
 
-            $limit = (int) $request->input('per_page', 1000);
-            if ($limit <= 0 || $limit > 5000) {
-                $limit = 1000;
+            $isPaginatedCompact = $request->has('page') || $request->has('per_page');
+            $page = max(1, (int) $request->input('page', 1));
+            $perPage = $isPaginatedCompact
+                ? min(5000, max(1, (int) $request->input('per_page', 50)))
+                : 1000;
+            $offset = ($page - 1) * $perPage;
+
+            if ($rawSearch !== '') {
+                $prefixLike = $escapeLike(mb_strtolower($rawSearch, 'UTF-8')) . '%';
+                $compactQuery->orderByRaw(
+                    "CASE WHEN LOWER(COALESCE(name, '')) LIKE ? ESCAPE '!' THEN 0 " .
+                    "WHEN LOWER(COALESCE(phone, '')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(contact_person, '')) LIKE ? ESCAPE '!' THEN 1 " .
+                    "ELSE 2 END ASC",
+                    [$prefixLike, $prefixLike, $prefixLike]
+                );
             }
-            $rows = $compactQuery->orderBy('id', 'desc')->limit($limit)->get();
+
+            if ($isPaginatedCompact) {
+                $fetched = $compactQuery->orderBy('name', 'asc')->orderBy('id', 'asc')
+                    ->offset($offset)
+                    ->limit($perPage + 1)
+                    ->get();
+                $hasMore = $fetched->count() > $perPage;
+                $rows = $hasMore ? $fetched->slice(0, $perPage)->values() : $fetched->values();
+            } else {
+                $rows = $compactQuery->orderBy('id', 'desc')->limit($perPage)->get();
+                $hasMore = false;
+            }
             $count = $rows->count();
 
             return response()->json([
                 'status' => 'success',
                 'data' => $rows,
                 'pagination' => [
-                    'current_page' => 1,
-                    'per_page' => max(1, $count),
-                    'total' => $count,
-                    'last_page' => 1,
+                    'current_page' => $page,
+                    'per_page' => $isPaginatedCompact ? $perPage : max(1, $count),
+                    'total' => $offset + $count + ($hasMore ? 1 : 0),
+                    'last_page' => $hasMore ? ($page + 1) : $page,
+                    'has_more' => $hasMore,
                 ],
             ])->header('Cache-Control', $noStoreHeader);
         }
 
         $accounting = $this->accounting();
-        $query = Supplier::withCount([
-            'purchases' => fn($q) => $accounting->excludeOpeningStockPurchases($q),
-        ]);
-
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('contact_person', 'like', "%{$search}%")
-                  ->orWhere('phone', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('category', 'like', "%{$search}%");
-            });
-        }
-
-        if ($request->filled('category') && $request->input('category') !== 'All') {
-            $query->where('category', $request->input('category'));
-        }
-
-        if ($request->filled('status') && $request->input('status') !== 'All') {
-            $query->where('status', $request->input('status'));
-        }
-
         $canViewCost = $accounting->canViewCost($request);
-        $sortBy = $request->input('sort_by', 'id');
-        $sortOrder = strtolower($request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
-        $allowedSorts = ['id', 'name', 'contact_person', 'phone', 'email', 'category', 'payment_terms', 'status'];
+
+        $sortBy = (string) $request->input('sort_by', 'id');
+        if ($sortBy === 'terms') {
+            $sortBy = 'payment_terms';
+        } elseif ($sortBy === 'due') {
+            $sortBy = 'balance_due';
+        }
+
+        $allowedCursorSorts = self::BASE_CURSOR_SORTS;
         if ($canViewCost) {
-            $allowedSorts[] = 'balance_due';
+            $allowedCursorSorts[] = 'balance_due';
         }
-        if (in_array($sortBy, $allowedSorts, true)) {
-            $query->orderBy($sortBy, $sortOrder);
-        } else {
-            $query->orderBy('id', 'desc');
+        $sortOrder = strtolower((string) $request->input('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
+        if (!in_array($sortBy, $allowedCursorSorts, true)) {
+            $sortBy = 'id';
+            $sortOrder = 'desc';
         }
 
-        $perPage = (int)$request->input('per_page', 25);
-        if ($perPage <= 0) $perPage = 25;
-        if ($perPage > 100) $perPage = 100;
-
-        $paginated = $query->paginate($perPage);
-
-        $rows = collect($paginated->items())->map(function ($sup) use ($canViewCost) {
-            if (!$canViewCost) {
-                $sup->setAttribute('balance_due', null);
-                $sup->setAttribute('cost_masked', true);
+        $applyFilters = static function ($query) use ($request, $canViewCost): void {
+            if ($request->filled('search')) {
+                $search = trim((string) $request->input('search'));
+                $query->where(function ($q) use ($search) {
+                    $q->where('s.name', 'like', "%{$search}%")
+                        ->orWhere('s.contact_person', 'like', "%{$search}%")
+                        ->orWhere('s.phone', 'like', "%{$search}%")
+                        ->orWhere('s.email', 'like', "%{$search}%")
+                        ->orWhere('s.category', 'like', "%{$search}%")
+                        ->orWhere('s.city', 'like', "%{$search}%")
+                        ->orWhere('s.country', 'like', "%{$search}%");
+                });
             }
-            return $sup;
+
+            if ($request->filled('category') && $request->input('category') !== 'All') {
+                $query->where('s.category', $request->input('category'));
+            }
+
+            if ($request->filled('status') && $request->input('status') !== 'All') {
+                $query->where('s.status', $request->input('status'));
+            }
+
+            if ($canViewCost && $request->filled('due') && strtolower((string) $request->input('due')) !== 'all') {
+                $dueNorm = strtolower(trim((string) $request->input('due')));
+                if (in_array($dueNorm, ['has due', 'has_due', 'with_due'], true)) {
+                    $query->where('s.balance_due', '>', 0);
+                } elseif (in_array($dueNorm, ['zero due', 'zero_due', 'no due', 'no_due'], true)) {
+                    $query->where('s.balance_due', '=', 0);
+                }
+            }
+        };
+
+        $baseQueryFactory = static function (bool $withSelect) {
+            $q = DB::table('suppliers as s');
+            return $withSelect
+                ? $q->select([
+                    's.id',
+                    's.name',
+                    's.contact_person',
+                    's.phone',
+                    's.email',
+                    's.category',
+                    's.country',
+                    's.city',
+                    's.address',
+                    's.balance_due',
+                    's.opening_balance',
+                    's.payment_terms',
+                    's.status',
+                    's.notes',
+                    's.created_at',
+                    's.updated_at',
+                ])
+                : $q;
+        };
+
+        $result = $this->executeMasterListPagination(
+            $request,
+            $baseQueryFactory,
+            $applyFilters,
+            's',
+            $sortBy,
+            $sortOrder,
+            $allowedCursorSorts,
+            50,
+            200,
+            ['id'],
+            $canViewCost ? ['balance_due'] : []
+        );
+
+        $pageRows = $result['rows'];
+        $purchaseCounts = [];
+        if ($pageRows->isNotEmpty()) {
+            $pageIds = $pageRows->pluck('id')->all();
+            $pQuery = DB::table('purchases')
+                ->selectRaw('supplier_id, COUNT(*) as cnt')
+                ->whereIn('supplier_id', $pageIds);
+            $accounting->excludeOpeningStockPurchases($pQuery);
+            $purchaseCounts = $pQuery->groupBy('supplier_id')->pluck('cnt', 'supplier_id')->all();
+        }
+
+        $rows = $pageRows->map(static function ($row) use ($canViewCost, $purchaseCounts) {
+            $item = [
+                'id' => (int) $row->id,
+                'name' => $row->name,
+                'contact_person' => $row->contact_person,
+                'phone' => $row->phone,
+                'email' => $row->email,
+                'category' => $row->category,
+                'country' => $row->country,
+                'city' => $row->city,
+                'address' => $row->address,
+                'opening_balance' => $canViewCost ? (float) ($row->opening_balance ?? 0) : null,
+                'payment_terms' => $row->payment_terms,
+                'status' => $row->status,
+                'notes' => $row->notes,
+                'purchases_count' => (int) ($purchaseCounts[$row->id] ?? 0),
+                'created_at' => $row->created_at,
+                'updated_at' => $row->updated_at,
+            ];
+            if ($canViewCost) {
+                $item['balance_due'] = (float) ($row->balance_due ?? 0);
+            } else {
+                $item['balance_due'] = null;
+                $item['cost_masked'] = true;
+            }
+            return $item;
         })->all();
 
         $summaryData = Supplier::selectRaw("
@@ -126,19 +294,15 @@ class SupplierController extends Controller
             'status' => 'success',
             'cost_masked' => !$canViewCost,
             'summary' => [
-                'total_suppliers' => (int)($summaryData->total_suppliers ?? 0),
-                'active_suppliers' => (int)($summaryData->active_suppliers ?? 0),
-                'total_balance_due' => $canViewCost ? (float)($summaryData->total_balance_due ?? 0) : 0.0,
-                'total_categories' => (int)($summaryData->total_categories ?? 0),
+                'total_suppliers' => (int) ($summaryData->total_suppliers ?? 0),
+                'active_suppliers' => (int) ($summaryData->active_suppliers ?? 0),
+                'total_balance_due' => $canViewCost ? (float) ($summaryData->total_balance_due ?? 0) : 0.0,
+                'total_categories' => (int) ($summaryData->total_categories ?? 0),
                 'cost_masked' => !$canViewCost,
             ],
             'data' => $rows,
-            'pagination' => [
-                'current_page' => $paginated->currentPage(),
-                'per_page' => $paginated->perPage(),
-                'total' => $paginated->total(),
-                'last_page' => $paginated->lastPage(),
-            ],
+            'total' => $result['total'],
+            'pagination' => $result['pagination'],
         ])->header('Cache-Control', $noStoreHeader);
     }
 

@@ -387,6 +387,21 @@ class SettingController extends Controller
             }
         }
 
+        if (array_key_exists('product_image_compression_mode', $data)) {
+            $compMode = strtolower(trim((string) $data['product_image_compression_mode']));
+            if (!in_array($compMode, ['hd', 'standard', 'original'], true)) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Invalid value for product_image_compression_mode (must be hd, standard, or original).',
+                ], 422);
+            }
+            $data['product_image_compression_mode'] = $compMode;
+        }
+
+        $previousLogoUrl = array_key_exists('logo_url', $data)
+            ? trim((string) Setting::get('logo_url', ''))
+            : '';
+
         // 3. Persist validated settings
         foreach ($data as $key => $value) {
             $strVal = is_array($value) ? json_encode($value) : (string) $value;
@@ -416,6 +431,13 @@ class SettingController extends Controller
                 } catch (\Throwable $e) {
                     // Best-effort cache invalidation
                 }
+            }
+        }
+
+        if (array_key_exists('logo_url', $data)) {
+            $nextLogoUrl = trim((string) ($data['logo_url'] ?? ''));
+            if ($previousLogoUrl !== '' && $previousLogoUrl !== $nextLogoUrl) {
+                app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($previousLogoUrl);
             }
         }
 

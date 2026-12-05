@@ -714,4 +714,218 @@ class TelegramNotificationTest extends TestCase
         $this->assertStringContainsString('27,950', $preview);
         $this->assertStringContainsString('8,000', $preview);
     }
+
+    public function test_mirrored_item_tax_shipping_income_and_recoverable_purchase_tax_reconcile_zero_diff(): void
+    {
+        Cache::flush();
+        $tz = app(TelegramNotificationService::class)->getStoreTimezone();
+        $today = Carbon::now($tz)->toDateString();
+        $outlet = Outlet::create(['name' => 'Tax Parity Store', 'code' => 'TAX-01']);
+
+        // Sale with mirrored header order tax on sale_items + shipping income (3,000 Ks)
+        $sale = Sale::create([
+            'reference_no' => 'SL-MIRROR-01',
+            'customer_name' => 'Walk-in',
+            'warehouse_id' => $outlet->id,
+            'warehouse_name' => $outlet->name,
+            'date' => $today . ' 10:00:00',
+            'status' => 'Completed',
+            'subtotal' => 69000,
+            'tax_rate' => 5.0,
+            'tax_amount' => 3450,
+            'shipping' => 3000,
+            'grand_total' => 75450,
+            'paid_amount' => 75450,
+            'due_amount' => 0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+            'total_cogs' => 50100,
+            'user_name' => 'Cashier A',
+        ]);
+        \Illuminate\Support\Facades\DB::table('sale_items')->insert([
+            'sale_id' => $sale->id,
+            'product_id' => 1,
+            'product_name' => 'Sample Product',
+            'product_code' => 'SKU-01',
+            'quantity' => 3,
+            'unit_price' => 23000,
+            'discount' => 0,
+            'tax' => 3450, // Mirrored order tax (subtotal == qty*price == 69000)
+            'subtotal' => 69000,
+            'total_cogs' => 50100,
+            'base_quantity' => 3,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Recoverable-tax purchase with mirrored tax on purchase_items
+        $purchase = Purchase::create([
+            'reference_no' => 'PU-MIRROR-01',
+            'supplier_name' => 'Vendor A',
+            'warehouse_id' => $outlet->id,
+            'warehouse_name' => $outlet->name,
+            'date' => $today . ' 09:00:00',
+            'status' => 'Received',
+            'subtotal' => 100000,
+            'tax_amount' => 5000,
+            'is_tax_recoverable' => true,
+            'grand_total' => 105000,
+            'paid_amount' => 105000,
+            'due_amount' => 0,
+            'payment_status' => 'Paid',
+            'payment_type' => 'Cash',
+        ]);
+        \Illuminate\Support\Facades\DB::table('purchase_items')->insert([
+            'purchase_id' => $purchase->id,
+            'product_id' => 1,
+            'product_name' => 'Sample Product',
+            'product_code' => 'SKU-01',
+            'quantity' => 10,
+            'unit_cost' => 10000,
+            'discount' => 0,
+            'tax' => 5000, // Mirrored header tax (subtotal == qty*unit_cost == 100000)
+            'subtotal' => 100000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $pl = $this->getJson("/api/reports/profit-loss?start_date={$today}&end_date={$today}")
+            ->assertStatus(200)
+            ->json('data.summary');
+
+        $tgResp = $this->getJson("/api/telegram/preview-daily-summary?date={$today}")
+            ->assertStatus(200);
+        $tg = $tgResp->json('data.summary');
+
+        // Exact 0.00 Ks parity: mirrored tax must NOT be doubled on either sales or purchases!
+        $this->assertEqualsWithDelta(69000.0, (float)$tg['gross_sales'], 0.01);
+        $this->assertEqualsWithDelta(3450.0, (float)$tg['tax_collected'], 0.01);
+        $this->assertEqualsWithDelta(100000.0, (float)$tg['gross_purchases'], 0.01);
+        $this->assertEqualsWithDelta((float)$pl['total_gross_sales'], (float)$tg['gross_sales'], 0.01);
+        $this->assertEqualsWithDelta((float)$pl['total_tax_collected'], (float)$tg['tax_collected'], 0.01);
+        $this->assertEqualsWithDelta((float)$pl['total_gross_purchases'], (float)$tg['gross_purchases'], 0.01);
+        $this->assertEqualsWithDelta((float)$pl['total_shipping_income'], (float)$tg['shipping_income'], 0.01);
+        $this->assertEqualsWithDelta((float)$pl['total_net_profit'], (float)$tg['net_profit'], 0.01);
+
+        // Shipping income (+3,000 Ks) MUST appear in P&L summary text so Gross Profit (18,900) + Shipping (3,000) == Net Profit (21,900)
+        $preview = (string)$tgResp->json('data.message_preview');
+        $this->assertStringContainsString('+3,000', $preview);
+        $this->assertStringContainsString('21,900', $preview);
+    }
+
+    public function test_bot_token_validation_and_prefix_normalization(): void
+    {
+        // 1. Invalid Bot Token format is rejected cleanly with 422
+        $badSave = $this->postJson('/api/telegram/settings', [
+            'bot_token' => 'not-a-valid-token',
+            'is_enabled' => true,
+            'auto_send_register_close' => true,
+            'include_profit' => true,
+            'include_registers' => true,
+            'message_language' => 'my',
+            'recipients' => [],
+        ]);
+        $badSave->assertStatus(422);
+
+        // 2. Accidental leading "bot" prefix is stripped automatically on save
+        $goodSave = $this->postJson('/api/telegram/settings', [
+            'bot_token' => 'bot123456789:ABCdefGHIjklMNOpqrSTUvwxYZ9876',
+            'is_enabled' => true,
+            'auto_send_register_close' => true,
+            'include_profit' => true,
+            'include_registers' => true,
+            'message_language' => 'my',
+            'recipients' => [
+                [
+                    'name' => 'Group Chat',
+                    'chat_id' => '-123456',
+                    'outlet_id' => null,
+                    'is_active' => true,
+                    'notify_daily_summary' => true,
+                    'notify_register_close' => true,
+                ],
+            ],
+        ]);
+        $goodSave->assertStatus(200);
+        $this->assertSame('123456789:ABCdefGHIjklMNOpqrSTUvwxYZ9876', TelegramSetting::current()->getPlainBotToken());
+    }
+
+    public function test_supergroup_migration_auto_heals_chat_id(): void
+    {
+        TelegramRecipient::create([
+            'name' => 'Group Chat',
+            'chat_id' => '-123456',
+            'outlet_id' => null,
+            'is_active' => true,
+            'notify_daily_summary' => true,
+            'notify_register_close' => true,
+        ]);
+
+        Http::fake([
+            'https://api.telegram.org/*' => Http::sequence()
+                ->push([
+                    'ok' => false,
+                    'error_code' => 400,
+                    'description' => 'Bad Request: group chat was upgraded to a supergroup chat',
+                    'parameters' => ['migrate_to_chat_id' => -100999888777],
+                ], 400)
+                ->push(['ok' => true, 'result' => ['message_id' => 505]], 200),
+        ]);
+
+        $svc = app(TelegramNotificationService::class);
+        $migRes = $svc->sendMessage('123456789:ABCdefGHIjklMNOpqrSTUvwxYZ9876', '-123456', '<b>Hello</b>');
+        $this->assertTrue($migRes['ok']);
+        $this->assertSame('-100999888777', TelegramRecipient::first()->chat_id);
+    }
+
+    public function test_html_parse_error_falls_back_to_plain_text(): void
+    {
+        Http::fake([
+            'https://api.telegram.org/*' => Http::sequence()
+                ->push([
+                    'ok' => false,
+                    'error_code' => 400,
+                    'description' => "Bad Request: can't parse entities: Unexpected end tag",
+                ], 400)
+                ->push(['ok' => true, 'result' => ['message_id' => 506]], 200),
+        ]);
+
+        $svc = app(TelegramNotificationService::class);
+        $fallbackRes = $svc->sendMessage('123456789:ABCdefGHIjklMNOpqrSTUvwxYZ9876', '-100999888777', '<b>Broken');
+        $this->assertTrue($fallbackRes['ok']);
+        $recorded = Http::recorded();
+        $this->assertCount(2, $recorded);
+        $this->assertArrayNotHasKey('parse_mode', $recorded[1][0]->data());
+        $this->assertSame('Broken', $recorded[1][0]->data()['text']);
+    }
+
+    public function test_failed_daily_summary_surfaces_actionable_error_reason(): void
+    {
+        $setting = TelegramSetting::current();
+        $setting->setPlainBotToken('123456789:ABCdefGHIjklMNOpqrSTUvwxYZ9876');
+        $setting->is_enabled = true;
+        $setting->save();
+
+        TelegramRecipient::create([
+            'name' => 'Owner',
+            'chat_id' => '998877665',
+            'outlet_id' => null,
+            'is_active' => true,
+            'notify_daily_summary' => true,
+            'notify_register_close' => true,
+        ]);
+
+        Http::fake([
+            'https://api.telegram.org/*' => Http::response([
+                'ok' => false,
+                'error_code' => 400,
+                'description' => 'Bad Request: chat not found',
+            ], 400),
+        ]);
+
+        $today = Carbon::today()->toDateString();
+        $failDaily = $this->postJson('/api/telegram/send-daily-summary', ['date' => $today]);
+        $failDaily->assertStatus(422);
+        $this->assertStringContainsString('chat not found', (string)$failDaily->json('message'));
+    }
 }

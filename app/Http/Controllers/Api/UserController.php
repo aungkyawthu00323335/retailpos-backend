@@ -2,16 +2,30 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\Concerns\PaginatesMasterList;
 use App\Http\Controllers\Controller;
 use App\Models\Outlet;
 use App\Models\Role;
 use App\Models\User;
+use App\Support\PermissionCatalog;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\DB;
 
 class UserController extends Controller
 {
+    use PaginatesMasterList;
+
+    private const ALLOWED_CURSOR_SORTS = [
+        'id',
+        'user_id',
+        'name',
+        'email',
+        'role',
+        'branch',
+        'status',
+        'created_at',
+    ];
     /**
      * Generate the next sequential numeric user ID (numbers only).
      */
@@ -145,28 +159,146 @@ class UserController extends Controller
             ], 403);
         }
 
+        $noStoreHeader = 'no-store, no-cache, must-revalidate, private';
+        $isAll = $request->boolean('all') || $request->input('per_page') === 'all';
+        $wantsPagination = !$isAll && ($request->has('per_page') || $request->has('page') || $request->has('cursor'));
+
+        $applyFilters = static function ($query, string $alias = '') use ($request): void {
+            $col = static fn (string $field): string => $alias !== '' ? "{$alias}.{$field}" : $field;
+            if ($request->filled('search')) {
+                $search = trim((string) $request->input('search'));
+                $query->where(function ($q) use ($search, $col) {
+                    $q->where($col('name'), 'like', "%{$search}%")
+                        ->orWhere($col('user_id'), 'like', "%{$search}%")
+                        ->orWhere($col('email'), 'like', "%{$search}%")
+                        ->orWhere($col('phone'), 'like', "%{$search}%")
+                        ->orWhere($col('role'), 'like', "%{$search}%")
+                        ->orWhere($col('branch'), 'like', "%{$search}%");
+                });
+            }
+
+            if ($request->filled('role') && $request->input('role') !== 'All') {
+                $query->where($col('role'), $request->input('role'));
+            }
+
+            if ($request->filled('branch') && $request->input('branch') !== 'All') {
+                $query->where($col('branch'), $request->input('branch'));
+            }
+
+            if ($request->filled('status') && $request->input('status') !== 'All') {
+                $query->where($col('status'), $request->input('status'));
+            }
+        };
+
+        $summaryRow = DB::table('users as u')
+            ->leftJoin('roles as r', 'r.id', '=', 'u.role_id')
+            ->selectRaw("
+                COUNT(*) as total_users,
+                SUM(CASE WHEN LOWER(COALESCE(u.status, 'active')) = 'active' THEN 1 ELSE 0 END) as active_users,
+                SUM(CASE WHEN LOWER(COALESCE(r.slug, '')) = 'super_admin' OR LOWER(COALESCE(u.role, '')) IN ('super admin', 'super_admin', 'superadmin') THEN 1 ELSE 0 END) as super_admins,
+                SUM(CASE WHEN LOWER(COALESCE(u.role, '')) LIKE '%cashier%' THEN 1 ELSE 0 END) as cashiers
+            ")
+            ->first();
+        $summary = [
+            'total_users' => (int) ($summaryRow->total_users ?? 0),
+            'active_users' => (int) ($summaryRow->active_users ?? 0),
+            'super_admins' => (int) ($summaryRow->super_admins ?? 0),
+            'cashiers' => (int) ($summaryRow->cashiers ?? 0),
+        ];
+
+        if ($wantsPagination) {
+            $sortBy = (string) $request->input('sort_by', 'id');
+            if ($sortBy === 'operations' || $sortBy === 'dependencies') {
+                $sortBy = 'total_dependencies';
+            }
+            $allowedAllSorts = [...self::ALLOWED_CURSOR_SORTS, 'total_dependencies'];
+            if (!in_array($sortBy, $allowedAllSorts, true)) {
+                $sortBy = 'id';
+            }
+            $sortOrder = strtolower((string) $request->input('sort_order', 'asc')) === 'desc' ? 'desc' : 'asc';
+            $usesDependencySort = $sortBy === 'total_dependencies';
+
+            $baseQueryFactory = static function (bool $withSelect) use ($usesDependencySort) {
+                $q = DB::table('users as u');
+                if ($withSelect && $usesDependencySort) {
+                    $salesSub = DB::table('sales')->selectRaw('user_id, COUNT(*) as cnt')->whereNotNull('user_id')->groupBy('user_id');
+                    $purchasesSub = DB::table('purchases')->selectRaw('user_id, COUNT(*) as cnt')->whereNotNull('user_id')->groupBy('user_id');
+                    $expensesSub = DB::table('expenses')->selectRaw('user_id, COUNT(*) as cnt')->whereNotNull('user_id')->groupBy('user_id');
+                    $regSub = DB::table('cash_registers')->selectRaw('user_id, COUNT(*) as cnt')->whereNotNull('user_id')->groupBy('user_id');
+                    $adjSub = DB::table('stock_adjustments')->selectRaw('user_id, COUNT(*) as cnt')->whereNotNull('user_id')->groupBy('user_id');
+                    $q->leftJoinSub($salesSub, 'sd', fn ($j) => $j->on('sd.user_id', '=', 'u.id'))
+                        ->leftJoinSub($purchasesSub, 'pd', fn ($j) => $j->on('pd.user_id', '=', 'u.id'))
+                        ->leftJoinSub($expensesSub, 'ed', fn ($j) => $j->on('ed.user_id', '=', 'u.id'))
+                        ->leftJoinSub($regSub, 'crd', fn ($j) => $j->on('crd.user_id', '=', 'u.id'))
+                        ->leftJoinSub($adjSub, 'sad', fn ($j) => $j->on('sad.user_id', '=', 'u.id'));
+                }
+                if (!$withSelect) {
+                    return $q;
+                }
+                $cols = [
+                    'u.id',
+                    'u.user_id',
+                    'u.name',
+                    'u.email',
+                    'u.role',
+                    'u.branch',
+                    'u.status',
+                    'u.created_at',
+                ];
+                if ($usesDependencySort) {
+                    $cols[] = DB::raw('(COALESCE(sd.cnt, 0) + COALESCE(pd.cnt, 0) + COALESCE(ed.cnt, 0) + COALESCE(crd.cnt, 0) + COALESCE(sad.cnt, 0)) as total_dependencies');
+                }
+                return $q->select($cols);
+            };
+
+            $result = $this->executeMasterListPagination(
+                $request,
+                $baseQueryFactory,
+                static fn ($q) => $applyFilters($q, 'u'),
+                'u',
+                $sortBy,
+                $sortOrder,
+                self::ALLOWED_CURSOR_SORTS
+            );
+
+            $pageIds = $result['rows']->pluck('id')->map(static fn ($id) => (int) $id)->all();
+            $hydratedById = !empty($pageIds)
+                ? User::with(['roleModel', 'outlets'])
+                    ->withCount(['sales', 'purchases', 'expenses', 'cashRegisters', 'stockAdjustments'])
+                    ->whereIn('id', $pageIds)
+                    ->get()
+                    ->keyBy('id')
+                : collect();
+
+            $users = collect($pageIds)->map(static function (int $id) use ($hydratedById) {
+                $u = $hydratedById->get($id);
+                if (!$u) {
+                    return null;
+                }
+                $u->outlet_ids = $u->outlets->pluck('id')->toArray();
+                $u->total_dependencies = (int) (
+                    ($u->sales_count ?? 0) +
+                    ($u->purchases_count ?? 0) +
+                    ($u->expenses_count ?? 0) +
+                    ($u->cash_registers_count ?? 0) +
+                    ($u->stock_adjustments_count ?? 0)
+                );
+                return $u;
+            })->filter()->values();
+
+            return response()->json([
+                'status' => 'success',
+                'summary' => $summary,
+                'data' => $users,
+                'total' => $result['total'],
+                'pagination' => $result['pagination'],
+            ])->header('Cache-Control', $noStoreHeader);
+        }
+
         $query = User::with(['roleModel', 'outlets'])
             ->withCount(['sales', 'purchases', 'expenses', 'cashRegisters', 'stockAdjustments']);
 
-        if ($request->filled('search')) {
-            $search = $request->input('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('user_id', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('phone', 'like', "%{$search}%")
-                  ->orWhere('role', 'like', "%{$search}%")
-                  ->orWhere('branch', 'like', "%{$search}%");
-            });
-        }
-
-        if ($request->filled('role')) {
-            $query->where('role', $request->input('role'));
-        }
-
-        if ($request->filled('branch')) {
-            $query->where('branch', $request->input('branch'));
-        }
+        $applyFilters($query);
 
         $users = $query->orderBy('id', 'asc')->get()->map(function ($u) {
             $u->outlet_ids = $u->outlets->pluck('id')->toArray();
@@ -182,14 +314,9 @@ class UserController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'summary' => [
-                'total_users' => $users->count(),
-                'active_users' => $users->filter(fn($u) => $u->isActive())->count(),
-                'super_admins' => $users->filter(fn($u) => $u->isSuperAdmin())->count(),
-                'cashiers' => $users->filter(fn($u) => str_contains(strtolower((string)$u->role), 'cashier'))->count(),
-            ],
+            'summary' => $summary,
             'data' => $users,
-        ]);
+        ])->header('Cache-Control', $noStoreHeader);
     }
 
     /**
@@ -275,7 +402,7 @@ class UserController extends Controller
                 if ($permStr === '') {
                     continue;
                 }
-                if ($permStr === '*' || !$caller->hasPermission($permStr)) {
+                if (PermissionCatalog::isWildcard($permStr) || !$caller->hasPermission($permStr)) {
                     return response()->json([
                         'status' => 'error',
                         'message' => "Unauthorized. You cannot assign a role containing permission '{$permStr}' which you do not possess.",
@@ -284,13 +411,17 @@ class UserController extends Controller
             }
         }
 
-        $outletIds = $validated['outlet_ids'] ?? [];
-        $branchName = $validated['branch'] ?? null;
-        if (empty($branchName) && !empty($outletIds)) {
+        $outletIds = $targetIsSuper
+            ? Outlet::where('is_active', true)->pluck('id')->all()
+            : ($validated['outlet_ids'] ?? []);
+        $branchName = $targetIsSuper
+            ? 'All Outlets'
+            : ($validated['branch'] ?? null);
+        if (!$targetIsSuper && empty($branchName) && !empty($outletIds)) {
             $branchName = Outlet::whereIn('id', $outletIds)->pluck('name')->join(', ');
         }
         if (empty($branchName)) {
-            $branchName = 'Main Branch Outlet';
+            $branchName = $targetIsSuper ? 'All Outlets' : 'Main Branch Outlet';
         }
 
         $user = User::create([
@@ -407,7 +538,7 @@ class UserController extends Controller
                     if ($permStr === '') {
                         continue;
                     }
-                    if ($permStr === '*' || !$caller->hasPermission($permStr)) {
+                    if (PermissionCatalog::isWildcard($permStr) || !$caller->hasPermission($permStr)) {
                         return response()->json([
                             'status' => 'error',
                             'message' => "Unauthorized. You cannot modify credentials for a user holding permission '{$permStr}' which you do not possess.",
@@ -469,7 +600,7 @@ class UserController extends Controller
                 if ($permStr === '') {
                     continue;
                 }
-                if ($permStr === '*' || !$caller->hasPermission($permStr)) {
+                if (PermissionCatalog::isWildcard($permStr) || !$caller->hasPermission($permStr)) {
                     return response()->json([
                         'status' => 'error',
                         'message' => "Unauthorized. You cannot assign a role containing permission '{$permStr}' which you do not possess.",
@@ -508,11 +639,17 @@ class UserController extends Controller
             $validated['api_token_created_at'] = null;
         }
 
-        if (array_key_exists('outlet_ids', $validated)) {
+        if ($willBeSuperAdmin) {
+            $allActiveIds = Outlet::where('is_active', true)->pluck('id')->all();
+            if (!empty($allActiveIds)) {
+                $user->outlets()->sync($allActiveIds);
+            }
+            $validated['branch'] = 'All Outlets';
+        } elseif (array_key_exists('outlet_ids', $validated)) {
             $outletIds = $validated['outlet_ids'] ?? [];
             $user->outlets()->sync($outletIds);
 
-            if (!isset($validated['branch']) || empty($validated['branch'])) {
+            if (!isset($validated['branch']) || empty($validated['branch']) || $validated['branch'] === 'All Outlets') {
                 if (!empty($outletIds)) {
                     $validated['branch'] = Outlet::whereIn('id', $outletIds)->pluck('name')->join(', ');
                 }
@@ -520,7 +657,14 @@ class UserController extends Controller
         }
 
         $oldName = $user->name;
+        $previousAvatar = trim((string) ($user->avatar ?? ''));
         $user->update($validated);
+        if (array_key_exists('avatar', $validated)) {
+            $nextAvatar = trim((string) ($user->avatar ?? ''));
+            if ($previousAvatar !== '' && $previousAvatar !== $nextAvatar) {
+                app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($previousAvatar);
+            }
+        }
 
         // Propagate user name & role updates strictly for this user's own rows (never match unrelated users by name)
         if (isset($validated['name']) || isset($validated['role'])) {
@@ -571,6 +715,20 @@ class UserController extends Controller
             ], 403);
         }
 
+        // Prevent non-SuperAdmin from deactivating/reactivating a user whose role holds unpossessed permissions
+        if ($caller && !$caller->isSuperAdmin() && $user->roleModel) {
+            $targetPerms = is_array($user->roleModel->permissions) ? $user->roleModel->permissions : [];
+            foreach ($targetPerms as $perm) {
+                $permStr = trim((string) $perm);
+                if ($permStr !== '' && (PermissionCatalog::isWildcard($permStr) || !$caller->hasPermission($permStr))) {
+                    return response()->json([
+                        'status' => 'error',
+                        'message' => "Unauthorized. You cannot change status of a user holding permission '{$permStr}' which you do not possess.",
+                    ], 403);
+                }
+            }
+        }
+
         // Prevent deactivating the only active Super Admin
         $isCurrentlyActive = $user->isActive();
         if ($user->isSuperAdmin() && $isCurrentlyActive) {
@@ -616,7 +774,7 @@ class UserController extends Controller
      */
     public function destroy(Request $request, $id)
     {
-        $user = User::find($id);
+        $user = User::with('roleModel')->find($id);
 
         if (!$user) {
             return response()->json([
@@ -639,6 +797,18 @@ class UserController extends Controller
                     'status' => 'error',
                     'message' => 'Unauthorized. Only Super Admin can delete Store Manager accounts.',
                 ], 403);
+            }
+            if ($caller && $user->roleModel) {
+                $targetPerms = is_array($user->roleModel->permissions) ? $user->roleModel->permissions : [];
+                foreach ($targetPerms as $perm) {
+                    $permStr = trim((string) $perm);
+                    if ($permStr !== '' && (PermissionCatalog::isWildcard($permStr) || !$caller->hasPermission($permStr))) {
+                        return response()->json([
+                            'status' => 'error',
+                            'message' => "Unauthorized. You cannot delete a user holding permission '{$permStr}' which you do not possess.",
+                        ], 403);
+                    }
+                }
             }
         }
 
@@ -664,8 +834,12 @@ class UserController extends Controller
             ], 422);
         }
 
+        $oldAvatar = trim((string) ($user->avatar ?? ''));
         $user->outlets()->detach();
         $user->delete();
+        if ($oldAvatar !== '') {
+            app(\App\Services\ImageCleanupService::class)->deleteIfUnreferenced($oldAvatar);
+        }
 
         return response()->json([
             'status' => 'success',
